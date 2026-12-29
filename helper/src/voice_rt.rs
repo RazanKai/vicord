@@ -1,0 +1,248 @@
+//! Runtime-side voice media: owns at most one `discord-voice` media task, the CPAL microphone
+//! thread and the playback bridge that forwards mixed 48 kHz mono frames to the mod pipe.
+use crate::{
+	app::{AppMsg, VoiceNotice},
+	mic,
+	protocol::Output,
+};
+use client_core::voice::VoiceConnection;
+use std::sync::{
+	Arc,
+	atomic::{AtomicBool, Ordering},
+};
+use tokio::{sync::{mpsc, watch}, task::JoinHandle};
+
+pub enum VoiceRtCmd {
+	Start {
+		connection: u64,
+		generation: u64,
+		credentials: VoiceConnection,
+		muted: bool,
+		bitrate: Option<u32>,
+	},
+	Controls {
+		muted: bool,
+		bitrate: Option<u32>,
+	},
+	/// Microphone PCM sent by the mod (protocol kind 3), used when CPAL capture is unavailable.
+	MicFrame(Vec<f32>),
+	Stop,
+	Shutdown,
+}
+
+struct Active {
+	connection: u64,
+	generation: u64,
+	channel: model::Id,
+	request: u64,
+	controls: watch::Sender<discord_voice::Controls>,
+	task: JoinHandle<()>,
+	mic_thread: Option<mic::Handles>,
+	mic_stop: Arc<AtomicBool>,
+	mic_failed: Arc<AtomicBool>,
+	capture: std::sync::mpsc::SyncSender<mic::Frame>,
+}
+
+struct Runtime {
+	active: Option<Active>,
+}
+
+impl Runtime {
+	fn stop(&mut self) {
+		let Some(active) = self.active.take() else {
+			return;
+		};
+		active.task.abort();
+		active.mic_stop.store(true, Ordering::Relaxed);
+		if let Some(threads) = active.mic_thread {
+			threads.join();
+		}
+	}
+
+	fn start(
+		&mut self,
+		connection: u64,
+		generation: u64,
+		credentials: VoiceConnection,
+		muted: bool,
+		bitrate: Option<u32>,
+		output: &Output,
+		to_controller: &std::sync::mpsc::Sender<AppMsg>,
+	) {
+		self.stop();
+		let channel = credentials.channel;
+		let request = credentials.request;
+		let (capture_tx, capture_rx) = std::sync::mpsc::sync_channel::<mic::Frame>(8);
+		let (playback_tx, playback_rx) =
+			std::sync::mpsc::sync_channel::<discord_voice::PlaybackFrame>(8);
+		let playback_output = output.clone();
+		let _ = std::thread::Builder::new()
+			.name("vicord-playback".into())
+			.spawn(move || {
+				while let Ok(frame) = playback_rx.recv() {
+					playback_output.send_pcm(&frame.samples);
+				}
+			});
+		let mic_stop = Arc::new(AtomicBool::new(false));
+		let mic_failed = Arc::new(AtomicBool::new(false));
+		let mic_thread = Some(mic::spawn(
+			capture_tx.clone(),
+			mic_stop.clone(),
+			mic_failed.clone(),
+		));
+		let (controls, controls_rx) = watch::channel(discord_voice::Controls {
+			muted,
+			channel_bitrate: bitrate,
+			..Default::default()
+		});
+		let emit_tx = to_controller.clone();
+		let closure_tx = emit_tx.clone();
+		let task = tokio::spawn(async move {
+			let result = discord_voice::run(
+				credentials,
+				capture_rx,
+				playback_tx,
+				controls_rx,
+				move |status| {
+					let notice = match status {
+						discord_voice::Status::TransportReady => VoiceNotice::TransportReady {
+							connection,
+							generation,
+							channel,
+							request,
+							revision: 0,
+						},
+						discord_voice::Status::Connecting => VoiceNotice::Progress {
+							connection,
+							generation,
+							channel,
+							request,
+							phase: client_core::voice::Phase::ConnectingTransport,
+						},
+						discord_voice::Status::Discovering => VoiceNotice::Progress {
+							connection,
+							generation,
+							channel,
+							request,
+							phase: client_core::voice::Phase::Discovering,
+						},
+						discord_voice::Status::Securing => VoiceNotice::Progress {
+							connection,
+							generation,
+							channel,
+							request,
+							phase: client_core::voice::Phase::Securing,
+						},
+						discord_voice::Status::WaitingForPeer => VoiceNotice::WaitingForPeer {
+							connection,
+							generation,
+							channel,
+							request,
+						},
+						discord_voice::Status::Ready { privacy_code } => VoiceNotice::MediaReady {
+							connection,
+							generation,
+							channel,
+							request,
+							privacy_code,
+						},
+						discord_voice::Status::Speaking(users) => VoiceNotice::Speaking {
+							connection,
+							generation,
+							channel,
+							request,
+							users: users.to_vec(),
+						},
+						discord_voice::Status::RemoteAudio | discord_voice::Status::Latency(_) => {
+							return Ok(());
+						}
+					};
+					let _ = closure_tx.send(AppMsg::Voice(notice));
+					Ok(())
+				},
+			)
+			.await;
+			if let Err(message) = result {
+				let _ = emit_tx.send(AppMsg::Voice(VoiceNotice::Failed {
+					connection,
+					generation,
+					channel,
+					request,
+					message: message.to_owned(),
+				}));
+			}
+		});
+		self.active = Some(Active {
+			connection,
+			generation,
+			channel,
+			request,
+			controls,
+			task,
+			mic_thread,
+			mic_stop,
+			mic_failed,
+			capture: capture_tx,
+		});
+	}
+}
+
+/// Spawn the voice runtime task; returns the command sender.
+pub fn spawn(
+	runtime: &tokio::runtime::Handle,
+	output: Output,
+	to_controller: std::sync::mpsc::Sender<AppMsg>,
+) -> mpsc::UnboundedSender<VoiceRtCmd> {
+	let (tx, mut rx) = mpsc::unbounded_channel::<VoiceRtCmd>();
+	runtime.spawn(async move {
+		let mut rt = Runtime { active: None };
+		while let Some(command) = rx.recv().await {
+			match command {
+				VoiceRtCmd::Start {
+					connection,
+					generation,
+					credentials,
+					muted,
+					bitrate,
+				} => rt.start(
+					connection,
+					generation,
+					credentials,
+					muted,
+					bitrate,
+					&output,
+					&to_controller,
+				),
+				VoiceRtCmd::Controls { muted, bitrate } => {
+					if let Some(active) = &rt.active {
+						active.controls.send_if_modified(|controls| {
+							if controls.muted == muted && controls.channel_bitrate == bitrate {
+								false
+							} else {
+								controls.muted = muted;
+								controls.channel_bitrate = bitrate;
+								true
+							}
+						});
+					}
+				}
+				VoiceRtCmd::MicFrame(samples) => {
+					if let Some(active) = &rt.active
+						&& active.mic_failed.load(Ordering::Relaxed)
+					{
+						for frame in mic::chunk_frames(&samples) {
+							let _ = active.capture.try_send(frame);
+						}
+					}
+				}
+				VoiceRtCmd::Stop => rt.stop(),
+				VoiceRtCmd::Shutdown => {
+					rt.stop();
+					break;
+				}
+			}
+		}
+		rt.stop();
+	});
+	tx
+}

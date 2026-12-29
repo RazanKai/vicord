@@ -1,0 +1,165 @@
+[workspace]
+members = [
+    ".",
+    "third_party/serein/crates/model",
+    "third_party/serein/crates/discord-protocol",
+    "third_party/serein/crates/session-cache",
+    "third_party/serein/crates/client-core",
+    "third_party/serein/crates/discord-api",
+    "third_party/serein/crates/discord-gateway",
+    "third_party/serein/crates/discord-voice",
+    "third_party/serein/crates/test-support",
+]
+default-members = ["."]
+resolver = "3"
+
+[package]
+name = "vicord-helper"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Vicord bridge helper: Discord connection, text, voice and login for the Vicord native PengVIn mod"
+
+[dependencies]
+model.workspace = true
+session-cache.workspace = true
+discord-protocol.workspace = true
+client-core.workspace = true
+discord-api.workspace = true
+discord-gateway.workspace = true
+discord-voice.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+url.workspace = true
+time.workspace = true
+qrcodegen.workspace = true
+futures-util.workspace = true
+wreq.workspace = true
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+nnnoiseless = "=0.5.2"
+getrandom.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "=0.18.2", default-features = false, features = ["pulseaudio"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+test-support.workspace = true
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+discord-voice = { path = "third_party/serein/crates/discord-voice" }
+model = { path = "third_party/serein/crates/model" }
+client-core = { path = "third_party/serein/crates/client-core" }
+discord-protocol = { path = "third_party/serein/crates/discord-protocol" }
+discord-api = { path = "third_party/serein/crates/discord-api" }
+discord-gateway = { path = "third_party/serein/crates/discord-gateway" }
+session-cache = { path = "third_party/serein/crates/session-cache" }
+test-support = { path = "third_party/serein/crates/test-support" }
+tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+# Browser TLS/HTTP2 fingerprint matching the advertised client identity on every transport.
+wreq = { version = "0.16.1", features = ["json", "stream", "gzip", "deflate", "brotli", "zstd", "ws", "cookies"] }
+wreq-util = { git = "https://github.com/0x676e67/wreq-util", rev = "917d2581d6761a94db66466caa6c2eb4d4cdbd43", default-features = false, features = ["emulation"] }
+btls = "=0.5.6"
+qrcodegen = "=1.8.0"
+tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+flate2 = "1"
+zeroize = "1.8"
+thiserror = "2"
+url = "2"
+getrandom = "0.4"
+time = { version = "0.3", features = ["parsing", "formatting", "local-offset"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+# openh264-sys2's prebuilt Windows library bundles duplicate objects; harmless on Linux.
+linker_messages = "allow"
+
+[profile.release]
+# Keep release builds reasonably quick; stripping keeps the shipped binary small.
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+debug = "line-tables-only"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Per-packet media crypto runs every 20 ms; keep it optimized in dev builds and tests.
+[profile.dev.package.opus2]
+opt-level = 3
+
+[profile.dev.package.libopus_sys]
+opt-level = 3
+
+[profile.dev.package.discord-voice]
+opt-level = 3
+
+[profile.dev.package.davey]
+opt-level = 3
+
+[profile.dev.package.openmls]
+opt-level = 2
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+[profile.dev.package.universal-hash]
+opt-level = 3
+
+[profile.dev.package.cipher]
+opt-level = 3
+
+[profile.dev.package.aead]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[patch.crates-io]
+# Replace an affected SHAKE dependency while retaining the compatible HPKE API.
+hpke-rs = { path = "third_party/serein/vendor/hpke-rs" }
+# Native DAVE does not need OpenMLS browser timers; see vendor/davey/SEREIN-PATCH.md.
+davey = { path = "third_party/serein/vendor/davey" }
+# The wreq revision wreq-util's Chromium profiles are built against and the BoringSSL it pins.
+wreq = { git = "https://github.com/0x676e67/wreq", rev = "cd76bcdf1307153de289d34e072528bdf0510a3b" }
+btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
+btls-sys = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
+tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }

@@ -1,0 +1,1604 @@
+//! Projects Serein's `client_core::State` into the compact JSON view model of
+//! `specs/vicord/protocol.md`. Pure functions over state, an image registry and small caches,
+//! so the projection can be unit-tested with Serein's own offline fixtures.
+use crate::images::{self, Registry};
+use client_core::State;
+use model::{Channel, Id, Message, User};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+pub const TOAST_MAX_CHARS: usize = 200;
+pub const PREVIEW_MAX_CHARS: usize = 120;
+pub const MAX_SNAPSHOT_MESSAGES: usize = 250;
+pub const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+	pub text: String,
+	/// Message author display name, used for group DM previews ("Sam: bringing snacks").
+	pub author: String,
+	pub time_ms: i64,
+	pub message_id: u64,
+}
+
+/// Last-message previews per conversation (channel id → preview), updated from live messages,
+/// history pages and the bounded REST prefetch for DM rows. Bounded to 512 conversations.
+#[derive(Default)]
+pub struct Previews {
+	map: HashMap<Id, Preview>,
+}
+
+impl Previews {
+	pub fn new() -> Self {
+		Self::default()
+	}
+
+	pub fn len(&self) -> usize {
+		self.map.len()
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.map.is_empty()
+	}
+
+	fn store(&mut self, channel: Id, preview: Preview) {
+		if self.map.len() >= 512 && !self.map.contains_key(&channel) {
+			if let Some(oldest) = self
+				.map
+				.iter()
+				.min_by_key(|(_, preview)| preview.message_id)
+				.map(|(id, _)| *id)
+			{
+				self.map.remove(&oldest);
+			}
+		}
+		self.map.insert(channel, preview);
+	}
+
+	/// Record a live or history message preview; an older message never replaces a newer one.
+	pub fn observe_named(&mut self, message: &Message, author: &str) {
+		if message.id.0 == 0 {
+			return;
+		}
+		if self
+			.map
+			.get(&message.channel)
+			.is_some_and(|current| current.message_id >= message.id.0)
+		{
+			return;
+		}
+		self.store(
+			message.channel,
+			Preview {
+				text: message_preview(message),
+				author: author.chars().take(64).collect(),
+				time_ms: snowflake_time_ms(message.id),
+				message_id: message.id.0,
+			},
+		);
+	}
+
+	pub fn observe(&mut self, message: &Message) {
+		self.observe_named(message, "");
+	}
+
+	/// Merge a REST-prefetched preview. Returns true when it was stored (newer than any cached
+	/// preview for that channel); older or equal prefetches are ignored.
+	pub fn apply_prefetch(&mut self, channel: Id, preview: Preview) -> bool {
+		if preview.message_id == 0 {
+			return false;
+		}
+		if self
+			.map
+			.get(&channel)
+			.is_some_and(|current| current.message_id >= preview.message_id)
+		{
+			return false;
+		}
+		self.store(channel, preview);
+		true
+	}
+
+	pub fn get(&self, channel: Id) -> Option<&Preview> {
+		self.map.get(&channel)
+	}
+}
+
+/// Build a DM-row preview from one REST message object (`GET /channels/{id}/messages?limit=1`
+/// element). Only display fields are read and bounded; malformed entries return `None`.
+pub fn preview_from_rest(value: &Value) -> Option<Preview> {
+	let message_id = value["id"].as_str()?.parse::<u64>().ok().filter(|id| *id != 0)?;
+	let author = value["author"]["global_name"]
+		.as_str()
+		.filter(|name| !name.trim().is_empty())
+		.or_else(|| value["author"]["username"].as_str())
+		.map(str::trim)
+		.unwrap_or("");
+	let author: String = author.chars().take(64).collect();
+	let content = value["content"].as_str().unwrap_or("");
+	let collapsed = strip_custom_emoji(content)
+		.split_whitespace()
+		.collect::<Vec<_>>()
+		.join(" ");
+	let placeholder = rest_attachment_placeholder(&value["attachments"]);
+	let combined = match (collapsed.is_empty(), placeholder.is_empty()) {
+		(false, true) => collapsed,
+		(false, false) => format!("{collapsed} {placeholder}"),
+		(true, false) => placeholder,
+		(true, true) => String::new(),
+	};
+	let text = truncate_chars(&combined, PREVIEW_MAX_CHARS);
+	let time_ms = value["timestamp"]
+		.as_str()
+		.and_then(parse_rfc3339_ms)
+		.unwrap_or_else(|| snowflake_time_ms(Id(message_id)));
+	Some(Preview {
+		text,
+		author,
+		time_ms,
+		message_id,
+	})
+}
+
+fn parse_rfc3339_ms(text: &str) -> Option<i64> {
+	let parsed = time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()?;
+	parsed.unix_timestamp().checked_mul(1000)
+}
+
+fn rest_attachment_placeholder(attachments: &Value) -> String {
+	let Some(items) = attachments.as_array() else {
+		return String::new();
+	};
+	items
+		.iter()
+		.take(10)
+		.map(|attachment| {
+			let content_type = attachment["content_type"].as_str().unwrap_or("");
+			let filename = attachment["filename"].as_str().unwrap_or("");
+			let lower = content_type.to_ascii_lowercase();
+			if lower.starts_with("video/")
+				|| ["mov", "mp4", "webm", "mkv", "avi", "m4v"].iter().any(|ext| {
+					filename
+						.trim_start_matches("SPOILER_")
+						.rsplit_once('.')
+						.is_some_and(|(_, found)| found.eq_ignore_ascii_case(ext))
+				}) {
+				"[video]"
+			} else if lower.starts_with("image/")
+				|| ["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif"].iter().any(|ext| {
+					filename
+						.trim_start_matches("SPOILER_")
+						.rsplit_once('.')
+						.is_some_and(|(_, found)| found.eq_ignore_ascii_case(ext))
+				}) {
+				"[image]"
+			} else {
+				"[file]"
+			}
+		})
+		.collect::<Vec<_>>()
+		.join(" ")
+}
+
+/// Direct channels that should get a bounded REST preview prefetch: most recent activity
+/// first, skipping the open conversation, channels with a cached preview and channels already
+/// requested this session.
+pub fn channels_needing_preview(
+	state: &State,
+	previews: &Previews,
+	requested: &std::collections::HashSet<Id>,
+	limit: usize,
+) -> Vec<Id> {
+	direct_channels(state)
+		.into_iter()
+		.filter(|channel| {
+			state.selected != Some(channel.id)
+				&& previews.get(channel.id).is_none()
+				&& !requested.contains(&channel.id)
+		})
+		.take(limit)
+		.map(|channel| channel.id)
+		.collect()
+}
+
+/// Unix milliseconds encoded in a Discord snowflake.
+pub fn snowflake_time_ms(id: Id) -> i64 {
+	((id.0 >> 22) as i64) + DISCORD_EPOCH_MS
+}
+
+/// Local `HH:MM` for a Unix-millisecond timestamp (`""` when unknown).
+pub fn format_time_ms(ms: i64) -> String {
+	if ms <= 0 {
+		return String::new();
+	}
+	let Ok(utc) = time::OffsetDateTime::from_unix_timestamp(ms / 1000) else {
+		return String::new();
+	};
+	let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+	let local = utc.to_offset(offset);
+	format!("{:02}:{:02}", local.hour(), local.minute())
+}
+
+/// Replace Discord custom emoji `<:name:id>` / `<a:name:id>` with `:name:`.
+pub fn strip_custom_emoji(text: &str) -> String {
+	let mut out = String::with_capacity(text.len());
+	let mut rest = text;
+	while let Some(start) = rest.find('<') {
+		out.push_str(&rest[..start]);
+		let after = &rest[start..];
+		let parsed = if let Some(body) = after.strip_prefix("<a:") {
+			Some(body)
+		} else if let Some(body) = after.strip_prefix("<:") {
+			Some(body)
+		} else {
+			None
+		};
+		let Some(body) = parsed else {
+			out.push('<');
+			rest = &after[1..];
+			continue;
+		};
+		let Some(end) = body.find('>') else {
+			out.push('<');
+			rest = &after[1..];
+			continue;
+		};
+		let inner = &body[..end];
+		let mut parts = inner.splitn(2, ':');
+		let name = parts.next().unwrap_or("");
+		let id = parts.next().unwrap_or("");
+		let valid = !name.is_empty()
+			&& !id.is_empty()
+			&& id.bytes().all(|b| b.is_ascii_digit())
+			&& name.chars().all(|c| !c.is_control() && !c.is_whitespace());
+		if valid {
+			out.push(':');
+			out.push_str(name);
+			out.push(':');
+			rest = &body[end + 1..];
+		} else {
+			out.push('<');
+			rest = &after[1..];
+		}
+	}
+	out.push_str(rest);
+	out
+}
+
+fn is_image_attachment(attachment: &model::Attachment) -> bool {
+	let content_type = attachment
+		.content_type
+		.as_deref()
+		.map(|kind| kind.split(';').next().unwrap_or(kind).trim().to_ascii_lowercase());
+	if content_type
+		.as_deref()
+		.is_some_and(|kind| kind.starts_with("image/"))
+	{
+		return true;
+	}
+	["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif"].iter().any(|ext| {
+		attachment
+			.filename
+			.trim_start_matches("SPOILER_")
+			.rsplit_once('.')
+			.is_some_and(|(_, found)| found.eq_ignore_ascii_case(ext))
+	})
+}
+
+/// Short placeholder for a message's attachments: `[image]`, `[video]`, `[file]`, joined by
+/// spaces, or `""` when there are none.
+pub fn attachment_placeholder(message: &Message) -> String {
+	message
+		.attachments
+		.iter()
+		.take(10)
+		.map(|attachment| {
+			if attachment.is_video() {
+				"[video]"
+			} else if is_image_attachment(attachment) {
+				"[image]"
+			} else {
+				"[file]"
+			}
+		})
+		.collect::<Vec<_>>()
+		.join(" ")
+}
+
+/// One-line preview text for a message (no markdown processing, whitespace collapsed).
+pub fn message_preview(message: &Message) -> String {
+	let text = strip_custom_emoji(&message.display_text());
+	let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+	let placeholder = attachment_placeholder(message);
+	let combined = match (collapsed.is_empty(), placeholder.is_empty()) {
+		(false, true) => collapsed,
+		(false, false) => format!("{collapsed} {placeholder}"),
+		(true, false) => placeholder,
+		(true, true) => String::new(),
+	};
+	truncate_chars(&combined, PREVIEW_MAX_CHARS)
+}
+
+/// Truncate to `max` characters, appending `…` when anything was cut.
+pub fn truncate_chars(text: &str, max: usize) -> String {
+	if text.chars().count() <= max {
+		return text.to_owned();
+	}
+	let keep = max.saturating_sub(1);
+	let mut out: String = text.chars().take(keep).collect();
+	out.push('…');
+	out
+}
+
+/// Trim an outgoing message to Discord's 2000-character limit (no ellipsis, code-point safe).
+pub fn trim_message_text(text: &str, limit: usize) -> String {
+	if text.chars().count() <= limit {
+		text.to_owned()
+	} else {
+		text.chars().take(limit).collect()
+	}
+}
+
+fn avatar_id(images: &Registry, user: &User) -> u32 {
+	images.id_for(user.avatar.as_deref().and_then(|hash| images::avatar_url(user.id, hash)))
+}
+
+fn presence_label(state: &State, user: Id) -> String {
+	if let Some(presence) = state.presence_for(user) {
+		return match presence.status.as_deref() {
+			Some("online") => "online",
+			Some("idle") => "idle",
+			Some("dnd") => "dnd",
+			Some("offline") | Some("invisible") => "offline",
+			_ => "",
+		}
+		.to_owned();
+	}
+	if state.absent_presence_offline(user) {
+		"offline".to_owned()
+	} else {
+		String::new()
+	}
+}
+
+/// Display name of a DM/group conversation.
+pub fn conversation_name(state: &State, channel: &Channel) -> String {
+	if channel.guild.is_none() && channel.kind == 1 {
+		if let Some(user) = channel.recipients.first() {
+			return state.user_display_name(user).to_owned();
+		}
+	}
+	if !channel.name.is_empty() {
+		return channel.name.clone();
+	}
+	if channel.kind == 3 {
+		let names: Vec<&str> = channel
+			.recipients
+			.iter()
+			.map(|user| state.user_display_name(user))
+			.collect();
+		if !names.is_empty() {
+			return names.join(", ");
+		}
+	}
+	"Direct Message".to_owned()
+}
+
+fn dm_icon_url(_state: &State, channel: &Channel) -> Option<String> {
+	if channel.guild.is_some() {
+		return None;
+	}
+	if channel.kind == 3 {
+		if let Some(hash) = channel.icon.as_deref() {
+			return images::group_icon_url(channel.id, hash);
+		}
+		return channel
+			.recipients
+			.first()
+			.and_then(|user| user.avatar.as_deref().and_then(|hash| images::avatar_url(user.id, hash)));
+	}
+	channel
+		.recipients
+		.first()
+		.and_then(|user| user.avatar.as_deref().and_then(|hash| images::avatar_url(user.id, hash)))
+}
+
+fn group_people(state: &State, channel: &Channel) -> usize {
+	let own = state.user.as_ref().map(|user| user.id);
+	channel
+		.recipients
+		.iter()
+		.filter(|user| Some(user.id) != own)
+		.count()
+		+ 1
+}
+
+fn is_direct(channel: &Channel) -> bool {
+	channel.guild.is_none() && matches!(channel.kind, 1 | 3)
+}
+
+/// Unread count and whether the channel has an unread mention.
+pub fn unread_of(state: &State, channel: &Channel) -> (u32, bool) {
+	let count = state.unread_count(channel.id);
+	let mention = state.mention_count(channel.id) > 0;
+	let unread = state.channel_unread(channel) == Some(true) || count > 0;
+	let unread = if unread { count.max(1) } else { 0 };
+	(unread, mention)
+}
+
+/// Total unread messages across direct and server conversations (drives the tile dot).
+pub fn total_unread(state: &State) -> u32 {
+	state
+		.channels
+		.iter()
+		.filter(|channel| channel.supports_text() || channel.is_guild_voice())
+		.map(|channel| unread_of(state, channel).0)
+		.fold(0u32, u32::saturating_add)
+}
+
+fn latest_message_text(state: &State, channel: &Channel, previews: &Previews) -> (String, String) {
+	let is_group = channel.kind == 3;
+	if state.selected == Some(channel.id)
+		&& let Some(message) = state.timeline.iter().next_back()
+	{
+		let text = message_preview(message);
+		let text = if is_group && !text.is_empty() {
+			truncate_chars(
+				&format!("{}: {text}", state.message_author_name(message)),
+				PREVIEW_MAX_CHARS,
+			)
+		} else {
+			text
+		};
+		return (text, format_time_ms(snowflake_time_ms(message.id)));
+	}
+	match previews.get(channel.id) {
+		Some(preview) => {
+			let text = if is_group && !preview.author.is_empty() && !preview.text.is_empty() {
+				truncate_chars(&format!("{}: {}", preview.author, preview.text), PREVIEW_MAX_CHARS)
+			} else {
+				preview.text.clone()
+			};
+			(text, format_time_ms(preview.time_ms))
+		}
+		None => (String::new(), String::new()),
+	}
+}
+
+/// DM / group DM row for `dms_home` / `dms`.
+pub fn dm_row_json(state: &State, channel: &Channel, images: &Registry, previews: &Previews) -> Value {
+	let is_group = channel.kind == 3;
+	let status = if is_group {
+		String::new()
+	} else {
+		channel
+			.recipients
+			.first()
+			.map(|user| presence_label(state, user.id))
+			.unwrap_or_default()
+	};
+	let (preview, time) = latest_message_text(state, channel, previews);
+	let (unread, mention) = unread_of(state, channel);
+	let name = conversation_name(state, channel);
+	let icon = images.id_for(dm_icon_url(state, channel));
+	json!({
+		"id": channel.id.to_string(),
+		"name": name,
+		"is_group": is_group,
+		"icon": icon,
+		"color": 0,
+		"status": status,
+		"preview": preview,
+		"time": time,
+		"unread": unread,
+		"mention": mention,
+	})
+}
+
+/// Direct channels (DMs and group DMs) sorted by recent activity, newest first.
+pub fn direct_channels(state: &State) -> Vec<&Channel> {
+	let mut rows: Vec<&Channel> = state
+		.channels
+		.iter()
+		.filter(|channel| is_direct(channel) && state.can_view(channel.id))
+		.collect();
+	rows.sort_by_key(|channel| {
+		let activity = state.channel_activity(channel);
+		std::cmp::Reverse((activity, channel.id))
+	});
+	rows
+}
+
+pub fn dms_items(state: &State, images: &Registry, previews: &Previews) -> Vec<Value> {
+	direct_channels(state)
+		.into_iter()
+		.take(100)
+		.map(|channel| dm_row_json(state, channel, images, previews))
+		.collect()
+}
+
+fn guild_unread(state: &State, guild: Id) -> (u32, bool) {
+	let mut count = 0u32;
+	let mut mention = false;
+	for channel in state.channels.iter().filter(|c| c.guild == Some(guild)) {
+		if !(channel.supports_text() || channel.is_guild_voice()) || !state.can_view(channel.id) {
+			continue;
+		}
+		let (unread, has_mention) = unread_of(state, channel);
+		count = count.saturating_add(unread);
+		mention |= has_mention;
+	}
+	(count, mention)
+}
+
+/// Account block for the `status` event (present while online).
+pub fn account_json(state: &State, images: &Registry) -> Option<Value> {
+	let user = state.user.as_ref()?;
+	let display = state.user_display_name(user).to_owned();
+	Some(json!({
+		"id": user.id.to_string(),
+		"name": user.name,
+		"display": display,
+		"avatar": avatar_id(images, user),
+		"status": "online",
+		"color": 0,
+	}))
+}
+
+/// `you` block shared by `dms_home`: account plus unread direct-message count for the bell.
+pub fn you_json(state: &State, images: &Registry) -> Option<Value> {
+	let user = state.user.as_ref()?;
+	let unread = state
+		.channels
+		.iter()
+		.filter(|c| is_direct(c) && state.can_view(c.id))
+		.map(|channel| unread_of(state, channel).0)
+		.fold(0u32, u32::saturating_add);
+	let display = state.user_display_name(user).to_owned();
+	Some(json!({
+		"id": user.id.to_string(),
+		"name": user.name,
+		"display": display,
+		"avatar": avatar_id(images, user),
+		"status": "online",
+		"unread": unread,
+	}))
+}
+
+pub fn dms_home_json(state: &State, images: &Registry, previews: &Previews) -> Value {
+	let you = you_json(state, images).unwrap_or_else(|| {
+		json!({"id": "0", "name": "", "display": "", "avatar": 0, "status": "offline", "unread": 0})
+	});
+	let servers: Vec<Value> = state
+		.guilds
+		.iter()
+		.map(|guild| {
+			let (unread, mention) = guild_unread(state, guild.id);
+			let icon = images.id_for(
+				guild
+					.icon
+					.as_deref()
+					.and_then(|hash| images::guild_icon_url(guild.id, hash)),
+			);
+			json!({
+				"id": guild.id.to_string(),
+				"name": guild.name,
+				"icon": icon,
+				"color": 0,
+				"unread": unread,
+				"mention": mention,
+			})
+		})
+		.collect();
+	json!({
+		"t": "dms_home",
+		"you": you,
+		"servers": servers,
+		"items": dms_items(state, images, previews),
+	})
+}
+
+pub fn dms_json(state: &State, images: &Registry, previews: &Previews) -> Value {
+	json!({"t": "dms", "items": dms_items(state, images, previews)})
+}
+
+pub fn friends_json(state: &State, images: &Registry) -> Value {
+	let items: Vec<Value> = state
+		.friends()
+		.take(200)
+		.map(|user| {
+			let presence = state.presence_for(user.id);
+			let status = presence_label(state, user.id);
+			let activity = presence.and_then(|presence| {
+				presence
+					.activities
+					.first()
+					.map(|activity| activity.name.clone())
+					.or_else(|| presence.custom_status.clone())
+			});
+			json!({
+				"id": user.id.to_string(),
+				"name": state.user_display_name(user),
+				"avatar": avatar_id(images, user),
+				"status": status,
+				"activity": activity.unwrap_or_default(),
+			})
+		})
+		.collect();
+	json!({"t": "friends", "items": items})
+}
+
+fn channel_type(channel: &Channel) -> &'static str {
+	if channel.kind == 4 {
+		"category"
+	} else if channel.is_guild_voice() {
+		"voice"
+	} else if matches!(channel.kind, 0 | 5) {
+		"text"
+	} else {
+		"other"
+	}
+}
+
+/// Names of members connected to a guild voice channel.
+pub fn voice_members(state: &State, guild: Id, channel: Id) -> Vec<String> {
+	let mut names: Vec<String> = Vec::new();
+	let own = state.user.as_ref().map(|user| user.id);
+	for entry in &state.voice.roster {
+		if entry.guild != guild || entry.channel != channel {
+			continue;
+		}
+		let name = entry
+			.member
+			.as_ref()
+			.and_then(|member| member.nick.as_deref().filter(|nick| !nick.is_empty()))
+			.map(str::to_owned)
+			.or_else(|| {
+				entry
+					.member
+					.as_ref()
+					.map(|member| state.user_display_name(&member.user).to_owned())
+			})
+			.unwrap_or_else(|| format!("User {}", entry.participant.user.0));
+		if !names.contains(&name) {
+			names.push(name);
+		}
+	}
+	if let Some(call) = &state.voice.active
+		&& call.guild == Some(guild)
+		&& call.channel == channel
+	{
+		for participant in &call.participants {
+			let name = if Some(participant.user) == own {
+				state
+					.user
+					.as_ref()
+					.map(|user| state.user_display_name(user).to_owned())
+			} else {
+				None
+			}
+			.or_else(|| {
+				state
+					.voice
+					.roster
+					.iter()
+					.find(|entry| entry.guild == guild && entry.participant.user == participant.user)
+					.map(|entry| {
+						entry
+							.member
+							.as_ref()
+							.map(|member| {
+								member
+									.nick
+									.clone()
+									.filter(|nick| !nick.is_empty())
+									.unwrap_or_else(|| {
+										state
+											
+											.user_display_name(&member.user)
+											.to_owned()
+									})
+							})
+							.unwrap_or_else(|| format!("User {}", participant.user.0))
+					})
+			})
+			.unwrap_or_else(|| format!("User {}", participant.user.0));
+			if !names.contains(&name) {
+				names.push(name);
+			}
+		}
+	}
+	names.truncate(64);
+	names
+}
+
+pub fn guild_json(state: &State, guild_id: Id, images: &Registry) -> Option<Value> {
+	let guild = state.guild(guild_id)?;
+	let icon = images.id_for(
+		guild
+			.icon
+			.as_deref()
+			.and_then(|hash| images::guild_icon_url(guild.id, hash)),
+	);
+	// Visible channels of this guild: categories, voice/stage channels and text-supporting
+	// channels the account can view. Order is reconstructed below the way Discord mobile
+	// displays it: uncategorised channels first, then each category followed by its own
+	// children.
+	let visible: Vec<&Channel> = state
+		.channels
+		.iter()
+		.filter(|channel| channel.guild == Some(guild_id))
+		.filter(|channel| {
+			channel.kind == 4 || channel.is_guild_voice() || channel.supports_text()
+		})
+		.filter(|channel| channel.kind == 4 || state.can_view(channel.id))
+		.collect();
+
+	let mut categories: Vec<&Channel> = visible
+		.iter()
+		.copied()
+		.filter(|channel| channel.kind == 4)
+		.collect();
+	categories.sort_by_key(|channel| (channel.position, channel.id));
+	let category_ids: std::collections::BTreeSet<Id> =
+		categories.iter().map(|category| category.id).collect();
+
+	// A channel whose parent is missing or not a visible category of this guild is shown at
+	// the top level, before every category.
+	let mut uncategorised: Vec<&Channel> = visible
+		.iter()
+		.copied()
+		.filter(|channel| channel.kind != 4)
+		.filter(|channel| {
+			channel
+				.parent_id
+				.is_none_or(|parent| !category_ids.contains(&parent))
+		})
+		.collect();
+	uncategorised.sort_by_key(|channel| (channel.position, channel.id));
+
+	let mut ordered: Vec<&Channel> = uncategorised;
+	for category in categories {
+		let mut children: Vec<&Channel> = visible
+			.iter()
+			.copied()
+			.filter(|channel| channel.kind != 4 && channel.parent_id == Some(category.id))
+			.collect();
+		if children.is_empty() {
+			// Discord hides categories that have no visible channels.
+			continue;
+		}
+		children.sort_by_key(|channel| (channel.position, channel.id));
+		ordered.push(category);
+		ordered.extend(children);
+	}
+
+	let rows: Vec<Value> = ordered
+		.into_iter()
+		.take(500)
+		.map(|channel| {
+			let kind = channel_type(channel);
+			let (unread, mention) = if kind == "category" {
+				(0, false)
+			} else {
+				unread_of(state, channel)
+			};
+			let members = if kind == "voice" {
+				voice_members(state, guild_id, channel.id)
+			} else {
+				Vec::new()
+			};
+			json!({
+				"id": channel.id.to_string(),
+				"name": channel.name,
+				"type": kind,
+				"unread": unread,
+				"mention": mention,
+				"members": members,
+			})
+		})
+		.collect();
+	Some(json!({
+		"t": "guild",
+		"id": guild.id.to_string(),
+		"name": guild.name,
+		"icon": icon,
+		"color": 0,
+		"channels": rows,
+	}))
+}
+
+/// Convert one message into the protocol message object.
+pub fn message_json(
+	state: &State,
+	message: &Message,
+	images: &Registry,
+	known_names: &HashMap<Id, String>,
+) -> Value {
+	let own_id = state.user.as_ref().map(|user| user.id);
+	let author = if message.is_system() {
+		state
+			
+			.message_author_name(message)
+			.to_owned()
+	} else {
+		let from_known = known_names.get(&message.author.id).cloned();
+		from_known.unwrap_or_else(|| state.message_author_name(message).to_owned())
+	};
+	let text = if message.is_system() {
+		let summary = message.display_text().into_owned();
+		strip_custom_emoji(&summary)
+	} else {
+		strip_custom_emoji(&message.content)
+	};
+	let mentions: Vec<String> = message
+		.mentions
+		.iter()
+		.take(32)
+		.map(|user| {
+			known_names
+				.get(&user.id)
+				.cloned()
+				.unwrap_or_else(|| state.user_display_name(user).to_owned())
+		})
+		.collect();
+	let reply = message
+		.reply_to
+		.and_then(|id| {
+			state.timeline.get_display(id).map(|original| {
+				state
+					
+					.message_author_name(original)
+					.to_owned()
+			})
+		})
+		.unwrap_or_default();
+	let attachment = attachment_placeholder(message);
+	// Highest coloured role on the member, falling back to the message's roles and 0.
+	let color = state.message_author_color(message).unwrap_or(0);
+	json!({
+		"id": message.id.to_string(),
+		"author": author,
+		"author_id": message.author.id.to_string(),
+		"avatar": avatar_id(images, &message.author),
+		"color": color,
+		"time": format_time_ms(snowflake_time_ms(message.id)),
+		"text": text,
+		"own": own_id == Some(message.author.id),
+		"system": message.is_system(),
+		"mentions": mentions,
+		"reply": reply,
+		"attachment": attachment,
+		"edited": message.edited,
+	})
+}
+
+/// Names of users currently typing in the selected channel (bounded to 8).
+pub fn typing_names(state: &State, now: std::time::Instant) -> Vec<String> {
+	let Some(channel) = state.selected else {
+		return Vec::new();
+	};
+	let Some(known) = state.channel(channel) else {
+		return Vec::new();
+	};
+	state
+		.typing_users(now)
+		.take(8)
+		.map(|user| {
+			known
+				.recipients
+				.iter()
+				.find(|recipient| recipient.id == user)
+				.map(|recipient| state.user_display_name(recipient).to_owned())
+				.unwrap_or_else(|| format!("User {}", user.0))
+		})
+		.collect()
+}
+
+/// Full snapshot for an open conversation/channel. `call` is the call object to embed when the
+/// active or ringing call belongs to this channel.
+pub fn channel_json(
+	state: &State,
+	channel_id: Id,
+	images: &Registry,
+	call: Option<Value>,
+) -> Option<Value> {
+	let channel = state.channel(channel_id)?;
+	let guild = channel.guild.and_then(|guild| state.guild(guild));
+	let kind = if is_direct(channel) {
+		if channel.kind == 3 { "group" } else { "dm" }
+	} else if channel.is_guild_voice() {
+		"voice"
+	} else {
+		"text"
+	};
+	let title = conversation_name(state, channel);
+	let subtitle = if channel.guild.is_none() {
+		if channel.kind == 3 {
+			format!("{} people", group_people(state, channel))
+		} else {
+			String::new()
+		}
+	} else {
+		guild.map(|guild| guild.name.clone()).unwrap_or_default()
+	};
+	let icon = if is_direct(channel) {
+		images.id_for(dm_icon_url(state, channel))
+	} else {
+		guild
+			.and_then(|guild| {
+				guild
+					.icon
+					.as_deref()
+					.and_then(|hash| images::guild_icon_url(guild.id, hash))
+			})
+			.map(|url| images.id_for(Some(url)))
+			.unwrap_or(0)
+	};
+	let voice_members = if channel.is_guild_voice() {
+		channel
+			.guild
+			.map(|guild| voice_members(state, guild, channel_id))
+			.unwrap_or_default()
+	} else {
+		Vec::new()
+	};
+	let selected = state.selected == Some(channel_id);
+	let mut messages: Vec<Value> = Vec::new();
+	if selected {
+		let names = known_names_from_channel(state, channel);
+		let mut all: Vec<&Message> = state.timeline.iter().collect();
+		if all.len() > MAX_SNAPSHOT_MESSAGES {
+			all.drain(..all.len() - MAX_SNAPSHOT_MESSAGES);
+		}
+		for message in all {
+			messages.push(message_json(state, message, images, &names));
+		}
+	}
+	let typing = if selected {
+		typing_names(state, std::time::Instant::now())
+	} else {
+		Vec::new()
+	};
+	let has_more = selected
+		&& state.timeline.row_count() > 0
+		&& !state.older_exhausted
+		&& state.freshness == model::Freshness::Fresh;
+	let (unread, _) = unread_of(state, channel);
+	let mut value = json!({
+		"t": "channel",
+		"kind": kind,
+		"id": channel.id.to_string(),
+		"title": title,
+		"subtitle": subtitle,
+		"icon": icon,
+		"color": 0,
+		"voice_members": voice_members,
+		"can_call": is_direct(channel),
+		"messages": messages,
+		"typing": typing,
+		"has_more": has_more,
+		"unread": unread,
+	});
+	if let Some(call) = call {
+		value["call"] = call;
+	}
+	Some(value)
+}
+
+fn known_names_from_channel(state: &State, channel: &Channel) -> HashMap<Id, String> {
+	channel
+		.recipients
+		.iter()
+		.map(|user| (user.id, state.user_display_name(user).to_owned()))
+		.collect()
+}
+
+/// One `message` event payload.
+pub fn message_event_json(
+	state: &State,
+	channel: Id,
+	message: &Message,
+	images: &Registry,
+	known_names: &HashMap<Id, String>,
+) -> Value {
+	json!({
+		"t": "message",
+		"channel": channel.to_string(),
+		"message": message_json(state, message, images, known_names),
+	})
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifySpec {
+	pub kind: &'static str,
+	pub title: String,
+	pub text: String,
+	pub duration_ms: u32,
+}
+
+/// Decide whether a new incoming message raises a game toast, following the spec:
+/// DMs and group DMs always (unless that conversation is open), server channels only when the
+/// account is mentioned (and the channel is not open), never own or system messages.
+pub fn notify_for_message(
+	state: &State,
+	message: &Message,
+	open_conversation: Option<Id>,
+) -> Option<NotifySpec> {
+	if message.is_system() || message.ephemeral {
+		return None;
+	}
+	let own = state.user.as_ref()?.id;
+	if message.author.id == own {
+		return None;
+	}
+	let channel = state.channel(message.channel)?;
+	if open_conversation == Some(message.channel) {
+		return None;
+	}
+	if !(channel.supports_text()) || !state.can_view(channel.id) {
+		return None;
+	}
+	let author = state.message_author_name(message).to_owned();
+	let preview = message_preview(message);
+	if channel.guild.is_none() && is_direct(channel) {
+		// Full toast text in `title` ("Alex: are you on tonight?") as the mod expects; `text`
+		// carries the trimmed preview for consumers that compose title/text themselves.
+		let text = truncate_chars(&preview, TOAST_MAX_CHARS);
+		let title = if preview.is_empty() {
+			truncate_chars(&author, TOAST_MAX_CHARS)
+		} else {
+			truncate_chars(&format!("{author}: {preview}"), TOAST_MAX_CHARS)
+		};
+		return Some(NotifySpec {
+			kind: "dm",
+			title,
+			text,
+			duration_ms: 4500,
+		});
+	}
+	let mentioned = message.mentions.iter().any(|user| user.id == own) || message.mention_everyone;
+	if channel.guild.is_some() && mentioned {
+		let channel_name = format!("#{}", channel.name);
+		let title = truncate_chars(
+			&format!("{author} mentioned you in {channel_name}: {preview}"),
+			TOAST_MAX_CHARS,
+		);
+		let body = if preview.is_empty() {
+			format!("{author} mentioned you")
+		} else {
+			format!("{author} mentioned you: {preview}")
+		};
+		return Some(NotifySpec {
+			kind: "mention",
+			title,
+			text: truncate_chars(&body, TOAST_MAX_CHARS),
+			duration_ms: 4500,
+		});
+	}
+	None
+}
+
+/// Names in a DM/group call, caller first.
+fn call_names(state: &State, channel: &Channel) -> (String, Vec<String>) {
+	let own = state.user.as_ref().map(|user| user.id);
+	let recipient_names = |user: &User| state.user_display_name(user).to_owned();
+	// Ringing users other than this account are the caller candidates.
+	let ringing = state.voice.ringing(channel.id);
+	let mut caller = channel
+		.recipients
+		.iter()
+		.find(|user| Some(user.id) != own && ringing.contains(&user.id))
+		.map(recipient_names);
+	if caller.is_none() {
+		caller = channel
+			.recipients
+			.iter()
+			.find(|user| Some(user.id) != own)
+			.map(recipient_names);
+	}
+	let caller = caller.unwrap_or_else(|| conversation_name(state, channel));
+	let mut names = vec![caller.clone()];
+	// Other recipients, then connected participants, caller first.
+	for user in &channel.recipients {
+		if Some(user.id) == own {
+			continue;
+		}
+		let name = recipient_names(user);
+		if !names.contains(&name) {
+			names.push(name);
+		}
+	}
+	for participant in state.voice.dm_participants(channel.id) {
+		if Some(participant.user) == own {
+			continue;
+		}
+		let name = state
+			.voice
+			.roster
+			.iter()
+			.find(|entry| entry.guild == Id(0) || entry.participant.user == participant.user)
+			.and_then(|entry| entry.member.as_ref())
+			.map(|member| state.user_display_name(&member.user).to_owned())
+			.unwrap_or_else(|| format!("User {}", participant.user.0));
+		if !names.contains(&name) {
+			names.push(name);
+		}
+	}
+	(caller, names)
+}
+
+/// Toast for an incoming DM or group call. `None` for guild calls (never toasted).
+pub fn incoming_call_notify(state: &State, channel_id: Id) -> Option<NotifySpec> {
+	let channel = state.channel(channel_id)?;
+	if !is_direct(channel) {
+		return None;
+	}
+	let (caller, names) = call_names(state, channel);
+	let title = if channel.kind == 1 {
+		format!("{caller} is calling you")
+	} else {
+		const SHOWN: usize = 3;
+		let shown = if names.len() > SHOWN {
+			format!("{} +{}", names[..SHOWN].join(", "), names.len() - SHOWN)
+		} else {
+			names.join(", ")
+		};
+		format!("{caller} started a group call · {shown}")
+	};
+	let title = truncate_chars(&title, TOAST_MAX_CHARS);
+	Some(NotifySpec {
+		kind: if channel.kind == 1 { "call_dm" } else { "call_group" },
+		title,
+		text: String::new(),
+		duration_ms: 6000,
+	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use model::Id;
+
+	fn registry() -> Registry {
+		let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+		Registry::new(tx)
+	}
+
+	#[test]
+	fn snowflake_and_time_helpers_are_sane() {
+		// Snowflake for 2023-01-01T00:00:00Z is (ms - epoch) << 22.
+		let ms = 1_672_531_200_000i64;
+		let id = Id(((ms - DISCORD_EPOCH_MS) as u64) << 22);
+		assert_eq!(snowflake_time_ms(id), ms);
+		assert_eq!(format_time_ms(0), "");
+		assert!(format_time_ms(ms).contains(':'));
+	}
+
+	#[test]
+	fn custom_emoji_tags_become_names_and_prose_is_untouched() {
+		assert_eq!(strip_custom_emoji("hi <:wave:123456>!"), "hi :wave:!");
+		assert_eq!(strip_custom_emoji("<a:party:99> yay"), ":party: yay");
+		assert_eq!(strip_custom_emoji("a < b > c"), "a < b > c");
+		assert_eq!(strip_custom_emoji("bad <:x:notdigits>"), "bad <:x:notdigits>");
+	}
+
+	#[test]
+	fn message_text_is_trimmed_to_2000_chars_without_breaking_unicode() {
+		let long = "é".repeat(2100);
+		let trimmed = trim_message_text(&long, 2000);
+		assert_eq!(trimmed.chars().count(), 2000);
+		assert!(trimmed.chars().all(|c| c == 'é'));
+		assert_eq!(trim_message_text("short", 2000), "short");
+	}
+
+	#[test]
+	fn previews_are_truncated_with_an_ellipsis() {
+		let text = "x".repeat(300);
+		let short = truncate_chars(&text, 120);
+		assert_eq!(short.chars().count(), 120);
+		assert!(short.ends_with('…'));
+		assert_eq!(truncate_chars("ok", 120), "ok");
+	}
+
+	#[test]
+	fn attachment_placeholders_cover_image_video_file() {
+		let mut message = test_support::message(10, Id(20));
+		assert_eq!(attachment_placeholder(&message), "");
+		message.attachments = vec![
+			model::Attachment {
+				id: Id(1),
+				filename: "cat.PNG".into(),
+				description: None,
+				content_type: Some("image/png".into()),
+				size: 10,
+				media: model::EmbedMedia::default(),
+				spoiler: false,
+				duration_ms: None,
+				waveform: Vec::new(),
+			},
+			model::Attachment {
+				id: Id(2),
+				filename: "clip.mp4".into(),
+				description: None,
+				content_type: Some("video/mp4".into()),
+				size: 10,
+				media: model::EmbedMedia::default(),
+				spoiler: false,
+				duration_ms: None,
+				waveform: Vec::new(),
+			},
+			model::Attachment {
+				id: Id(3),
+				filename: "notes.txt".into(),
+				description: None,
+				content_type: Some("text/plain".into()),
+				size: 10,
+				media: model::EmbedMedia::default(),
+				spoiler: false,
+				duration_ms: None,
+				waveform: Vec::new(),
+			},
+		];
+		assert_eq!(attachment_placeholder(&message), "[image] [video] [file]");
+	}
+
+	#[test]
+	fn fixture_state_projects_home_guild_channel_friends_and_messages() {
+		let state = test_support::chat_demo_state();
+		assert_eq!(state.selected, Some(Id(20)));
+		let registry = registry();
+
+		let channel = channel_json(&state, Id(20), &registry, None).unwrap();
+		assert_eq!(channel["kind"], "text");
+		assert_eq!(channel["title"], "getting-started");
+		let messages = channel["messages"].as_array().unwrap();
+		assert!(!messages.is_empty());
+		for message in messages {
+			for key in [
+				"id", "author", "author_id", "avatar", "color", "time", "text", "own", "system",
+				"mentions", "reply", "attachment", "edited",
+			] {
+				assert!(message.get(key).is_some(), "message missing {key}: {message}");
+			}
+		}
+
+		assert!(messages.iter().any(|m| !m["mentions"].as_array().unwrap().is_empty()));
+		assert!(messages.iter().any(|m| !m["reply"].as_str().unwrap().is_empty()));
+		// chat_demo_state gives role 101 colour 0x68ada4 to several message authors.
+		assert!(
+			messages
+				.iter()
+				.any(|m| m["color"].as_u64() == Some(0x68ada4)),
+			"role colour should be resolved from state roles"
+		);
+
+		let home = dms_home_json(&state, &registry, &Previews::new());
+		assert_eq!(home["t"], "dms_home");
+		assert_eq!(home["you"]["display"], "You (synthetic)");
+		assert!(home["servers"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|server| server["name"] == "Synthetic workspace"));
+		let group = home["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|row| row["is_group"] == true)
+			.expect("fixture has a group DM");
+		assert!(group["name"].as_str().unwrap().contains("Weekend plans"));
+
+		let guild = guild_json(&state, Id(10), &registry).unwrap();
+		let channels = guild["channels"].as_array().unwrap();
+		assert!(channels.iter().any(|c| c["type"] == "category"));
+		assert!(channels.iter().any(|c| c["type"] == "text"));
+		assert!(channels.iter().all(|c| c.get("members").is_some()));
+
+		let friends = friends_json(&test_support::friends_demo_state(), &registry);
+		assert!(!friends["items"].as_array().unwrap().is_empty());
+		for item in friends["items"].as_array().unwrap() {
+			assert!(item["name"].as_str().is_some_and(|name| !name.is_empty()));
+			assert!(item["avatar"].as_u64().is_some());
+		}
+	}
+
+	#[test]
+	fn fixture_call_object_matches_protocol_shape() {
+		use crate::voice::{call_json, call_json_from, idle_call_json};
+		let mut state = test_support::call_demo_state();
+		let call = call_json(&state, "AB12-CD34", false);
+		assert_eq!(call["state"], "connected");
+		assert_eq!(call["kind"], "dm");
+		assert_eq!(call["title"], "Robin (synthetic)");
+		assert_eq!(call["subtitle"], "Voice call");
+		assert!(call["started_at"].as_u64().unwrap() > 0);
+		assert_eq!(call["privacy_code"], "AB12-CD34");
+		assert_eq!(call["muted"], false);
+		let channel = call_json_from(&state, "", false, Some(1234));
+		assert_eq!(channel["started_at"], 1234);
+		// A ringing incoming call becomes ringing_in once no local call is active.
+		state.voice.active = None;
+		state.voice.incoming = Some(Id(22));
+		let incoming = call_json(&state, "", false);
+		assert_eq!(incoming["state"], "ringing_in");
+		assert_eq!(incoming["kind"], "dm");
+		assert_eq!(incoming["title"], "Robin (synthetic)");
+		let notify = incoming_call_notify(&state, Id(22)).unwrap();
+		assert_eq!(notify.kind, "call_dm");
+		assert!(notify.title.ends_with("is calling you"));
+		assert_eq!(notify.text, "");
+		let idle = idle_call_json(true);
+		assert_eq!(idle["state"], "idle");
+		assert_eq!(idle["kind"], "none");
+		assert_eq!(idle["muted"], true);
+	}
+
+	#[test]
+	fn notification_rules_cover_dm_mention_attachment_own_and_open_suppression() {
+		let state = test_support::demo_state();
+		let own = state.user.as_ref().unwrap().id;
+
+		// Incoming guild message with a direct mention.
+		let mut mention = test_support::message(501, Id(20));
+		mention.content = "hey @you look at this".into();
+		mention.mentions = vec![model::User {
+			id: own,
+			name: "You (synthetic)".into(),
+			..mention.author.clone()
+		}];
+		let spec = notify_for_message(&state, &mention, None).unwrap();
+		assert_eq!(spec.kind, "mention");
+		assert!(spec.title.contains("mentioned you in #getting-started: hey @you look at this"));
+		assert!(spec.title.chars().count() <= TOAST_MAX_CHARS);
+		assert!(spec.text.contains("mentioned you: hey @you look at this"));
+		// Suppressed when that channel is open.
+		assert!(notify_for_message(&state, &mention, Some(Id(20))).is_none());
+
+		// Ordinary server message: never notified.
+		let ordinary = test_support::message(503, Id(20));
+		assert!(notify_for_message(&state, &ordinary, None).is_none());
+
+		// Own message (even id → author id 1): never notified.
+		let own_message = test_support::message(502, Id(22));
+		assert_eq!(own_message.author.id, own);
+		assert!(notify_for_message(&state, &own_message, None).is_none());
+
+		// Incoming DM with an attachment-only body shows the placeholder.
+		let mut dm = test_support::message(505, Id(22));
+		assert_ne!(dm.author.id, own);
+		dm.content = String::new();
+		dm.mentions.clear();
+		dm.attachments = vec![model::Attachment {
+			id: Id(1),
+			filename: "photo.jpg".into(),
+			description: None,
+			content_type: Some("image/jpeg".into()),
+			size: 10,
+			media: model::EmbedMedia::default(),
+			spoiler: false,
+			duration_ms: None,
+			waveform: Vec::new(),
+		}];
+		let spec = notify_for_message(&state, &dm, None).unwrap();
+		assert_eq!(spec.kind, "dm");
+		assert_eq!(spec.title, "Robin (synthetic): [image]");
+		assert_eq!(spec.text, "[image]");
+		assert!(notify_for_message(&state, &dm, Some(Id(22))).is_none());
+
+		// Long previews are bounded well under the 200-char toast limit.
+		let mut long = dm.clone();
+		long.content = "word ".repeat(200);
+		long.attachments.clear();
+		long.mentions.clear();
+		let spec = notify_for_message(&state, &long, None).unwrap();
+		assert!(spec.text.chars().count() <= TOAST_MAX_CHARS);
+		assert!(spec.title.chars().count() <= TOAST_MAX_CHARS);
+
+		// Previews and unread total are bounded and monotonic.
+		let mut previews = Previews::new();
+		let mut first = test_support::message(601, Id(22));
+		first.content = "hello".into();
+		previews.observe(&first);
+		let mut older = test_support::message(599, Id(22));
+		older.content = "stale".into();
+		previews.observe(&older);
+		assert_eq!(previews.get(Id(22)).unwrap().text, "hello");
+		assert!(total_unread(&state) > 0, "fixture READY carries unread read-state rows");
+	}
+
+	#[test]
+	fn rest_preview_parsing_and_dm_row_merge_use_synthetic_cache() {
+		use std::collections::HashSet;
+		let rest = json!({
+			"id": "123456789012345678",
+			"content": "  hey   <:wave:42> **there**  ",
+			"timestamp": "2026-12-29T12:34:56.000Z",
+			"author": {"username": "robin_username", "global_name": "Robin"},
+			"attachments": []
+		});
+		let parsed = preview_from_rest(&rest).unwrap();
+		assert_eq!(parsed.author, "Robin");
+		assert_eq!(parsed.text, "hey :wave: **there**");
+		assert_eq!(parsed.message_id, 123_456_789_012_345_678);
+		let expected_ms = time::OffsetDateTime::parse(
+			"2026-12-29T12:34:56Z",
+			&time::format_description::well_known::Rfc3339,
+		)
+		.unwrap()
+		.unix_timestamp()
+			* 1000;
+		assert_eq!(parsed.time_ms, expected_ms);
+
+		let attachment_only = json!({
+			"id": "42",
+			"content": "",
+			"author": {"username": "sam"},
+			"attachments": [{"filename": "clip.mp4", "content_type": "video/mp4"}]
+		});
+		let parsed_attachment = preview_from_rest(&attachment_only).unwrap();
+		assert_eq!(parsed_attachment.text, "[video]");
+		assert_eq!(parsed_attachment.author, "sam");
+		assert!(preview_from_rest(&json!({"content": "missing id"})).is_none());
+
+		let state = test_support::demo_state();
+		let registry = registry();
+		let mut previews = Previews::new();
+		let dm = Id(22);
+		let prefetched = Preview {
+			text: "see you tonight".into(),
+			author: "Robin".into(),
+			time_ms: parsed.time_ms,
+			message_id: 5000,
+		};
+		assert!(previews.apply_prefetch(dm, prefetched.clone()));
+		// An older/equal prefetch never replaces a newer cached preview.
+		assert!(!previews.apply_prefetch(
+			dm,
+			Preview {
+				message_id: 4000,
+				..prefetched.clone()
+			}
+		));
+		let channel = state.channel(dm).unwrap();
+		let row = dm_row_json(&state, channel, &registry, &previews);
+		assert_eq!(row["preview"], "see you tonight");
+		assert_eq!(row["time"], format_time_ms(parsed.time_ms));
+
+		// A newer live message wins over the prefetched preview.
+		let mut live = test_support::message(6000, dm);
+		live.content = "live message".into();
+		previews.observe_named(&live, "Robin");
+		assert_eq!(previews.get(dm).unwrap().text, "live message");
+		assert_eq!(previews.get(dm).unwrap().author, "Robin");
+		assert!(!previews.apply_prefetch(dm, prefetched));
+
+		// Group DM rows prefix the author; 1:1 rows show the text alone.
+		let group = direct_channels(&state)
+			.into_iter()
+			.find(|channel| channel.kind == 3)
+			.expect("fixture has a group DM");
+		let group_id = group.id;
+		assert!(previews.apply_prefetch(
+			group_id,
+			Preview {
+				text: "bringing snacks".into(),
+				author: "Sam".into(),
+				time_ms: parsed.time_ms,
+				message_id: 7000,
+			}
+		));
+		let group_row = dm_row_json(&state, group, &registry, &previews);
+		assert_eq!(group_row["preview"], "Sam: bringing snacks");
+
+		// Prefetch selection is bounded, skips cached channels and already requested ones.
+		let mut requested = HashSet::new();
+		let selected = channels_needing_preview(&state, &previews, &requested, 25);
+		assert!(!selected.contains(&dm));
+		assert!(!selected.contains(&group_id));
+		let all = channels_needing_preview(&state, &Previews::new(), &requested, 25);
+		assert!(all.len() <= 25);
+		assert!(all.contains(&dm));
+		let limited = channels_needing_preview(&state, &Previews::new(), &requested, 1);
+		assert_eq!(limited.len(), 1);
+		requested.insert(limited[0]);
+		let after = channels_needing_preview(&state, &Previews::new(), &requested, 25);
+		assert!(!after.contains(&limited[0]));
+	}
+
+	#[test]
+	fn guild_channels_are_grouped_by_category_in_discord_order() {
+		let mut state = test_support::chat_demo_state();
+		let guild = Id(10);
+		let template = state
+			.channels
+			.iter()
+			.find(|channel| channel.id == Id(20))
+			.unwrap()
+			.clone();
+		let mk = |id: u64, name: &str, kind: u8, parent: Option<u64>, position: i32| {
+			let mut channel = template.clone();
+			channel.id = Id(id);
+			channel.name = name.to_owned();
+			channel.kind = kind;
+			channel.parent_id = parent.map(Id);
+			channel.position = position;
+			channel.guild = Some(guild);
+			channel.recipients.clear();
+			channel
+		};
+		// Categories at positions Information 0, Games 1, Text Channels 2, Voice Channels 3,
+		// Empty Category 4. Child positions are interleaved across categories like the buggy
+		// real-server layout that the old global sort jumbled.
+		state.channels = vec![
+			mk(100, "Information", 4, None, 0),
+			mk(101, "Games", 4, None, 1),
+			mk(102, "Text Channels", 4, None, 2),
+			mk(103, "Voice Channels", 4, None, 3),
+			mk(104, "Empty Category", 4, None, 4),
+			// Information
+			mk(200, "announcements", 0, Some(100), 1),
+			mk(201, "rules", 0, Some(100), 5),
+			// Games (voice channel has the lowest numeric position, as in the bug)
+			mk(502, "party-games", 2, Some(101), 0),
+			mk(501, "valorant", 0, Some(101), 1),
+			mk(500, "minecraft", 0, Some(101), 2),
+			// Text Channels
+			mk(300, "general", 0, Some(102), 0),
+			mk(302, "clips", 0, Some(102), 2),
+			mk(301, "off-topic", 0, Some(102), 4),
+			// Voice Channels (one stage channel at position 1)
+			mk(400, "Lounge", 2, Some(103), 0),
+			mk(701, "Stage", 13, Some(103), 1),
+			mk(401, "Racing", 2, Some(103), 3),
+			// Uncategorised: no parent, and a dangling parent that is not a visible category.
+			mk(600, "welcome", 0, None, 2),
+			mk(601, "status", 0, None, 0),
+			mk(602, "orphan", 0, Some(9999), 0),
+			// Not displayable / unsupported kinds are filtered out.
+			mk(702, "forum-post-kind", 15, Some(102), 3),
+			mk(703, "store", 6, None, 0),
+		];
+		state
+			.permissions
+			.replace(test_support::permission_snapshot(&state))
+			.unwrap();
+		state.invalidate_navigation();
+		let registry = registry();
+		let guild_json = guild_json(&state, guild, &registry).unwrap();
+		let rows = guild_json["channels"].as_array().unwrap();
+		let ids: Vec<&str> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+		assert_eq!(
+			ids,
+			vec![
+				"601", "602", "600", // uncategorised first, by (position, id)
+				"100", "200", "201", // Information + its channels
+				"101", "502", "501", "500", // Games + its channels (voice first by position)
+				"102", "300", "302", "301", // Text Channels + its channels
+				"103", "400", "701", "401", // Voice Channels + its channels (stage included)
+			]
+		);
+		// Empty category 104 and unsupported kinds 702/703 are omitted.
+		assert!(!ids.contains(&"104"));
+		assert!(!ids.contains(&"702"));
+		assert!(!ids.contains(&"703"));
+		// Row shape and types are preserved.
+		let by_id = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap();
+		assert_eq!(by_id("100")["type"], "category");
+		assert_eq!(by_id("100")["name"], "Information");
+		assert_eq!(by_id("103")["type"], "category");
+		assert_eq!(by_id("502")["type"], "voice");
+		assert_eq!(by_id("701")["type"], "voice");
+		assert_eq!(by_id("400")["type"], "voice");
+		assert_eq!(by_id("300")["type"], "text");
+		assert_eq!(by_id("601")["type"], "text");
+		for row in rows {
+			let object = row.as_object().unwrap();
+			assert_eq!(object.len(), 6, "unexpected fields: {row}");
+			for key in ["id", "name", "type", "unread", "mention", "members"] {
+				assert!(object.contains_key(key), "missing {key}: {row}");
+			}
+			assert!(row["members"].is_array());
+		}
+	}
+}

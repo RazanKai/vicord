@@ -1,0 +1,310 @@
+# Vicord
+
+**Discord on the GTA VI in-game phone — a native PengVIn mod.**
+
+Vicord adds a round **Vicord** app to your in-game phone that looks and works like the Discord
+mobile app: Onyx dark theme with Discord's blurple accent, the server rail on the left, Messages/
+DMs, friends, server channels, grouped chats, the pill chat bar and the You Bar. It signs in to
+your own Discord account and supports **text and voice only**: DMs, group DMs, server text
+channels, 1-to-1 DM calls, group DM calls and server voice channels. There is **no video, screen
+sharing or camera**.
+
+Calls run **in the background** through the game's audio (headphones or speakers), never through
+the game's own phone-call screen. There is no hold-the-phone-to-your-ear animation; you keep
+playing while the call stays live, even if you close Vicord or put the phone away. All call
+controls (Answer, Decline, Mute, Hang up) live only inside the Vicord phone app, in the
+Discord-style call bar and incoming call card. Incoming DMs, @mentions and calls appear in the
+game's own bottom-right phone notification (incoming-call style for calls).
+
+## Install (ready-made package)
+
+1. **Download** the latest `Vicord-*.zip` from the **Releases** page of this repository and extract
+   it. The zip contains a folder called `package/` with everything Vicord needs.
+2. **Copy that folder into your PengVIn mods folder and name it `vicord`.** You should end up with
+   a folder like:
+   `<your PengVIn mods folder>/vicord/mod.toml` (next to `libvicord.so`, `vicord-helper`, `fonts/`,
+   `assets/`, `icon.png`, `README.md`).
+   - Your mods folder is the one configured in the PengVIn Launcher → **Mods** tab (or `[title]
+     mods = "..."` in PengVIn's `config.toml`; on this kind of setup it is usually
+     `.../xdg-data/PengVIn/mods`). If Pingu or VISE are already installed, it is the same folder
+     they live in.
+3. **Enable Vicord:** open **PengVIn Launcher → Mods** and switch **Vicord** on. (Or add
+   `vicord = true` under `[enabled]` in `<mods folder>/.pengvin/state.toml`.) A newly copied mod
+   starts disabled by default, so this step is required.
+4. **Start GTA VI through PengVIn** (fully close and restart it if it was already running — native
+   mods only load at launch).
+5. Open the round **Vicord** tile on the in-game phone home screen and sign in once — see
+   [First sign-in](#first-sign-in-once-on-the-pc) below.
+
+No VISE, no Luau and no separately started program is needed. PengVIn's `network = true` permission
+lets Vicord launch its bundled helper `vicord-helper` on the PC with real internet access while the
+game itself stays network-isolated. The helper closes when Vicord unloads.
+
+## What you need
+
+- GTA VI **1.0.2.1** running through **PengVIn for Linux** (native mod interface 1.7 or newer;
+  tested with 1.10). Other game versions or Windows PengVIn are not supported by this build.
+- The Vicord package folder in PengVIn's mods folder, enabled before the game starts (steps above).
+- A personal Discord account and an internet connection on the PC. Vicord is a personal-use
+  third-party client, **not** a bot; you sign in with your own account and accept that Discord
+  treats third-party clients with suspicion (see the note at the bottom).
+
+## First sign-in (once, on the PC)
+
+1. Open the round **Vicord** tile on the phone home screen. With no saved login, Vicord shows its
+   sign-in screen and offers to open the PC sign-in window.
+2. Press Enter/ACCEPT on **Open sign-in page** (or choose **Sign in again** in the mod settings).
+   Vicord opens a small local page in your normal web browser on the PC (`127.0.0.1` only).
+3. Sign in with your Discord account:
+   - **QR code** (easiest): scan it with the Discord app on your phone (User Settings → Scan QR
+     Code).
+   - **Email + password** (+ 2FA code if your account has it) on the page.
+   - **Token fallback**: paste a Discord account token into the page or into Vicord's sign-in
+     screen token field.
+   - If Discord asks for a **CAPTCHA or passkey**, use the QR code or the token fallback instead.
+4. The login is remembered in Vicord's own data folder (`<mods folder>/.pengvin/data/vicord/`),
+   in an owner-only file, so restarting the game keeps you signed in. **Sign out** clears it;
+   **Sign in again** opens the sign-in page again.
+
+If Discord is unreachable, Vicord shows `Connecting…` or `Offline` with a short reason and
+reconnects on its own; the game keeps running normally.
+
+## Using Vicord in game
+
+Open the **Vicord** tile on the phone home screen. The screen shows the Discord-mobile layout:
+
+- **Home** — left server rail (Messages icon + squircle server icons with unread dots/badges), the
+  Messages list (Friends pill, then DMs/group DMs with circular avatars, status dots, previews,
+  times and unread badges) and the **You Bar** at the bottom (avatar, name, status dot, bell).
+- **Friends** — your friends list with presence and activity.
+- **Server (Guild)** — categories and channels in their real Discord order (categories in their
+  saved order, each with its own channels in their saved order, uncategorised channels first), `#`
+  text channels and speaker voice channels, with the people connected to each voice channel listed
+  under it.
+- **Chat** — top bar with Back and Call buttons, grouped message rows (avatar, author, time,
+  bold/italic/underline/strikethrough/code, links, highlighted @mentions, reply reference, image/
+  file/video placeholders), typing indicator, unread divider, pill chat bar (`+`, input, keyboard,
+  emoji, send), and the **call bar** while a call/voice channel is active.
+- **Profile/settings** (from the You Bar) — your account name/avatar, connection state, and
+  Reconnect / Sign in again / Sign out / Back.
+
+### Controls
+
+The phone only passes button presses (no touch input). Everything works with the phone's keys,
+a controller, or the real keyboard:
+
+- **Phone buttons / controller**: arrows / D-pad move the selection, **Enter / A** (ACCEPT) opens
+  or confirms, **Esc / Backspace / B** (BACK) goes back, **Space / X** (FIRST) and **Tab / Y**
+  (SECOND) are the phone's quick-action keys (on a controller: X and Y). On the phone the same
+  actions are on the on-screen key legends.
+- **Real keyboard (while typing in a chat)**: letters go straight into the message, **Enter**
+  sends when the draft has text (on an empty draft it opens the on-screen keyboard), and
+  **Backspace/Delete** deletes. **Tab cycles focus** through the chat's Back/Call buttons, the
+  message list and the chat bar (`+`, input, keyboard, emoji, send) — real-keyboard Tab is not a
+  call shortcut; to call with the keyboard, Tab to the Call button and press Enter, or press
+  the phone/controller **SECOND (Y)** key. **Esc** closes the on-screen keyboard/emoji picker or
+  leaves the chat.
+- **Home**: LEFT/RIGHT switches between the server rail and the Messages list; **UP from the top
+  item** (the Friends pill on Messages, or the Messages icon on the rail) enters the call bar
+  when a call is active; DOWN past the last DM reaches the You Bar; ACCEPT opens a DM, the
+  Friends pill, a server in the rail, your profile (You Bar), or switches back to Messages.
+- **Chat**: typing is active immediately — use the **real keyboard** straight away, or press
+  Enter/ACCEPT on the keyboard icon (or Enter on an empty draft) to open **Vicord's on-screen
+  keyboard** (arrows move keys, ACCEPT types the highlighted key, FIRST deletes,
+  SECOND/DONE/BACK closes; Shift toggles capitals; real keyboard works in parallel).
+  **FIRST (X on controller / phone FIRST key)** opens the emoji picker (arrows move, ACCEPT
+  inserts, BACK/SECOND closes). **SECOND (Y on controller / phone SECOND key)** starts a
+  DM/group call (same as the Call button in the top bar). **UP** from the composer enters the
+  message list; UP scrolls older messages and, once at the top, UP again moves to the top bar
+  (Call/Back); UP from there enters the call bar.
+- **Guild**: channels are focusable (categories are skipped); ACCEPT opens a `#` text channel or
+  joins a voice channel; BACK returns to Messages.
+- **Call bar** (while ringing out, connecting, connected, or in a server voice channel): focus it
+  with **UP** from the top of a screen (top channel/row, or via the chat's top bar as above);
+  **LEFT/RIGHT** picks Mute or the red Hang up button, **ACCEPT** toggles mute / hangs up,
+  DOWN/BACK leaves the call bar.
+- **Incoming call card**: shown inside Vicord for DM and group calls. **LEFT/RIGHT** picks
+  Decline/Answer, **ACCEPT** confirms; **FIRST (X on controller / phone FIRST key)** answers
+  immediately, **SECOND (Y on controller / phone SECOND key)** declines immediately.
+- **Sign-in screen**: UP/DOWN picks Open sign-in page / token field / Sign in with token / Cancel;
+  typing enters a token when the token field is focused; ACCEPT opens the on-screen keyboard;
+  Enter submits a non-empty token.
+
+### Calls and voice
+
+- 1-to-1 DM calls and group DM calls start from the Call button in the chat's top bar, or the
+  controller **Y / SECOND** key. (On the real keyboard, Tab cycles chat focus; focus the Call
+  button with Tab and press Enter, or use a controller's Y.) Server voice channels join when you
+  choose a voice channel in a server's channel list; the channel shows who is connected.
+- Other people's voice comes through the **game's audio output** (so headphones and game volume
+  work as usual, mixed with game sound). Your **PC's default microphone** sends your voice; mic
+  mode is open mic with a mute toggle. Microphone **noise suppression (RNNoise) is on**; **echo
+  cancellation is not applied**, so headphones are recommended (speakers can echo back to the
+  other side).
+- One voice connection at a time: starting or joining another leaves the previous one, like
+  Discord.
+- A call keeps running while you close Vicord, open another phone app or put the phone away;
+  reopening Vicord shows the call bar with the running timer. Answer/Decline/Mute/Hang up exist
+  only in Vicord — there is no game call screen or off-phone hang-up control, and the game's own
+  call/phone-line state is never touched.
+
+### Notifications and sounds
+
+While you play, Vicord shows notifications in **the game's own bottom-right phone notification
+pill** (the same native incoming-message style the title uses for phone texts) with a notification
+chime:
+
+- **DM / group DM message**: `Alex: are you on tonight?`
+- **Server @mention**: `Alex mentioned you in #general: @you …` (ordinary server messages do not
+  notify)
+- **Incoming 1-to-1 call**: `Alex is calling you` — shown in the game's incoming-call notification
+  style (green call badge)
+- **Incoming group call**: `Alex started a group call · Alex, Sam, Jo` (first three names, then
+  ` +N` if more) — same incoming-call notification style
+
+A notification is suppressed for the conversation you currently have open on the phone (closing
+the phone or leaving that chat lets its notifications appear again). Only DM and @mention
+notifications (and the helper's unread count) set the tile unread dot; incoming-call notifications
+only show the notification and chime. **Server voice-channel activity never raises a notification
+or sound** — it only shows inside Vicord's channel list, the same way real Discord does not notify
+for server voice channels. Each message or call event raises at most one notification and one
+chime.
+
+The native feed is ported from VISE's verified GTA VI 1.0.2.1 implementation (MIT) using PengVIn's
+guarded memory/Win64-call APIs. Vicord's notification labels are served by joining PengVIn's
+chained detour on the game's UI text getter (the same chain PengVIn uses for phone app names), so
+it coexists with VISE and other PengVIn mods and never stages a pre-boot patch on the text lookup
+function. If the native feed cannot be reached on a different game build, Vicord logs a warning
+once (see `…/PengVIn/mods/.pengvin/logs/vicord.log`, lines with "game notify") and falls back to
+PengVIn's simple corner toast (`host->toast`).
+
+### Settings buttons
+
+In **Pause → Settings → PengVIn → Mods → Vicord**:
+
+- **Reconnect** — drops and reconnects Vicord to Discord.
+- **Sign out** — signs out and clears the saved login.
+- **Sign in again** — opens the PC sign-in page.
+
+## What Vicord does not touch
+
+- **No game saves, Contacts or the built-in Messages app** are read or written. Vicord's own
+  settings and login live only in `<mods folder>/.pengvin/data/vicord/`.
+- No game calling API, phone-line state or phone close/put-away key injection: Discord voice is
+  background audio through PengVIn's audio stream, not the game's call system.
+- No telemetry.
+- While Vicord is open, the title's leftover phone-home prompts (SELECT / REMINDERS / EXIT) at the
+  bottom-right are hidden and restored when Vicord closes, using the same verified approach as
+  Pingu; it fails silently on other game builds.
+
+## Limits (v1 out of scope)
+
+- No video calls, screen sharing/Go Live, camera, voice messages, soundboard.
+- No GIFs, stickers, reactions, threads, forums, polls, apps/slash commands, file uploads, inline
+  image/attachment previews, link embeds, message editing/deleting or search.
+- No server administration, joining/leaving servers, friend-request management, profile editing,
+  Rich Presence/status editing, Nitro features, custom themes or light mode (Onyx dark only).
+- No notification/mute settings UI, per-server overrides or quiet hours; no push-to-talk and no
+  audio device pickers (system default mic, game audio output only). Only English UI, Linux only.
+- Microphone noise suppression (RNNoise) is on; echo cancellation and automatic gain control are
+  not included in this version, so headphones are recommended for open-mic calls (with speakers
+  others may hear an echo).
+- Messages are trimmed to Discord's 2000-character limit; recent history is loaded on demand and
+  kept only in a bounded session cache (no offline message cache across restarts).
+- Avatars, server icons and a bundled Twemoji subset are cached with bounded size limits.
+
+## Package files
+
+- `mod.toml` — PengVIn native mod manifest (`abi = "1.7"`, `network = true`).
+- `libvicord.so` — native mod: phone tile, Discord-mobile UI, input, helper supervision, native
+  game notification feed (with simple toast fallback), notification chime, background audio stream
+  playback, prompt guard.
+- `vicord-helper` — Rust helper (vendored Serein crates + Vicord bridge): Discord login, gateway,
+  text, voice, images, login page and local data folder (`--data-dir`). Started only through
+  PengVIn's network-enabled program runner; exits when its stdin closes.
+- `fonts/` — Inter (Regular, Medium, SemiBold) with `Inter-OFL.txt`.
+- `assets/icons/` — bundled Phosphor icon atlas (+ licences).
+- `assets/emoji/` — bundled Twemoji subset index and PNGs.
+- `icon.png` — 256×256 round Vicord tile icon for PengVIn's Mods page.
+- `LICENSES/` — third-party licence texts and notices.
+
+## Licences
+
+- Vicord and its helper: MIT OR Apache-2.0.
+- Serein (vendored, MIT OR Apache-2.0) and its third-party notices: see `LICENSES/serein/`
+  (including the vendored `davey` and `hpke-rs` licences).
+- Inter font: SIL Open Font License 1.1 (`LICENSES/Inter-OFL.txt`).
+- Phosphor icons: MIT (`LICENSES/Phosphor-LICENSE.txt`); Simple Icons: CC0 1.0.
+- Twemoji graphics: CC-BY 4.0; Twemoji code/Unicode mapping: MIT (`LICENSES/twemoji/`).
+- RNNoise denoiser via `nnnoiseless`: BSD-3-Clause style (`LICENSES/nnnoiseless-COPYING.txt`).
+- libopus (Opus codec): BSD-style with patent notes (`LICENSES/libopus-COPYING.txt`);
+  `opus2` bindings: MIT (`LICENSES/opus2-LICENSE-MIT.txt`).
+- BoringSSL composite licence as bundled by the `btls` fork (`LICENSES/BoringSSL-LICENSE.txt`);
+  `btls` / `btls-sys` / `wreq` crates: Apache-2.0 and MIT (`LICENSES/btls-*.txt`,
+  `LICENSES/wreq-LICENSE.txt`).
+
+## Troubleshooting
+
+- **No Vicord tile on the phone:** make sure the folder is named `vicord` inside the mods folder,
+  contains `mod.toml` + `libvicord.so` + `vicord-helper`, is switched on in PengVIn Launcher →
+  Mods, and that you fully restarted GTA VI through PengVIn. Check
+  `<mods folder>/.pengvin/logs/vicord.log` and the PengVIn run log for lines mentioning `vicord`
+  or `mods: failed to load`.
+- **Sign-in page does not open:** on Vicord's sign-in screen choose **Reopen sign-in page**
+  (the helper opens `http://127.0.0.1:<port>/l/<one-time-token>/` in your default browser); or
+  paste your Discord token into the phone's token field. If Discord asks for a CAPTCHA or passkey,
+  use the QR code (phone Discord app → User Settings → Scan QR Code) or the token fallback.
+- **Notifications look like a small dark-blue corner box instead of the game's bottom-right phone
+  pill:** the native notification feed fell back; check `vicord.log` for `game notify` lines.
+- **No voice audio / nobody hears you:** make sure the game's audio output and your PC's default
+  microphone are what you expect (Vicord uses the game's audio output and the PC default mic).
+  Headphones are recommended because echo cancellation is not included.
+- **Discord shows Offline/Connecting:** the connection reconnects on its own; the game keeps
+  running. Use **Reconnect** in Pause → Settings → PengVIn → Mods → Vicord if needed.
+
+## Building from source (for maintainers)
+
+You only need this if you want to change the code; players should use the ready-made zip from
+Releases.
+
+Requirements: Linux x86-64, g++ (C++17), CMake, Rust 1.100.1 via rustup, libclang, ALSA/Pulse
+development headers, and an internet connection on the first build (BoringSSL, Opus and OpenMLS
+are compiled from source). `helper/third_party/serein` is the vendored Serein fork
+(MIT/Apache-2.0).
+
+From this folder:
+
+```sh
+./build.sh              # builds libvicord.so (g++ C++17) and vicord-helper (Rust, release)
+tests/run_tests.sh      # C++ unit/UI/render/prompt-guard/notification tests, bridge protocol test,
+                        # fake-host entry smoke test, demo renders, Rust helper tests, package check
+./package.sh            # assembles dist/vicord/package/ and dist/vicord/Vicord-<version>.zip
+                        # (or <workspace-root>/dist/vicord when built inside the gta6-modding repo)
+tests/check_package.sh  # checks the assembled package files, licences and zip
+```
+
+The Rust helper uses Rust 1.100.1 (installed via rustup; `build.sh` selects it when available).
+`tests/entry_smoke` loads the real `libvicord.so` into a fake PengVIn host and runs the real
+`vicord-helper --demo` through a fake `programs.run` (with `PENGVIN_PROGRAM_NETWORK`), covering
+tile, drawing, input, notifications, call bar, in-app helper exit and shutdown. Set `VICORD_DEMO=1`
+in the game's environment to launch the helper in its offline demo mode (shows sample Discord data
+without a network account; used by tests).
+
+## Architecture (short)
+
+- `native/` — C++17 PengVIn native mod (`libvicord.so`): 512×1024 Discord-mobile UI renderer,
+  input/on-screen keyboard, helper supervision over local pipes, background voice playback through
+  PengVIn's audio streams, native game notification feed (ported from VISE's MIT GTA VI 1.0.2.1
+  implementation), title prompt guard.
+- `helper/` — Rust companion (`vicord-helper`): vendored Serein crates (Discord gateway, REST,
+  state, voice with Opus + DAVE v1, RNNoise) plus Vicord's bridge loop, local login page, view
+  model and image pipeline. Run only through PengVIn's network-enabled program runner.
+- `tests/`, `native/tests/` — offline verification suite (no Discord account needed).
+
+## Disclaimer
+
+Vicord is an unofficial, personal-use third-party Discord client and is not affiliated with or
+endorsed by Discord Inc. or Rockstar Games. Signing in with a normal Discord account outside
+Discord's official apps is against Discord's Terms of Service and carries a risk of account
+restriction — use it only if you accept that risk. Vicord never touches game saves, Contacts or the
+built-in Messages app, and sends no telemetry.

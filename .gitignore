@@ -1,0 +1,15 @@
+# Build artifacts (releases are attached to GitHub Releases, not committed)
+/helper/target/
+/libvicord.so
+/vicord-helper
+/dist/
+*.o
+*.tmp
+
+# Generated test renders / scratch output
+/tests/render_out/
+/native/tests/render_out/
+
+# Local editor/OS noise
+.DS_Store
+*.swp

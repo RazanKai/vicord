@@ -1,0 +1,464 @@
+// Included inside main() in entry_smoke.cpp. Drives the demo UI through the phone callbacks.
+//
+// UI controls (from native/src/ui.cpp):
+//   Home:   home_col_=1, home_sel_=0 is the Friends pill; DOWN -> first DM; ACCEPT opens it.
+//   Chat:   typing is active immediately; Enter sends; SECOND starts a DM/group call.
+//           Tab cycles focus [Back, Call, Messages, Plus, Input, Kbd, Emoji, Send]; from Back
+//           UP enters the call bar on Mute; RIGHT picks Hang up; ACCEPT confirms.
+//   Incoming card: FIRST = Answer, SECOND = Decline.
+//   Guild:  rail LEFT, DOWN to a server, ACCEPT opens it; ACCEPT on a text channel opens it,
+//           on a voice channel joins it; BACK returns.
+//
+// The demo helper's own timeline (helper started just before entry): at +3 s it posts a DM from
+// Sam (notify dm + unread), at +6 s an incoming call from Alex only while idle, at +9 s a
+// @mention from Mia in #general. We keep the first call active past +6 s so the timed call is
+// skipped, let the +9 s mention fire before the explicit incoming-call tests, and take fresh
+// toast/chime baselines after that.
+
+    auto toast_total = [&]() {
+        std::lock_guard<std::mutex> lk(fake.mu);
+        return static_cast<int>(fake.toasts.size());
+    };
+    auto toasts_copy = [&]() { return fake.toasts_copy(); };
+    auto mark_history = [&]() {
+        std::lock_guard<std::mutex> lk(fake.mu);
+        return fake.mark_history;
+    };
+    auto mark_was_set_after = [&](size_t before) {
+        auto h = mark_history();
+        for (size_t i = before; i < h.size(); ++i)
+            if ((h[i] & PENGVIN_PHONE_APP_MARK) != 0) return true;
+        return false;
+    };
+    auto inject_demo = [&](const std::string& json) { return fake.inject_json(json); };
+    auto count_cmd = [&](const std::function<bool(const vicord::JsonValue&)>& pred) {
+        std::lock_guard<std::mutex> lk(fake.mu);
+        int n = 0;
+        for (const auto& js : fake.mod_commands) {
+            bool ok = false;
+            vicord::JsonValue v = vicord::JsonValue::parse(js, &ok);
+            if (ok && v.is_object() && pred(v)) ++n;
+        }
+        return n;
+    };
+    auto open_dms_count = [&]() {
+        return count_cmd([](const vicord::JsonValue& v) {
+            return v.str("t") == "open" && v.str("view") == "dms";
+        });
+    };
+    auto elapsed_ms = [&]() { return now_ms() - test_start_ms; };
+    auto sleep_until_elapsed = [&](int64_t at_ms) {
+        while (elapsed_ms() < at_ms) sleep_ms(10);
+    };
+    auto wait_for_toast_text = [&](const std::string& text, int timeout_ms,
+                                   uint32_t* duration_out = nullptr) {
+        return wait_until([&] { return count_toasts(fake, text, duration_out) >= 1; }, timeout_ms);
+    };
+
+    // --- AC3/AC4: startup unread count sets the tile dot via phone.mark(MARK) -------------
+    CHECK(wait_until([&] { return mark_was_set_after(0); }, 2500));
+
+    // --- AC3: wait for the UI to reach Home with the demo data loaded ----------------------
+    {
+        const bool reached_home = wait_until([&] {
+            return fake.has_command([](const vicord::JsonValue& v) {
+                const std::string t = v.str("t");
+                return (t == "open" && v.str("view") == "dms") || t == "refresh";
+            });
+        }, 5000);
+        CHECK(reached_home);
+        sleep_ms(400);  // demo helper's dms_home snapshot is local and immediate
+        int blurple = 0;
+        const bool ok = wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return screen_has_blurple(fake.screen, &blurple) &&
+                   screen_unique_colors(fake.screen) >= 8;
+        }, 2000);
+        CHECK(ok);
+        std::printf("entry_smoke: home-with-data blurple pixels = %d\n", blurple);
+    }
+
+    // --- AC3/AC4: open the first demo DM (Alex), mark read, type with the keyboard, send ---
+    mh.press(PENGVIN_PHONE_DOWN);    // Friends pill -> first DM row (Alex)
+    mh.press(PENGVIN_PHONE_ACCEPT);  // open the DM conversation
+    CHECK(fake.wait_command([](const vicord::JsonValue& v) {
+        return v.str("t") == "open" && v.str("view") == "channel" && !v.str("id").empty();
+    }, 3000));
+    std::string dm_id;
+    for (const auto& js : fake.commands()) {
+        bool ok = false;
+        vicord::JsonValue v = vicord::JsonValue::parse(js, &ok);
+        if (ok && v.str("t") == "open" && v.str("view") == "channel") dm_id = v.str("id");
+    }
+    CHECK(!dm_id.empty());
+    CHECK(fake.wait_command([&](const vicord::JsonValue& v) {
+        return v.str("t") == "mark_read" && v.str("channel") == dm_id;
+    }, 2000));
+    CHECK(wait_until([&] {
+        std::lock_guard<std::mutex> lk(fake.mu);
+        return fake.want_text && fake.focus;
+    }, 2500));
+    sleep_ms(250);  // channel snapshot paints the chat
+
+    {
+        int paints_before = 0;
+        {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            paints_before = fake.paint_count;
+        }
+        mh.type_text("hello from vicord test");
+        CHECK(wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.paint_count > paints_before;
+        }, 1500));
+        mh.press_key(PENGVIN_VK_RETURN);
+    }
+    CHECK(fake.wait_command([&](const vicord::JsonValue& v) {
+        return v.str("t") == "send" && v.str("channel") == dm_id &&
+               v.str("text") == "hello from vicord test";
+    }, 3000));
+    sleep_ms(250);  // demo helper echoes the sent message into the open chat
+
+    // --- AC5: outgoing DM call (SECOND), PCM stream; the demo's +3 s Sam DM arrives mid-call -
+    int64_t call_start_ms = 0;
+    {
+        size_t opens_before = 0;
+        {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            opens_before = static_cast<size_t>(fake.stream_open_calls);
+        }
+        mh.press(PENGVIN_PHONE_SECOND);  // Y / Tab-style call shortcut in a DM chat
+        CHECK(fake.wait_command([&](const vicord::JsonValue& v) {
+            return v.str("t") == "call_start" && v.str("channel") == dm_id;
+        }, 3000));
+        call_start_ms = elapsed_ms();
+        CHECK(wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.stream_open_calls > static_cast<int>(opens_before) &&
+                   fake.stream_total_written > 0;
+        }, 8000));
+        {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            CHECK(fake.stream_open_calls >= 1);
+            CHECK(fake.stream_total_written > 0);
+            bool any_open = false;
+            for (const auto& kv : fake.streams) {
+                if (kv.second.open) {
+                    any_open = true;
+                    CHECK(kv.second.rate == 48000);
+                    CHECK(kv.second.channels == 1);
+                }
+            }
+            CHECK(any_open);
+        }
+
+        // AC4/AC8: the demo's timed DM from Sam (at helper +3 s) raises one toast with
+        // "Sam: are you coming online tonight? 🎮" + the chime, while the call stays live.
+        {
+            // The toast may already have arrived while we waited for the call to connect, so
+            // check absolute counts: this is the first notification of the session.
+            const std::string dm_toast = "Sam: are you coming online tonight? 🎮";
+            const bool got = wait_for_toast_text(dm_toast, 5000);
+            if (!got) {
+                std::fprintf(stderr, "entry_smoke: toasts seen so far:\n");
+                for (const auto& t : toasts_copy()) {
+                    std::fprintf(stderr, "  [%ums] '%s'\n", t.second, t.first.c_str());
+                }
+            }
+            CHECK(got);
+            if (got) {
+                uint32_t dur = 0;
+                CHECK(count_toasts(fake, dm_toast, &dur) == 1);
+                CHECK(dur >= 2500 && dur <= 8000);
+                CHECK(toast_total() == 1);  // exactly one toast for the DM event
+                CHECK(count_chime_plays(fake) == 1);
+                std::lock_guard<std::mutex> lk(fake.mu);
+                CHECK(!fake.audio_plays.empty());
+                bool slot7 = false;
+                for (const auto& p : fake.audio_plays) {
+                    if (p.slot == 7 && p.rate == 48000 && p.channels == 1) slot7 = true;
+                }
+                CHECK(slot7);
+            }
+        }
+
+        // Focus the call bar: 4x Tab from the composer input reaches Back, then UP enters the
+        // call bar on Mute (ACCEPT toggles mute).
+        for (int i = 0; i < 4; ++i) mh.press_key(PENGVIN_VK_TAB);
+        mh.press(PENGVIN_PHONE_UP);
+        mh.press(PENGVIN_PHONE_ACCEPT);  // mute
+        CHECK(fake.wait_command([](const vicord::JsonValue& v) {
+            return v.str("t") == "mute" && v.has("muted") && v.flag("muted", false);
+        }, 2000));
+        mh.press(PENGVIN_PHONE_ACCEPT);  // unmute
+        CHECK(fake.wait_command([](const vicord::JsonValue& v) {
+            return v.str("t") == "mute" && v.has("muted") && !v.flag("muted", true);
+        }, 2000));
+
+        // Keep the call active past the demo's +6 s mark so its timed incoming-call preview
+        // (which only fires while idle) is skipped.
+        sleep_until_elapsed(6600);
+
+        const int closes_before = [&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.stream_close_calls;
+        }();
+        // RIGHT picks the red hang-up button, ACCEPT hangs up; the mod closes the audio stream
+        // when the helper reports the call idle.
+        mh.press(PENGVIN_PHONE_RIGHT);
+        mh.press(PENGVIN_PHONE_ACCEPT);
+        CHECK(fake.wait_command([](const vicord::JsonValue& v) {
+            return v.str("t") == "call_hangup";
+        }, 2000));
+        CHECK(wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            if (fake.stream_close_calls <= closes_before) return false;
+            for (const auto& kv : fake.streams)
+                if (kv.second.open) return false;
+            return true;
+        }, 4000));
+    }
+    std::printf("entry_smoke: first call started at %lld ms, ended before %lld ms\n",
+                static_cast<long long>(call_start_ms), static_cast<long long>(elapsed_ms()));
+
+    // --- AC8: the demo's +9 s server @mention raises the exact mention toast + chime -------
+    {
+        const std::string mention_toast =
+            "Mia mentioned you in #general: **Nazar** can you join the raid at 8? @Nazar";
+        const int toasts_before = toast_total();
+        const int chimes_before = count_chime_plays(fake);
+        const bool got = wait_until([&] {
+            return count_toasts(fake, mention_toast) == 1 &&
+                   count_chime_plays(fake) == chimes_before + 1;
+        }, 8000);
+        if (!got) {
+            std::fprintf(stderr, "entry_smoke: toasts seen so far:\n");
+            for (const auto& t : toasts_copy()) {
+                std::fprintf(stderr, "  [%ums] '%s'\n", t.second, t.first.c_str());
+            }
+        }
+        CHECK(got);
+        if (got) {
+            uint32_t dur = 0;
+            CHECK(count_toasts(fake, mention_toast, &dur) == 1);
+            CHECK(dur >= 2500 && dur <= 8000);
+            CHECK(toast_total() == toasts_before + 1);  // exactly one toast for the mention
+            std::lock_guard<std::mutex> lk(fake.mu);
+            bool slot7 = false;
+            int slot7_plays = 0;
+            for (const auto& p : fake.audio_plays) {
+                if (p.slot == 7 && p.rate == 48000 && p.channels == 1) {
+                    slot7 = true;
+                    ++slot7_plays;
+                }
+            }
+            CHECK(slot7);
+            CHECK(slot7_plays >= 2);
+        }
+    }
+    // Let the demo's timed previews finish before taking fresh toast/chime baselines.
+    sleep_until_elapsed(10200);
+
+    // --- AC7: incoming DM call: toast "Alex is calling you" + chime + card Answer/Decline ---
+    {
+        const int toasts_before = toast_total();
+        const int chimes_before = count_chime_plays(fake);
+        const size_t marks_before = mark_history().size();
+        CHECK(inject_demo("{\"t\":\"demo_incoming\",\"kind\":\"dm\"}"));
+        CHECK(wait_until([&] {
+            return count_toasts(fake, "Alex is calling you") == 1 &&
+                   count_chime_plays(fake) == chimes_before + 1;
+        }, 5000));
+        {
+            uint32_t dur = 0;
+            CHECK(count_toasts(fake, "Alex is calling you", &dur) == 1);
+            CHECK(dur >= 2500 && dur <= 8000);
+            CHECK(toast_total() == toasts_before + 1);  // exactly one toast for the event
+            CHECK(count_chime_plays(fake) == chimes_before + 1);
+            std::lock_guard<std::mutex> lk(fake.mu);
+            bool slot7 = false;
+            for (const auto& p : fake.audio_plays) {
+                if (p.slot == 7 && p.rate == 48000 && p.channels == 1) slot7 = true;
+            }
+            CHECK(slot7);
+        }
+        // Calls show a toast + chime only; they must not call phone.mark (tile unread dot).
+        sleep_ms(250);  // incoming card paints
+        CHECK(mark_history().size() == marks_before);
+
+        // FIRST (X / Space) answers the incoming card -> call_answer; audio stream reopens.
+        const int opens_before = [&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.stream_open_calls;
+        }();
+        const int closes_before = [&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.stream_close_calls;
+        }();
+        mh.press(PENGVIN_PHONE_FIRST);
+        CHECK(fake.wait_command([](const vicord::JsonValue& v) {
+            return v.str("t") == "call_answer";
+        }, 2000));
+        CHECK(wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.stream_open_calls > opens_before;
+        }, 6000));
+        // Hang up from the call bar (chat focus is still Back after the earlier Tab cycle).
+        mh.press(PENGVIN_PHONE_UP);
+        mh.press(PENGVIN_PHONE_RIGHT);
+        mh.press(PENGVIN_PHONE_ACCEPT);
+        CHECK(fake.wait_command([](const vicord::JsonValue& v) {
+            return v.str("t") == "call_hangup";
+        }, 2000));
+        CHECK(wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.stream_close_calls > closes_before;
+        }, 4000));
+
+        // Second incoming DM call -> SECOND (Y / Tab) declines -> call_decline, never connects.
+        const int opens_before_decline = [&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.stream_open_calls;
+        }();
+        const int toasts_before2 = toast_total();
+        const int chimes2 = count_chime_plays(fake);
+        const int dm_count2 = count_toasts(fake, "Alex is calling you");
+        inject_demo("{\"t\":\"demo_incoming\",\"kind\":\"dm\"}");
+        CHECK(wait_until([&] {
+            return count_toasts(fake, "Alex is calling you") == dm_count2 + 1 &&
+                   count_chime_plays(fake) == chimes2 + 1;
+        }, 5000));
+        CHECK(toast_total() == toasts_before2 + 1);
+        sleep_ms(150);
+        mh.press(PENGVIN_PHONE_SECOND);  // decline
+        CHECK(fake.wait_command([](const vicord::JsonValue& v) {
+            return v.str("t") == "call_decline";
+        }, 2000));
+        sleep_ms(500);
+        CHECK([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.stream_open_calls == opens_before_decline;
+        }());
+    }
+
+    // --- AC7: incoming group call: toast + chime, then decline -----------------------------
+    {
+        const int toasts_before = toast_total();
+        const int chimes_before = count_chime_plays(fake);
+        CHECK(inject_demo("{\"t\":\"demo_incoming\",\"kind\":\"group\"}"));
+        CHECK(wait_until([&] {
+            return count_toasts(fake, kNotifyGroupTitle) == 1 &&
+                   count_chime_plays(fake) == chimes_before + 1;
+        }, 5000));
+        {
+            uint32_t dur = 0;
+            CHECK(count_toasts(fake, kNotifyGroupTitle, &dur) == 1);
+            CHECK(dur >= 2500 && dur <= 8000);
+            CHECK(toast_total() == toasts_before + 1);
+            CHECK(count_chime_plays(fake) == chimes_before + 1);
+            std::printf("entry_smoke: group call toast = '%s' (%u ms)\n", kNotifyGroupTitle, dur);
+        }
+        sleep_ms(150);
+        mh.press(PENGVIN_PHONE_SECOND);  // decline the incoming group call
+        CHECK(fake.wait_command([](const vicord::JsonValue& v) {
+            return v.str("t") == "call_decline";
+        }, 2000));
+        sleep_ms(400);
+    }
+
+    // --- AC6/AC7: server voice join raises NO toast/chime; call bar hang-up leaves ----------
+    {
+        // Leaving the chat sends `open dms` so the helper knows no conversation is open on
+        // screen (notifications are no longer suppressed for it).
+        const int open_dms_before_leave = open_dms_count();
+        // Chat -> Home -> server rail -> first server.
+        mh.press(PENGVIN_PHONE_BACK);
+        CHECK(wait_until([&] { return open_dms_count() > open_dms_before_leave; }, 2000));
+        sleep_ms(200);
+        mh.press(PENGVIN_PHONE_LEFT);   // pane -> rail (rail_sel_ 0 = Messages)
+        mh.press(PENGVIN_PHONE_DOWN);   // -> first server
+        mh.press(PENGVIN_PHONE_ACCEPT); // open guild
+        CHECK(fake.wait_command([](const vicord::JsonValue& v) {
+            return v.str("t") == "open" && v.str("view") == "guild" && !v.str("id").empty();
+        }, 3000));
+        std::string guild_id;
+        for (const auto& js : fake.commands()) {
+            bool ok = false;
+            vicord::JsonValue v = vicord::JsonValue::parse(js, &ok);
+            if (ok && v.str("t") == "open" && v.str("view") == "guild") guild_id = v.str("id");
+        }
+        CHECK(!guild_id.empty());
+        sleep_ms(350);
+
+        // Walk focusable channels until ACCEPT hits a voice channel (sends voice_join).
+        bool joined_voice = false;
+        int toasts_pre_voice = 0;
+        int chimes_pre_voice = 0;
+        for (int i = 0; i < 10 && !joined_voice; ++i) {
+            toasts_pre_voice = toast_total();
+            chimes_pre_voice = count_chime_plays(fake);
+            const size_t cmds_before = fake.commands().size();
+            mh.press(PENGVIN_PHONE_ACCEPT);
+            const bool got_voice = wait_until([&] {
+                return fake.has_command([&](const vicord::JsonValue& v) {
+                    return v.str("t") == "voice_join" && v.str("guild") == guild_id &&
+                           !v.str("channel").empty();
+                });
+            }, 700);
+            if (got_voice) {
+                joined_voice = true;
+                break;
+            }
+            // Opened a text channel: go back to the channel list and move to the next channel.
+            bool opened_channel = false;
+            {
+                auto cmds = fake.commands();
+                for (size_t k = cmds_before; k < cmds.size(); ++k) {
+                    bool ok = false;
+                    vicord::JsonValue v = vicord::JsonValue::parse(cmds[k], &ok);
+                    if (ok && v.str("t") == "open" && v.str("view") == "channel")
+                        opened_channel = true;
+                }
+            }
+            if (opened_channel) {
+                sleep_ms(120);
+                mh.press(PENGVIN_PHONE_BACK);
+                sleep_ms(120);
+            }
+            mh.press(PENGVIN_PHONE_DOWN);
+            sleep_ms(60);
+        }
+        CHECK(joined_voice);
+        std::string voice_channel_id;
+        for (const auto& js : fake.commands()) {
+            bool ok = false;
+            vicord::JsonValue v = vicord::JsonValue::parse(js, &ok);
+            if (ok && v.str("t") == "voice_join") voice_channel_id = v.str("channel");
+        }
+        CHECK(!voice_channel_id.empty());
+
+        const int paints_before = [&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.paint_count;
+        }();
+        sleep_ms(900);  // helper reports the guild voice call (connecting -> connected)
+        {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            CHECK(static_cast<int>(fake.toasts.size()) == toasts_pre_voice);
+        }
+        CHECK(count_chime_plays(fake) == chimes_pre_voice);
+        CHECK(wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.paint_count > paints_before;
+        }, 2000));
+
+        // Hang up from the guild call bar: walk UP to the top channel, then UP into the call bar.
+        for (int i = 0; i < 9; ++i) mh.press(PENGVIN_PHONE_UP);
+        mh.press(PENGVIN_PHONE_UP);  // enters the call bar on Mute
+        mh.press(PENGVIN_PHONE_RIGHT);
+        mh.press(PENGVIN_PHONE_ACCEPT);
+        CHECK(fake.wait_command([](const vicord::JsonValue& v) {
+            return v.str("t") == "call_hangup";
+        }, 2000));
+        sleep_ms(400);
+    }

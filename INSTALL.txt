@@ -1,0 +1,71 @@
+Vicord 0.1.0 — Discord in the GTA VI in-game phone (text and background voice calls)
+====================================================================================
+
+WHAT IS IN THIS FOLDER
+- package/              the Vicord PengVIn mod: copy this folder into PengVIn's mods folder as "vicord"
+- Vicord-0.1.0.zip      the same package zipped
+- INSTALL.txt           this file
+
+WHAT YOU NEED
+- GTA VI 1.0.2.1 with PengVIn for Linux (native mod interface 1.7 or newer; tested with 1.10).
+- A Discord account of your own (Vicord signs in as your personal account; it is a personal-use
+  third-party client, not a bot).
+- Your PC connected to the internet (the game itself stays offline-isolated; PengVIn's
+  network = true permission lets Vicord's helper program reach Discord).
+
+INSTALL THE MOD
+1. Put the "package" folder into your PengVIn mods folder and name it "vicord" so it contains
+   mod.toml, libvicord.so, vicord-helper, fonts/, assets/, icon.png and README.md.
+   On this machine the mods folder is:
+   /run/media/nazar/Gaaaymes/larp-staging/pengvin-nightly-20261224/xdg-data/PengVIn/mods/
+2. The package is copied there for you as "vicord" with mod.toml enabled = false by default.
+   Enable it in the PengVIn Launcher -> Mods, or set "vicord = true" under [enabled] in
+   <mods folder>/.pengvin/state.toml.
+3. Start GTA VI through PengVIn. Native mods and their helper program load at launch, so Vicord
+   must be enabled before the game starts. Restart the game after installing or updating.
+
+FIRST SIGN-IN (once, on the PC)
+1. Open the Vicord tile on the in-game phone.
+2. Vicord shows a sign-in screen and asks the helper to open the PC sign-in window (a small local
+   page in your normal web browser, 127.0.0.1 only).
+3. Sign in with your Discord account:
+   - easiest: scan the QR code with the Discord app on your phone (User Settings -> Scan QR Code),
+   - or type email + password (+ 2FA code if enabled),
+   - or paste a Discord account token in the fallback field.
+   If Discord asks for a CAPTCHA or passkey, use the QR code or token fallback instead.
+4. The login is remembered in <mods folder>/.pengvin/data/vicord/account.json (owner-only file)
+   so you stay signed in across game restarts. "Sign out" clears it; "Sign in again" opens the
+   sign-in window again.
+
+USING VICORD IN GAME
+- Open Vicord from the phone home screen. It looks like Discord mobile: server rail on the left,
+  Messages/DMs and friends in the middle, You Bar at the bottom.
+- Navigate with the phone's buttons (arrows / D-pad move, Enter / A opens or confirms,
+  Esc / Backspace / B goes back, Space / X and Tab / Y are the phone's quick-action keys —
+  controller X / Y; see README.md for the exact controls on each screen). While typing in a
+  chat, the real keyboard types straight into the message, Enter sends, Esc goes back and Tab
+  cycles focus through the chat controls (it does not start a call: use the Call button or the
+  phone/controller SECOND / Y key). You can also use Vicord's on-screen keyboard.
+- Calls and server voice channels run in the background while you keep playing. Sound comes
+  through the game audio (headphones or speakers), your PC microphone sends your voice.
+  Microphone noise suppression (RNNoise) is on; echo cancellation is not included, so headphones
+  are recommended. There is no hold-to-your-ear call animation or game call screen.
+- All call controls (Answer, Decline, Mute, Hang up) live only inside the Vicord phone app.
+  Closing Vicord or putting the phone away keeps the call connected.
+- Incoming DMs, @mentions, 1-to-1 calls ("Alex is calling you") and group calls
+  ("Alex started a group call · Alex, Sam, Jo") appear in the game's own bottom-right phone
+  notification pill (incoming-call style for calls) with a short chime. Server voice-channel
+  activity never shows a notification. If notifications ever appear as the small corner toast
+  instead, check .../PengVIn/mods/.pengvin/logs/vicord.log for "game notify" lines and tell me.
+- Settings buttons Reconnect, Sign out and Sign in again are in
+  Pause -> Settings -> PengVIn -> Mods -> Vicord.
+
+NOTES
+- Vicord never touches game saves, Contacts or the built-in Messages app. Its own settings and
+  login live only in <mods folder>/.pengvin/data/vicord/.
+- No video calls, screen sharing, camera, GIFs, stickers, reactions, file uploads or inline image
+  previews in this version.
+- The helper exits by itself within 2 seconds when Vicord unloads or the game closes; no
+  background process is left behind.
+- If Discord is unreachable or offline, the game keeps running normally and Vicord shows
+  Connecting.../Offline with a reason and reconnects on its own.
