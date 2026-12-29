@@ -4,8 +4,9 @@
 Drives `vicord-helper --demo --data-dir <tmp>` over stdin/stdout frames exactly like the native
 mod does and checks the frozen bridge contract (specs/vicord/protocol.md):
   - framing [u32 len LE][u8 kind][payload], JSON kind 1, voice PCM kind 2, mic PCM kind 3,
-    image RGBA kind 4
-  - handshake hello -> hello_ok + status online + dms_home + fixture images
+    image RGBA kind 4, animated image frames kind 5 (4 MiB frame cap)
+  - handshake hello -> hello_ok + status online + dms_home + fixture images/animation
+  - demo messages carry inline `media` (photo/GIF) entries with placeholders for other attachments
   - open dms/friends/guild/channel, send, mark_read, ping/pong
   - call_start -> ringing_out/connected -> kind-2 PCM -> mute -> call_hangup
   - demo_incoming dm -> call_dm notify ("<name> is calling you") + call_answer/call_decline
@@ -35,7 +36,8 @@ KIND_JSON = 1
 KIND_VOICE = 2
 KIND_MIC = 3
 KIND_IMAGE = 4
-MAX_FRAME = 512 * 1024
+KIND_ANIM = 5
+MAX_FRAME = 4 * 1024 * 1024
 
 checks = 0
 failed = 0
@@ -75,6 +77,7 @@ class Helper:
         self.json_frames = []
         self.kinds = []
         self.images = []
+        self.animations = []
         self.pcm_frames = []
         self.stderr_open = True
 
@@ -137,6 +140,14 @@ class Helper:
                 if len(payload) >= 8:
                     iid, w, h = struct.unpack_from("<IHH", payload, 0)
                     self.images.append((iid, w, h, len(payload) - 8))
+            elif kind == KIND_ANIM:
+                if len(payload) >= 12:
+                    iid, w, h, frame_count, reserved = struct.unpack_from("<IHHHH", payload, 0)
+                    durations = []
+                    off = 12
+                    if off + frame_count * 2 <= len(payload):
+                        durations = list(struct.unpack_from("<%dH" % frame_count, payload, off))
+                    self.animations.append((iid, w, h, frame_count, reserved, durations, len(payload)))
             elif kind == KIND_VOICE:
                 self.pcm_frames.append(payload)
 
@@ -181,6 +192,7 @@ class Helper:
         self.json_frames.clear()
         self.kinds.clear()
         self.images.clear()
+        self.animations.clear()
         self.pcm_frames.clear()
 
     def close_stdin(self):
@@ -217,9 +229,11 @@ def main():
             check(isinstance(acct, dict) and bool(acct.get("name")),
                   "status carries account with a name")
 
-        # Fixture images: kind-4 frames with a valid RGBA header (sent at startup).
+        # Fixture images: kind-4 static frames and a kind-5 animation (sent at startup).
         if not h.images:
             h.wait(lambda k, p: k == KIND_IMAGE, 3.0)
+        if not h.animations:
+            h.wait(lambda k, p: k == KIND_ANIM, 3.0)
         h.collect(0.3)
         check(len(h.images) >= 1, "fixture sends at least one kind-4 image frame")
         img_ok = True
@@ -227,6 +241,20 @@ def main():
             if iid == 0 or w == 0 or hgt == 0 or nbytes != w * hgt * 4 or 8 + nbytes > MAX_FRAME:
                 img_ok = False
         check(img_ok, "kind-4 image frames have id>0, w>0, h>0 and w*h*4 RGBA bytes")
+        check(len(h.animations) >= 1, "fixture sends at least one kind-5 animation frame")
+        anim_ok = True
+        for iid, w, hgt, frame_count, reserved, durations, total in h.animations:
+            expected = 12 + frame_count * 2 + frame_count * w * hgt * 4
+            if (iid == 0 or w == 0 or hgt == 0 or not (1 <= frame_count <= 32)
+                    or reserved != 0 or len(durations) != frame_count
+                    or total != expected or total > MAX_FRAME):
+                anim_ok = False
+        check(anim_ok, "kind-5 animation frames have valid header, durations and RGBA frame bytes")
+        check(any(iid == 10 and (w, hgt) == (240, 160) for iid, w, hgt, _ in h.images),
+              "fixture includes generated photo image id 10 (240x160)")
+        check(any(iid == 11 and (w, hgt) == (120, 90) and frame_count == 4 and durations == [120] * 4
+                  for iid, w, hgt, frame_count, _, durations, _ in h.animations),
+              "fixture includes generated 4-frame GIF animation id 11 (120x90, 120ms)")
 
         # --- open dms -> home fixture (you / servers / DM rows) ----------------------
         h.send_json({"t": "open", "view": "dms"})
@@ -287,8 +315,49 @@ def main():
             msgs = channel.get("messages", [])
             if msgs:
                 m0 = msgs[0]
-                ok = all(k in m0 for k in ("id", "author", "text", "own"))
-                check(ok, "message object fields valid")
+                ok = all(k in m0 for k in ("id", "author", "text", "own", "media"))
+                check(ok, "message object fields valid (includes media array)")
+            media_entries = [item for m in msgs for item in (m.get("media") or [])]
+            check(any(item.get("id") == 10 and item.get("kind") == "photo"
+                      and isinstance(item.get("width"), int) and item["width"] > 0
+                      and isinstance(item.get("height"), int) and item["height"] > 0
+                      for item in media_entries),
+                  "demo message carries inline photo media entry (id 10)")
+            check(any(item.get("id") == 11 and item.get("kind") == "gif"
+                      and item.get("width") == 120 and item.get("height") == 90
+                      for item in media_entries),
+                  "demo message carries inline GIF media entry (id 11)")
+            check(any(m.get("attachment") == ""
+                      and any(item.get("id") == 10 for item in (m.get("media") or []))
+                      for m in msgs),
+                  "photo-only message has empty attachment placeholder and media entry")
+            check(any(m.get("attachment") == "[video]" for m in msgs),
+                  "demo keeps a [video] attachment placeholder message")
+            check(any(m.get("attachment") == "[file]" for m in msgs),
+                  "demo keeps a [file] attachment placeholder message")
+
+        # --- image_need resend for photo (kind 4) and GIF (kind 5) ----------------------
+        h.clear_stream_state()
+        h.send_json({"t": "image_need", "id": 10})
+        photo = h.wait(lambda k, p: k == KIND_IMAGE and len(p) >= 8
+                       and struct.unpack_from("<I", p, 0)[0] == 10, 2.0)
+        check(photo is not None, "image_need id 10 -> kind-4 photo frame")
+        if photo is not None:
+            _, w, hgt = struct.unpack_from("<IHH", photo[1], 0)
+            check((w, hgt) == (240, 160) and len(photo[1]) == 8 + w * hgt * 4,
+                  "resent photo frame has 240x160 RGBA bytes")
+        h.clear_stream_state()
+        h.send_json({"t": "image_need", "id": 11})
+        anim = h.wait(lambda k, p: k == KIND_ANIM and len(p) >= 12
+                      and struct.unpack_from("<I", p, 0)[0] == 11, 2.0)
+        check(anim is not None, "image_need id 11 -> kind-5 animation frame")
+        if anim is not None:
+            iid, w, hgt, fc, reserved = struct.unpack_from("<IHHHH", anim[1], 0)
+            durations = list(struct.unpack_from("<%dH" % fc, anim[1], 12))
+            check((iid, w, hgt, fc, reserved) == (11, 120, 90, 4, 0)
+                  and durations == [120] * 4
+                  and len(anim[1]) == 12 + fc * 2 + fc * w * hgt * 4,
+                  "resent animation frame has 4 frames 120x90 RGBA and 120ms delays")
 
         # --- send / mark_read / ping ---------------------------------------------------
         text = "hello from bridge protocol test"

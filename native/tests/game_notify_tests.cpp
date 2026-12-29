@@ -573,6 +573,7 @@ struct CreateTextureRec {
     void* a9 = nullptr;
 };
 CreateTextureRec g_create_tex;
+std::vector<uint8_t> g_create_tex_pixels;
 bool g_create_texture_fail = false;
 bool g_create_texture_null_result = false;
 
@@ -1050,7 +1051,18 @@ extern "C" VICORD_MS_ABI void* fake_create_texture_impl(uint64_t a0, const void*
     if (a1) std::memcpy(g_create_tex.desc, a1, 16);
     g_create_tex.a2 = a2;
     g_create_tex.a3 = a3;
-    if (a4) std::memcpy(g_create_tex.source, a4, 40);
+    if (a4) {
+        std::memcpy(g_create_tex.source, a4, 40);
+        const void* pixels = nullptr;
+        uint64_t size = 0;
+        std::memcpy(&pixels, g_create_tex.source, 8);
+        std::memcpy(&size, g_create_tex.source + 8, 8);
+        g_create_tex_pixels.clear();
+        if (pixels != nullptr && size <= 4u * 1024u * 1024u) {
+            const auto* bytes = static_cast<const uint8_t*>(pixels);
+            g_create_tex_pixels.assign(bytes, bytes + size);
+        }
+    }
     g_create_tex.a5 = a5;
     g_create_tex.a6 = a6;
     if (a7) std::memcpy(g_create_tex.extra, a7, 0x30);
@@ -2481,7 +2493,12 @@ void test_avatar_picture_registration() {
     std::memcpy(&source_size, g_create_tex.source + 8, 8);
     CHECK(source_pixels != nullptr);
     CHECK(source_size == 16u);
-    CHECK(source_pixels != nullptr && std::memcmp(source_pixels, img.data(), 16) == 0);
+    // The texture pixels are circular-masked (2x2: all four pixels get the same ~0.793
+    // antialias coverage); RGB stays untouched and alpha is multiplied by the coverage.
+    const uint8_t masked_2x2[16] = {1, 8, 15, 17, 29, 36, 43, 40,
+                                    57, 64, 71, 62, 85, 92, 99, 84};
+    CHECK(g_create_tex_pixels.size() == 16u &&
+          std::memcmp(g_create_tex_pixels.data(), masked_2x2, sizeof(masked_2x2)) == 0);
     for (int i = 16; i < 40; ++i) CHECK(g_create_tex.source[i] == 0);
     CHECK(g_create_tex.a5 == 8u);
     CHECK(g_create_tex.a6 == 0u);
@@ -3491,6 +3508,70 @@ void test_picture_override_hooks() {
 
 }  // namespace
 
+void test_avatar_circular_mask() {
+    using namespace game_notify;
+    reset_global();
+    reset_text_pool_for_tests();
+    FakeHost fake;
+    FakeGame game;
+    CHECK(game.setup(fake));
+    if (!game.ok()) return;
+    pengvin_host_api_t host = make_host(fake);
+    host.title_base = reinterpret_cast<uintptr_t>(game.image);
+    host.title_image_size = static_cast<uint32_t>(game.image_size);
+    g_fake_host = &fake;
+    g_now = 1250000;
+    CHECK(game_notify_init(&host));
+    set_clock_for_tests(&fake_clock);
+    game_notify_tick(false);
+    CHECK(game_notify_available());
+
+    const uint16_t w = 48, h = 48;
+    std::vector<uint8_t> opaque(static_cast<size_t>(w) * h * 4u);
+    for (size_t i = 0; i < opaque.size(); i += 4) {
+        opaque[i] = 200;
+        opaque[i + 1] = 100;
+        opaque[i + 2] = 50;
+        opaque[i + 3] = 255;
+    }
+    game_notify_set_image(77, w, h, opaque);
+    CHECK(game_notify_push(kKindSms, "Alex", "circle test", 4000, std::string(), 77u));
+    game_notify_tick(false);
+    CHECK(g_create_tex.calls == 1);
+    CHECK(g_create_tex_pixels.size() == opaque.size());
+    if (g_create_tex_pixels.size() == opaque.size()) {
+        auto px = [&](int x, int y) { return &g_create_tex_pixels[(static_cast<size_t>(y) * w + x) * 4u]; };
+        // Corners transparent, centre fully opaque, colours preserved.
+        CHECK(px(0, 0)[3] == 0);
+        CHECK(px(47, 0)[3] == 0);
+        CHECK(px(0, 47)[3] == 0);
+        CHECK(px(47, 47)[3] == 0);
+        CHECK(px(1, 1)[3] == 0);
+        CHECK(px(24, 24)[3] == 255);
+        CHECK(px(24, 24)[0] == 200 && px(24, 24)[1] == 100 && px(24, 24)[2] == 50);
+        // Antialiased edge: partial alpha between transparent corner and opaque centre.
+        const uint8_t edge_a = px(41, 40)[3];
+        CHECK(edge_a > 1 && edge_a < 254);
+        // Top-centre edge pixel is nearly opaque.
+        CHECK(px(24, 0)[3] > 240);
+        // RGB bytes are preserved everywhere in the masked texture.
+        bool rgb_preserved = true;
+        for (size_t i = 0; i < g_create_tex_pixels.size(); i += 4) {
+            if (g_create_tex_pixels[i] != 200 || g_create_tex_pixels[i + 1] != 100 ||
+                g_create_tex_pixels[i + 2] != 50)
+                rgb_preserved = false;
+        }
+        CHECK(rgb_preserved);
+        size_t transparent = 0;
+        for (size_t i = 3; i < g_create_tex_pixels.size(); i += 4)
+            if (g_create_tex_pixels[i] == 0) ++transparent;
+        CHECK(transparent > 400);
+    }
+    // Stored picture key still resolves and the source cache kept the original square alpha.
+    CHECK(feed_picture(game, fake, 0) == picture_key_for_name("vicord_av_77"));
+    game.destroy();
+}
+
 int main() {
     test_picture_key();
     test_text_pool();
@@ -3512,6 +3593,7 @@ int main() {
     test_avatar_picture_fallbacks_and_lru();
     test_avatar_publish_grace_and_diagnostics();
     test_picture_override_hooks();
+    test_avatar_circular_mask();
 
     std::printf("game_notify_tests: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

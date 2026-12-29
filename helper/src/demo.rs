@@ -40,6 +40,19 @@ const IMG_RILEY: u32 = 6;
 const IMG_NEON: u32 = 7;
 const IMG_OWLS: u32 = 8;
 const IMG_GROUP: u32 = 9;
+const IMG_PHOTO: u32 = 10;
+const IMG_GIF: u32 = 11;
+const PHOTO_W: u16 = 240;
+const PHOTO_H: u16 = 160;
+const GIF_W: u16 = 120;
+const GIF_H: u16 = 90;
+const GIF_DELAY_MS: u16 = 120;
+const GIF_FRAME_COLORS: [[u8; 3]; 4] = [
+	[0xf2, 0x3f, 0x43],
+	[0x58, 0x65, 0xf2],
+	[0x23, 0xa5, 0x59],
+	[0xfe, 0xe7, 0x5c],
+];
 
 #[derive(Clone)]
 struct DemoUser {
@@ -81,6 +94,7 @@ struct DemoMessage {
 	mentions: Vec<String>,
 	reply: String,
 	attachment: String,
+	media: Vec<Value>,
 	edited: bool,
 }
 
@@ -99,6 +113,7 @@ impl DemoMessage {
 			"mentions": self.mentions,
 			"reply": self.reply,
 			"attachment": self.attachment,
+			"media": self.media,
 			"edited": self.edited,
 		})
 	}
@@ -214,6 +229,7 @@ pub struct Demo {
 	call: DemoCall,
 	view: View,
 	images: Vec<(u32, u16, u16, Vec<u8>)>,
+	animations: Vec<(u32, u16, u16, Vec<u16>, Vec<u8>)>,
 	next_message: u64,
 	started: Instant,
 	timed_dm: bool,
@@ -262,13 +278,28 @@ fn message(
 		mentions,
 		reply: reply.to_owned(),
 		attachment: attachment.to_owned(),
+		media: Vec::new(),
 		edited: false,
 	}
 }
 
-/// Eight fixture messages demonstrating bold, italic, inline code, code block, mention, reply,
-/// attachment placeholder and Unicode emoji.
+/// Twelve fixture messages demonstrating bold, italic, inline code, code block, mention, reply,
+/// inline photo/GIF media, attachment placeholders and Unicode emoji.
 fn seed_messages(base: u64, peer: &str) -> Vec<DemoMessage> {
+	let mut photo = message(base + 7, peer, 32, "and a pic from last night", false, vec![], "", "");
+	photo.media.push(json!({
+		"id": IMG_PHOTO,
+		"kind": "photo",
+		"width": PHOTO_W,
+		"height": PHOTO_H,
+	}));
+	let mut gif = message(base + 9, peer, 26, "look at this", false, vec![], "", "");
+	gif.media.push(json!({
+		"id": IMG_GIF,
+		"kind": "gif",
+		"width": GIF_W,
+		"height": GIF_H,
+	}));
 	vec![
 		message(base + 1, peer, 46, "hey! are you free tonight? 🎮", false, vec![], "", ""),
 		message(base + 2, OWN_NAME, 45, "yeah, after 8", true, vec![], "", ""),
@@ -276,7 +307,7 @@ fn seed_messages(base: u64, peer: &str) -> Vec<DemoMessage> {
 		message(base + 4, OWN_NAME, 41, "sounds *great* 👍", true, vec![], "", ""),
 		message(base + 5, peer, 38, "try `/join` in the console, then `ready`", false, vec![], "", ""),
 		message(base + 6, OWN_NAME, 35, "on my way 🚗", true, vec![], peer, ""),
-		message(base + 7, peer, 32, "", false, vec![], "", "[image]"),
+		photo,
 		message(
 			base + 8,
 			peer,
@@ -287,6 +318,9 @@ fn seed_messages(base: u64, peer: &str) -> Vec<DemoMessage> {
 			"",
 			"",
 		),
+		gif,
+		message(base + 10, peer, 24, "", false, vec![], "", "[video]"),
+		message(base + 11, peer, 22, "", false, vec![], "", "[file]"),
 	]
 }
 
@@ -335,6 +369,49 @@ fn demo_gradients() -> Vec<(u32, u16, u16, Vec<u8>)> {
 			(id, size, size, rgba)
 		})
 		.collect()
+}
+
+fn demo_photo() -> (u32, u16, u16, Vec<u8>) {
+	let width = PHOTO_W as u32;
+	let height = PHOTO_H as u32;
+	let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+	for y in 0..height {
+		for x in 0..width {
+			let r = (x * 255 / (width - 1)) as u8;
+			let g = (y * 255 / (height - 1)) as u8;
+			let b = if ((x / 24) + (y / 24)) % 2 == 0 { 210 } else { 70 };
+			rgba.extend_from_slice(&[r, g, b, 255]);
+		}
+	}
+	(IMG_PHOTO, PHOTO_W, PHOTO_H, rgba)
+}
+
+fn demo_animation() -> (u32, u16, u16, Vec<u16>, Vec<u8>) {
+	let width = GIF_W as u32;
+	let height = GIF_H as u32;
+	let frame_len = (width * height * 4) as usize;
+	let mut frames_rgba = Vec::with_capacity(frame_len * GIF_FRAME_COLORS.len());
+	for (frame_index, color) in GIF_FRAME_COLORS.iter().enumerate() {
+		for y in 0..height {
+			for x in 0..width {
+				let stripe = ((x + y + frame_index as u32 * 10) / 10) % 2 == 0;
+				let shade = if stripe { 255u16 } else { 150u16 };
+				frames_rgba.extend_from_slice(&[
+					(color[0] as u16 * shade / 255) as u8,
+					(color[1] as u16 * shade / 255) as u8,
+					(color[2] as u16 * shade / 255) as u8,
+					255,
+				]);
+			}
+		}
+	}
+	(
+		IMG_GIF,
+		GIF_W,
+		GIF_H,
+		vec![GIF_DELAY_MS; GIF_FRAME_COLORS.len()],
+		frames_rgba,
+	)
 }
 
 impl Demo {
@@ -447,6 +524,8 @@ impl Demo {
 			},
 		];
 		let now = Instant::now();
+		let mut images = demo_gradients();
+		images.push(demo_photo());
 		Self {
 			output,
 			online: true,
@@ -454,7 +533,8 @@ impl Demo {
 			guilds,
 			call: DemoCall::idle(false),
 			view: View::Dms,
-			images: demo_gradients(),
+			images,
+			animations: vec![demo_animation()],
 			next_message: snowflake(now_ms, 1),
 			started: now,
 			timed_dm: false,
@@ -488,6 +568,10 @@ impl Demo {
 		self.emit_status();
 		for (id, width, height, rgba) in &self.images {
 			self.output.send_image(*id, *width, *height, rgba);
+		}
+		for (id, width, height, durations, frames_rgba) in &self.animations {
+			self.output
+				.send_animation(*id, *width, *height, durations, frames_rgba);
 		}
 		self.emit_call();
 		self.emit_unread();
@@ -539,11 +623,13 @@ impl Demo {
 		channel: &str,
 		avatar: u32,
 	) {
+		let title = crate::emoji_text::to_shortcodes(title);
+		let text = crate::emoji_text::to_shortcodes(text);
 		self.output.send_json(&json!({
 			"t": "notify",
 			"kind": kind,
-			"title": crate::viewmodel::truncate_chars(title, 200),
-			"text": crate::viewmodel::truncate_chars(text, 200),
+			"title": crate::viewmodel::truncate_chars(&title, 200),
+			"text": crate::viewmodel::truncate_chars(&text, 200),
 			"duration_ms": duration_ms,
 			"channel": channel,
 			"avatar": avatar,
@@ -934,6 +1020,11 @@ impl Demo {
 				let id = value["id"].as_u64().unwrap_or(0) as u32;
 				if let Some((id, width, height, rgba)) = self.images.iter().find(|(img, ..)| *img == id) {
 					self.output.send_image(*id, *width, *height, rgba);
+				} else if let Some((id, width, height, durations, frames_rgba)) =
+					self.animations.iter().find(|(img, ..)| *img == id)
+				{
+					self.output
+						.send_animation(*id, *width, *height, durations, frames_rgba);
 				}
 			}
 			"demo_incoming" => {
@@ -976,6 +1067,7 @@ impl Demo {
 			mentions: Vec::new(),
 			reply: String::new(),
 			attachment: String::new(),
+			media: Vec::new(),
 			edited: false,
 		};
 		let preview = trimmed.chars().take(120).collect::<String>();
@@ -1007,6 +1099,7 @@ impl Demo {
 				mentions: vec![OWN_NAME.to_owned()],
 				reply: String::new(),
 				attachment: String::new(),
+				media: Vec::new(),
 				edited: false,
 			};
 			self.auto_replies
@@ -1432,6 +1525,7 @@ impl Demo {
 			mentions: Vec::new(),
 			reply: String::new(),
 			attachment: String::new(),
+			media: Vec::new(),
 			edited: false,
 		};
 		let channel = dm.id.to_owned();
@@ -1486,6 +1580,7 @@ impl Demo {
 			mentions: vec![OWN_NAME.to_owned()],
 			reply: String::new(),
 			attachment: String::new(),
+			media: Vec::new(),
 			edited: false,
 		};
 		let channel_id = channel.id.to_owned();
@@ -1526,7 +1621,9 @@ pub fn run(output: Output, rx: Receiver<crate::app::AppMsg>) {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::protocol::{KIND_IMAGE, KIND_JSON, KIND_VOICE};
+	use crate::protocol::{
+		KIND_ANIM, KIND_IMAGE, KIND_JSON, KIND_VOICE, decode_animation_frame,
+	};
 
 	struct Harness {
 		demo: Demo,
@@ -1563,6 +1660,9 @@ mod tests {
 		let h = Harness::new();
 		let mut status = None;
 		let mut images = 0;
+		let mut saw_photo = false;
+		let mut animations = 0;
+		let mut saw_gif = false;
 		while let Ok((kind, payload)) = h.rx.try_recv() {
 			if kind == KIND_JSON {
 				let value: Value = serde_json::from_slice(&payload).unwrap();
@@ -1575,12 +1675,28 @@ mod tests {
 			} else if kind == KIND_IMAGE {
 				let (id, w, h, rgba) = protocol::decode_image_frame(&payload).unwrap();
 				assert_ne!(id, 0);
-				assert_eq!((w, h), (48, 48));
-				assert_eq!(rgba.len(), 48 * 48 * 4);
+				assert!(w > 0 && h > 0);
+				assert_eq!(rgba.len(), usize::from(w) * usize::from(h) * 4);
+				if id == IMG_PHOTO {
+					assert_eq!((w, h), (PHOTO_W, PHOTO_H));
+					saw_photo = true;
+				} else {
+					assert_eq!((w, h), (48, 48));
+				}
 				images += 1;
+			} else if kind == KIND_ANIM {
+				let (id, w, h, durations, frames) =
+					decode_animation_frame(&payload).unwrap();
+				assert_eq!((id, w, h), (IMG_GIF, GIF_W, GIF_H));
+				assert_eq!(durations, vec![GIF_DELAY_MS; 4]);
+				assert_eq!(frames.len(), 4 * usize::from(GIF_W) * usize::from(GIF_H) * 4);
+				animations += 1;
+				saw_gif = true;
 			}
 		}
-		assert_eq!(images, 9);
+		assert_eq!(images, 10);
+		assert!(saw_photo && saw_gif);
+		assert_eq!(animations, 1);
 		let status = status.unwrap();
 		assert_eq!(status["state"], "online");
 		assert_eq!(status["account"]["display"], "Nazar");
@@ -1645,7 +1761,26 @@ mod tests {
 		assert!(all.contains("`/join`"));
 		assert!(all.contains("```"));
 		assert!(all.contains('🎮'));
-		assert!(messages.iter().any(|m| m["attachment"] == "[image]"));
+		assert!(messages.iter().any(|m| {
+			m["attachment"] == ""
+				&& m["media"]
+					.as_array()
+					.is_some_and(|media| media.iter().any(|item| {
+						item["id"] == IMG_PHOTO && item["kind"] == "photo"
+					}))
+		}));
+		assert!(messages.iter().any(|m| {
+			m["media"]
+				.as_array()
+				.is_some_and(|media| media.iter().any(|item| {
+					item["id"] == IMG_GIF
+						&& item["kind"] == "gif"
+						&& item["width"] == GIF_W
+						&& item["height"] == GIF_H
+				}))
+		}));
+		assert!(messages.iter().any(|m| m["attachment"] == "[video]"));
+		assert!(messages.iter().any(|m| m["attachment"] == "[file]"));
 		assert!(messages.iter().any(|m| m["reply"] == "Alex"));
 		assert!(messages.iter().any(|m| m["own"] == true));
 		assert!(messages.iter().any(|m| !m["mentions"].as_array().unwrap().is_empty()));
@@ -1682,6 +1817,11 @@ mod tests {
 			.unwrap();
 		assert!(notify["title"].as_str().unwrap().starts_with("Sam: "));
 		assert!(notify["title"].as_str().unwrap().contains("online tonight"));
+		assert!(
+			notify["title"].as_str().unwrap().contains(":video_game:"),
+			"toast emoji should be readable shortcodes: {}",
+			notify["title"]
+		);
 		assert_eq!(notify["channel"], DM_SAM);
 		assert_eq!(notify["avatar"], IMG_SAM);
 		assert!(events.iter().any(|e| e["t"] == "unread" && e["total"].as_u64().unwrap() > 3));
@@ -1825,6 +1965,21 @@ mod tests {
 		let (kind, payload) = h.rx.try_recv().unwrap();
 		assert_eq!(kind, KIND_IMAGE);
 		assert_eq!(protocol::decode_image_frame(&payload).unwrap().0, IMG_ALEX);
+
+		h.demo.handle(json!({"t": "image_need", "id": IMG_PHOTO}));
+		let (kind, payload) = h.rx.try_recv().unwrap();
+		assert_eq!(kind, KIND_IMAGE);
+		let (id, w, height, rgba) = protocol::decode_image_frame(&payload).unwrap();
+		assert_eq!((id, w, height), (IMG_PHOTO, PHOTO_W, PHOTO_H));
+		assert_eq!(rgba.len(), usize::from(PHOTO_W) * usize::from(PHOTO_H) * 4);
+
+		h.demo.handle(json!({"t": "image_need", "id": IMG_GIF}));
+		let (kind, payload) = h.rx.try_recv().unwrap();
+		assert_eq!(kind, KIND_ANIM);
+		let (id, w, height, durations, frames) = decode_animation_frame(&payload).unwrap();
+		assert_eq!((id, w, height), (IMG_GIF, GIF_W, GIF_H));
+		assert_eq!(durations.len(), 4);
+		assert_eq!(frames.len(), 4 * usize::from(GIF_W) * usize::from(GIF_H) * 4);
 
 		let events = h.send(json!({"t": "ping"}));
 		assert_eq!(events[0]["t"], "pong");

@@ -2272,6 +2272,99 @@ impl State {
 		reply.mention = mention;
 		self.prepare_message_content(&[], None, true, Some(content), Some(reply))
 	}
+	/// Queue an attachment send for an explicit conversation without requiring it to be the
+	/// selected one (the PC photo picker targets the open chat by id). Empty captions are
+	/// allowed when at least one filename is present.
+	pub fn prepare_attachment_send_in(
+		&mut self,
+		channel: Id,
+		content: &str,
+		filenames: &[&str],
+	) -> Option<Command> {
+		if self.channel(channel).is_none() {
+			self.status = "That conversation is not available";
+			return None;
+		}
+		// Same admission as can_send/can_attach, but for an explicit channel id without
+		// requiring it to be the selected conversation.
+		let can_send = self.auth == auth::AuthState::Authenticated
+			&& self.freshness != Freshness::Unavailable
+			&& self.can_compose(channel);
+		let can_attach = self.gateway_connected
+			&& can_send
+			&& self.permission(channel, model::permissions::ATTACH_FILES) == Some(true);
+		if !can_send || (!filenames.is_empty() && !can_attach) {
+			self.status = "Sending is unavailable with the current connection or permissions";
+			return None;
+		}
+		if self
+			.slowmode_remaining(channel, std::time::Instant::now())
+			.is_some()
+		{
+			self.status = "Slowmode is on; wait before sending again";
+			return None;
+		}
+		if filenames.len() > MAX_ATTACHMENTS {
+			self.status = "Attach up to 10 files per message";
+			return None;
+		}
+		if filenames.iter().any(|name| {
+			name.trim().is_empty()
+				|| name.len() > 256
+				|| matches!(*name, "." | "..")
+				|| name
+					.chars()
+					.any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+		}) {
+			self.status = "Attachment filename is invalid or too long";
+			return None;
+		}
+		if !model::message_options::valid(
+			content,
+			self.content_limit(),
+			!filenames.is_empty(),
+		) || self.pending.len() >= 64
+			|| self.draft_bytes()
+				+ content.len()
+				+ filenames
+					.iter()
+					.map(|name| name.len() + size_of::<String>())
+					.sum::<usize>()
+				+ size_of::<Pending>()
+				+ 32
+				> MAX_DRAFT_BYTES
+		{
+			self.status = "Send exceeds the session input budget";
+			return None;
+		}
+		let content = content.to_owned();
+		self.send_sequence += 1;
+		let epoch = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.unwrap_or_default()
+			.as_millis();
+		let nonce = fingerprint::nonce(epoch, self.send_sequence);
+		self.pending.push(Pending {
+			sticker: None,
+			channel,
+			content: content.clone(),
+			draft_content: None,
+			attachments: filenames.iter().map(|name| (*name).to_owned()).collect(),
+			nonce: nonce.clone(),
+			delivery: Delivery::Sending,
+			confirmed: None,
+			reply: None,
+			reason: None,
+		});
+		self.search_target = None;
+		Some(Command::Send {
+			sticker: None,
+			channel,
+			content,
+			nonce,
+			reply: None,
+		})
+	}
 	pub fn prepare_send_with_attachment(&mut self, filename: Option<&str>) -> Option<Command> {
 		self.prepare_send_with_attachments(filename.as_slice())
 	}
@@ -6046,6 +6139,73 @@ mod tests {
 		assert!(state.prepare_send_with_attachment(Some("a.txt")).is_none());
 		state.logout();
 		assert!(!state.has_unsent());
+	}
+	#[test]
+	fn attachment_send_in_uses_explicit_channel_and_allows_empty_caption() {
+		let template = Channel {
+			user_limit: None,
+			bitrate: None,
+			topic: None,
+			slowmode: 0,
+			id: Id(1),
+			guild: None,
+			parent_id: None,
+			kind: 1,
+			name: "Synthetic DM".into(),
+			position: 0,
+			recipients: vec![],
+			last_message: None,
+			icon: None,
+			member_list_id: None,
+			tags: None,
+			message_count: None,
+			owner: None,
+		};
+		let mut second = template.clone();
+		second.id = Id(2);
+		second.name = "Other DM".into();
+		let mut state = State {
+			channels: vec![template, second],
+			selected: Some(Id(1)),
+			auth: auth::AuthState::Authenticated,
+			freshness: Freshness::Fresh,
+			gateway_connected: true,
+			..State::default()
+		};
+		let Command::Send {
+			channel,
+			content,
+			nonce,
+			reply,
+			sticker,
+		} = state
+			.prepare_attachment_send_in(Id(2), "", &["a.png", "b.gif"])
+			.unwrap()
+		else {
+			panic!()
+		};
+		assert_eq!(channel, Id(2));
+		assert_eq!(state.selected, Some(Id(1)), "selection is not changed");
+		assert!(content.is_empty());
+		assert!(reply.is_none() && sticker.is_none());
+		assert!(!nonce.is_empty());
+		assert_eq!(state.pending.len(), 1);
+		assert_eq!(state.pending[0].channel, Id(2));
+		assert_eq!(state.pending[0].attachments, ["a.png", "b.gif"]);
+		assert_eq!(state.pending[0].content, "");
+
+		// Validation failures set the state status and push no pending row.
+		assert!(state.prepare_attachment_send_in(Id(99), "", &["a.png"]).is_none());
+		assert!(state.status.contains("not available"));
+		assert!(state.prepare_attachment_send_in(Id(2), "ok", &["../evil.png"]).is_none());
+		assert!(state.status.contains("filename"));
+		assert!(
+			state
+				.prepare_attachment_send_in(Id(2), &"x".repeat(MAX_CONTENT + 1), &["a.png"])
+				.is_none()
+		);
+		assert!(state.prepare_attachment_send_in(Id(2), "", &["a.png"; MAX_ATTACHMENTS + 1]).is_none());
+		assert_eq!(state.pending.len(), 1);
 	}
 	use super::*;
 

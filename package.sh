@@ -40,8 +40,9 @@ mkdir -p "$PKG/assets"
 cp -r assets/icons "$PKG/assets/icons"
 if [ -d assets/emoji ]; then
   mkdir -p "$PKG/assets/emoji"
-  # Bundle the emoji index, PNGs and README (the download helper script is not needed at runtime).
+  # Bundle the emoji index, shortcode names, PNGs and README (the download helper script is not needed at runtime).
   cp assets/emoji/index.tsv "$PKG/assets/emoji/" 2>/dev/null || true
+  cp assets/emoji/names.tsv "$PKG/assets/emoji/" 2>/dev/null || true
   cp assets/emoji/README.md "$PKG/assets/emoji/" 2>/dev/null || true
   cp assets/emoji/*.png "$PKG/assets/emoji/" 2>/dev/null || true
 fi

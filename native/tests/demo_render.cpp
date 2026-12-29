@@ -73,6 +73,20 @@ void apply_fixture_images(Ui& ui) {
     ui.apply_image(202, 64, 64, make_gradient_image(64, 64, rgb(40, 170, 150), rgb(80, 100, 220), 0));
     ui.apply_image(301, 64, 64, make_gradient_image(64, 64, rgb(40, 90, 200), rgb(120, 60, 200), 1));
     ui.apply_image(204, 64, 64, make_gradient_image(64, 64, rgb(235, 69, 158), rgb(120, 60, 200), 1));
+    // Synthetic chat photo + 3-frame animated GIF (stand-ins for helper image/animation frames).
+    ui.apply_image(701, 240, 180, make_gradient_image(240, 180, rgb(240, 130, 60), rgb(60, 140, 220), 1));
+    {
+        const int w = 160, h = 120, fc = 3;
+        std::vector<uint16_t> durations = {350, 350, 350};
+        std::vector<uint8_t> frames(static_cast<size_t>(fc) * w * h * 4);
+        const Color a[3] = {rgb(240, 120, 60), rgb(40, 170, 150), rgb(90, 100, 220)};
+        const Color b[3] = {rgb(200, 55, 120), rgb(80, 100, 220), rgb(235, 69, 158)};
+        for (int f = 0; f < fc; ++f) {
+            std::vector<uint8_t> img = make_gradient_image(w, h, a[f], b[f], f == 1 ? 0 : 1);
+            std::memcpy(frames.data() + static_cast<size_t>(f) * w * h * 4, img.data(), img.size());
+        }
+        ui.apply_animation(702, static_cast<uint16_t>(w), static_cast<uint16_t>(h), durations, frames);
+    }
 }
 
 // ---- shared fixture data ----
@@ -145,6 +159,13 @@ const char* kChannelAlex = R"({"t":"channel","kind":"dm","id":"c1","title":"Alex
     {"id":"m11","author":"Alex","author_id":"u1","avatar":201,"color":0,"time":"Today at 2:29 PM","text":"found the full clip here https://cdn.discordapp.com/attachments/123456789012345678/987654321098765432/SuperLongClipNameThatKeepsGoingForever.mp4?ex=675a1b2c&is=6758c9ac","own":false,"system":false,"mentions":[],"reply":"","attachment":"","edited":false},
     {"id":"m9","author":"Alex","author_id":"u1","avatar":201,"color":0,"time":"Today at 2:31 PM","text":"I'll call you in 5","own":false,"system":false,"mentions":[],"reply":"","attachment":"","edited":false},
     {"id":"m10","author":"","author_id":"","avatar":0,"color":0,"time":"","text":"Alex pinned a message to this conversation","own":false,"system":true,"mentions":[],"reply":"","attachment":"","edited":false}
+  ]})";
+
+const char* kChannelMedia = R"({"t":"channel","kind":"dm","id":"c1","title":"Alex","subtitle":"online","icon":201,"color":0,
+  "voice_members":[],"can_call":true,"has_more":false,"unread":0,"typing":[],
+  "messages":[
+    {"id":"p1","author":"Alex","author_id":"u1","avatar":201,"color":0,"time":"Today at 2:20 PM","text":"look at this photo","own":false,"system":false,"mentions":[],"reply":"","attachment":"","media":[{"id":701,"kind":"photo","width":400,"height":300}],"edited":false},
+    {"id":"p2","author":"Alex","author_id":"u1","avatar":201,"color":0,"time":"Today at 2:21 PM","text":"and this gif","own":false,"system":false,"mentions":[],"reply":"","attachment":"","media":[{"id":702,"kind":"gif","width":400,"height":300}],"edited":false}
   ]})";
 
 const char* kChannelGeneral = R"({"t":"channel","kind":"text","id":"ch1","title":"general","subtitle":"Vice City","icon":0,"color":0,
@@ -355,6 +376,16 @@ int main(int argc, char** argv) {
         ui->on_press(PRESS_UP, false, now);   // rail selected? home starts in pane (home_sel_ 0) -> call bar
         ui->on_press(PRESS_RIGHT, false, now);  // hang up focused
         save(*ui, "14_callbar_focus");
+    }
+    // 15 DM chat with inline photo + animated GIF media cards
+    {
+        auto ui = make_ui();
+        send_event(*ui, status_online().c_str());
+        send_event(*ui, kDmsHome);
+        ui->on_press(PRESS_DOWN, false, now);    // first DM
+        ui->on_press(PRESS_ACCEPT, false, now);  // open Alex
+        send_event(*ui, kChannelMedia);
+        save(*ui, "15_chat_media");
     }
 
     // App icon (256x256) -> out_dir/icon.png and mod_dir/icon.png

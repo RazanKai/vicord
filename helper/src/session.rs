@@ -118,7 +118,7 @@ pub async fn validate_user_token(secret: &SessionSecret) -> Result<(), String> {
 	Ok(())
 }
 
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
 	let url = url.to_owned();
 	std::thread::spawn(move || {
 		let _ = std::process::Command::new("xdg-open")

@@ -352,7 +352,7 @@ struct RichItem {
 };
 
 struct RichRow {
-    enum Kind { Line, Code, Attach } kind = Line;
+    enum Kind { Line, Code, Attach, Media } kind = Line;
     float top = 0.0f;
     float h = 26.0f;
     bool blank = false;
@@ -360,6 +360,9 @@ struct RichRow {
     std::vector<std::string> code_lines;
     float code_w = 0.0f;
     std::string attach;
+    float media_w = 0.0f;
+    float media_h = 0.0f;
+    int media_index = -1;
 };
 
 struct MessageLayout {
@@ -375,6 +378,12 @@ struct MessageLayout {
 };
 
 struct Message {
+    struct MediaItem {
+        uint32_t image = 0;
+        bool gif = false;
+        int width = 0;   // display width hint (aspect ratio source)
+        int height = 0;  // display height hint
+    };
     std::string id, author, author_id, time, text, reply, attachment;
     uint32_t avatar = 0;
     int color = 0;
@@ -382,6 +391,7 @@ struct Message {
     bool system = false;
     bool edited = false;
     std::vector<std::string> mentions;
+    std::vector<MediaItem> media;
     std::shared_ptr<MessageLayout> layout;
 };
 
@@ -839,6 +849,27 @@ void build_message_layout(Message& m, const TextRenderer& tr, EmojiStore& emojis
         row.h = 42.0f;
         lay->rows.push_back(std::move(row));
     }
+    const size_t media_count = std::min<size_t>(m.media.size(), 4);
+    for (size_t i = 0; i < media_count; ++i) {
+        const Message::MediaItem& mi = m.media[i];
+        const float iw = static_cast<float>(mi.width > 0 ? mi.width : 4);
+        const float ih = static_cast<float>(mi.height > 0 ? mi.height : 3);
+        const float max_media_w = std::min(CHAT_TEXT_W, 380.0f);
+        float w = max_media_w;
+        float h = w * ih / iw;
+        if (h > 260.0f) {
+            h = 260.0f;
+            w = h * iw / ih;
+        }
+        if (h < 80.0f) h = 80.0f;
+        RichRow row;
+        row.kind = RichRow::Media;
+        row.media_w = w;
+        row.media_h = h;
+        row.media_index = static_cast<int>(i);
+        row.h = h + 10.0f;
+        lay->rows.push_back(std::move(row));
+    }
     if (lay->rows.empty()) {
         RichRow row;
         row.kind = RichRow::Line;
@@ -991,6 +1022,19 @@ struct Ui::Impl {
     IconAtlas atlas_;
     EmojiStore emojis_;
     ImageCache cache_{128, 4u * 1024u * 1024u};
+    // Bounded LRU cache of animated images (frame_count RGBA frames + per-frame durations).
+    struct AnimEntry {
+        uint16_t width = 0;
+        uint16_t height = 0;
+        std::vector<uint16_t> durations;
+        std::vector<Image> frames;
+        size_t bytes = 0;
+    };
+    static constexpr size_t kMaxAnimations = 16;
+    static constexpr size_t kMaxAnimationBytes = 16u * 1024u * 1024u;
+    std::unordered_map<uint32_t, AnimEntry> anims_;
+    std::deque<uint32_t> anim_order_;  // least-recently-used at front
+    size_t anim_bytes_ = 0;
     Canvas canvas_;
     Image app_icon_;
     bool inited_ = false;
@@ -1180,6 +1224,9 @@ struct Ui::Impl {
     }
     void emit_image_need(uint32_t id) {
         emit("{\"t\":\"image_need\",\"id\":" + std::to_string(id) + "}");
+    }
+    void emit_attach_open(const std::string& channel) {
+        emit("{\"t\":\"attach_open\",\"channel\":" + jstr(channel) + "}");
     }
 
     // -----------------------------------------------------------------------
@@ -1898,6 +1945,28 @@ struct Ui::Impl {
         m.reply = v.str("reply");
         m.attachment = v.str("attachment");
         m.edited = v.flag("edited", false);
+        if (const JsonValue* media = v.get("media"); media && media->is_array()) {
+            for (const auto& item : media->array) {
+                if (m.media.size() >= 4) break;  // layout/render show at most 4 media items
+                if (!item.is_object()) continue;
+                const long long id = item.integer("id", 0);
+                if (id <= 0 || id > 0xFFFFFFFFll) continue;
+                Message::MediaItem mi;
+                mi.image = static_cast<uint32_t>(id);
+                mi.gif = item.str("kind") == "gif" || item.flag("gif", false);
+                long long w = item.integer("width", 0);
+                long long h = item.integer("height", 0);
+                if (w <= 0 || h <= 0) {
+                    w = 4;
+                    h = 3;  // default 4:3 when the helper omits display dimensions
+                }
+                if (w > 2048) w = 2048;
+                if (h > 2048) h = 2048;
+                mi.width = static_cast<int>(w);
+                mi.height = static_cast<int>(h);
+                m.media.push_back(mi);
+            }
+        }
         return m;
     }
 
@@ -2222,12 +2291,96 @@ struct Ui::Impl {
         if (changed) dirty_ = true;
     }
 
+    void erase_animation(uint32_t id) {
+        auto it = anims_.find(id);
+        if (it == anims_.end()) return;
+        anim_bytes_ -= it->second.bytes;
+        anims_.erase(it);
+        anim_order_.erase(std::remove(anim_order_.begin(), anim_order_.end(), id),
+                          anim_order_.end());
+    }
+
+    const AnimEntry* peek_animation(uint32_t id) const {
+        if (id == 0) return nullptr;
+        auto it = anims_.find(id);
+        return it == anims_.end() ? nullptr : &it->second;
+    }
+
+    AnimEntry* touch_animation(uint32_t id) {
+        auto it = anims_.find(id);
+        if (it == anims_.end()) return nullptr;
+        auto oit = std::find(anim_order_.begin(), anim_order_.end(), id);
+        if (oit != anim_order_.end()) {
+            anim_order_.erase(oit);
+            anim_order_.push_back(id);
+        }
+        return &it->second;
+    }
+
     void apply_image(uint32_t id, uint16_t width, uint16_t height, const std::vector<uint8_t>& rgba) {
         if (id == 0 || width == 0 || height == 0) return;
         if (cache_.put(id, width, height, rgba)) {
+            erase_animation(id);  // a static image supersedes any animation for this id
             requested_images_.erase(id);
             dirty_ = true;
         }
+    }
+
+    void apply_animation(uint32_t id, uint16_t width, uint16_t height,
+                         const std::vector<uint16_t>& durations,
+                         const std::vector<uint8_t>& frames) {
+        if (id == 0 || width == 0 || height == 0) return;
+        const size_t frame_count = durations.size();
+        if (frame_count == 0 || frame_count > 32) return;
+        const size_t frame_bytes = static_cast<size_t>(width) * height * 4u;
+        if (frame_bytes == 0) return;
+        if (frames.size() != frame_count * frame_bytes) return;
+        const size_t total_bytes = frames.size();
+        if (total_bytes > kMaxAnimationBytes) return;
+        // An animation supersedes any static image/older animation with the same id.
+        cache_.erase(id);
+        requested_images_.erase(id);
+        erase_animation(id);
+        AnimEntry e;
+        e.width = width;
+        e.height = height;
+        e.durations = durations;
+        e.bytes = total_bytes;
+        e.frames.resize(frame_count);
+        for (size_t i = 0; i < frame_count; ++i) {
+            Image& img = e.frames[i];
+            img.width = static_cast<int>(width);
+            img.height = static_cast<int>(height);
+            const auto begin = frames.begin() + static_cast<std::ptrdiff_t>(i * frame_bytes);
+            img.rgba.assign(begin, begin + static_cast<std::ptrdiff_t>(frame_bytes));
+        }
+        while (!anims_.empty() && (anims_.size() >= kMaxAnimations ||
+                                   anim_bytes_ + total_bytes > kMaxAnimationBytes)) {
+            const uint32_t old = anim_order_.front();
+            anim_order_.pop_front();
+            auto it = anims_.find(old);
+            if (it != anims_.end()) {
+                anim_bytes_ -= it->second.bytes;
+                anims_.erase(it);
+            }
+        }
+        anims_.emplace(id, std::move(e));
+        anim_order_.push_back(id);
+        anim_bytes_ += total_bytes;
+        dirty_ = true;
+    }
+
+    bool animating() const {
+        if (screen_ != Screen::Chat) return false;
+        const Conversation* c = find_conv(current_conv_id_);
+        if (!c) return false;
+        for (const Message& m : c->messages) {
+            for (const Message::MediaItem& mi : m.media) {
+                const AnimEntry* anim = peek_animation(mi.image);
+                if (anim && anim->frames.size() >= 2) return true;
+            }
+        }
+        return false;
     }
 
     // -----------------------------------------------------------------------
@@ -2707,7 +2860,12 @@ struct Ui::Impl {
         if (press == PRESS_ACCEPT) {
             switch (chat_focus_) {
                 case CF_Plus:
-                    flash("Attachments aren't supported in Vicord yet.", 0);
+                    if (c && !c->id.empty()) {
+                        emit_attach_open(c->id);
+                        flash("Opening PC page — pick a photo or GIF to send.", 0);
+                    } else {
+                        flash("Attachments aren't supported in Vicord yet.", 0);
+                    }
                     break;
                 case CF_Input: {
                     std::string t = c ? trim_copy(drafts_[c->id]) : std::string();
@@ -2995,7 +3153,7 @@ struct Ui::Impl {
 
     // ---- rich text drawing ----
     void draw_rich(const std::vector<RichRow>& rows, float x, float y, int clip_y0, int clip_y1,
-                   Color base_color) {
+                   Color base_color, const std::vector<Message::MediaItem>* media = nullptr) {
         for (const RichRow& row : rows) {
             float top = y + row.top;
             float bottom = top + row.h;
@@ -3089,6 +3247,88 @@ struct Ui::Impl {
                 tr_.draw(canvas_, TextRenderer::MEDIUM, 17.5f, row.attach, x + 38.0f, by + 22.5f,
                          rgb(181, 186, 193), clip_y0, clip_y1, static_cast<int>(x) + 32,
                          static_cast<int>(x + bw) - 2);
+            } else if (row.kind == RichRow::Media) {
+                const Message::MediaItem* mi = nullptr;
+                if (media && row.media_index >= 0 &&
+                    static_cast<size_t>(row.media_index) < media->size()) {
+                    mi = &(*media)[static_cast<size_t>(row.media_index)];
+                }
+                const uint32_t media_id = mi ? mi->image : 0;
+                const bool is_gif = mi && mi->gif;
+                const float bx = x;
+                const float by = top + 2.0f;
+                const float bw = row.media_w;
+                const float bh = row.media_h;
+                if (bw <= 0.0f || bh <= 0.0f) continue;
+                ClipRect clip;
+                clip.x0 = static_cast<int>(x);
+                clip.y0 = clip_y0;
+                clip.x1 = static_cast<int>(x + CHAT_TEXT_W);
+                clip.y1 = clip_y1;
+                auto blit_fitted = [&](const Image& img) {
+                    if (!img.valid()) return;
+                    const float img_ar =
+                        static_cast<float>(img.width) / static_cast<float>(img.height);
+                    const float box_ar = bw / bh;
+                    float dw = bw;
+                    float dh = bh;
+                    if (img_ar > box_ar) dh = bw / img_ar;
+                    else dw = bh * img_ar;
+                    const float dx = bx + (bw - dw) * 0.5f;
+                    const float dy = by + (bh - dh) * 0.5f;
+                    blit_image(canvas_, img, dx, dy, dw, dh, 12.0f, 1.0f, &clip);
+                };
+                // Dark rounded backing card (also letterboxes aspect-mismatched images).
+                fill_rounded(canvas_, bx, by, bw, bh, 12.0f, rgb(17, 18, 21));
+                const AnimEntry* anim = media_id ? touch_animation(media_id) : nullptr;
+                if (anim && !anim->frames.empty()) {
+                    int64_t total = 0;
+                    for (size_t i = 0; i < anim->frames.size(); ++i) {
+                        const uint16_t d = i < anim->durations.size() ? anim->durations[i] : 0;
+                        total += d > 0 ? d : 100;
+                    }
+                    int64_t t = total > 0 ? now_ms_ % total : 0;
+                    if (t < 0) t += total;
+                    size_t frame_idx = 0;
+                    int64_t acc = 0;
+                    for (size_t i = 0; i < anim->frames.size(); ++i) {
+                        const uint16_t d = i < anim->durations.size() ? anim->durations[i] : 0;
+                        acc += d > 0 ? d : 100;
+                        frame_idx = i;
+                        if (t < acc) break;
+                    }
+                    blit_fitted(anim->frames[frame_idx]);
+                } else {
+                    const Image* im = image_for(media_id);
+                    if (im) {
+                        blit_fitted(*im);
+                    } else {
+                        fill_rounded(canvas_, bx, by, bw, bh, 12.0f, rgb(30, 31, 35));
+                        outline_rounded(canvas_, bx, by, bw, bh, 12.0f, 1.0f,
+                                        rgb(255, 255, 255, 24));
+                        const char* label = is_gif ? "GIF" : "Photo";
+                        const char* icon_name = nullptr;
+                        if (is_gif) {
+                            if (atlas_.has("film-strip")) icon_name = "film-strip";
+                            else if (atlas_.has("image")) icon_name = "image";
+                        } else if (atlas_.has("image")) {
+                            icon_name = "image";
+                        }
+                        const float cx = bx + bw * 0.5f;
+                        const float cy = by + bh * 0.5f;
+                        const float lw = tr_.width(TextRenderer::MEDIUM, 16.0f, label);
+                        const int tx0 = static_cast<int>(bx);
+                        const int tx1 = static_cast<int>(bx + bw);
+                        if (icon_name) {
+                            draw_icon(icon_name, cx, cy - 14.0f, 28.0f, C_MUTED, 1.0f, &clip);
+                            tr_.draw(canvas_, TextRenderer::MEDIUM, 16.0f, label, cx - lw * 0.5f,
+                                     cy + 20.0f, C_MUTED, clip_y0, clip_y1, tx0, tx1);
+                        } else {
+                            tr_.draw(canvas_, TextRenderer::MEDIUM, 16.0f, label, cx - lw * 0.5f,
+                                     cy + 5.5f, C_MUTED, clip_y0, clip_y1, tx0, tx1);
+                        }
+                    }
+                }
             }
         }
     }
@@ -4185,7 +4425,7 @@ struct Ui::Impl {
                     tr_.draw(canvas_, TextRenderer::REGULAR, 11.5f, m.time, 64.0f - tw, cy + 17.0f, C_FAINT);
                 }
             }
-            draw_rich(m.layout->rows, CHAT_TEXT_X, cy, msgs_top, msgs_bot, C_BODY);
+            draw_rich(m.layout->rows, CHAT_TEXT_X, cy, msgs_top, msgs_bot, C_BODY, &m.media);
         }
         canvas_.reset_clip();
 
@@ -4599,6 +4839,12 @@ void Ui::apply_image(uint32_t id, uint16_t width, uint16_t height, const std::ve
     impl_->apply_image(id, width, height, rgba);
 }
 
+void Ui::apply_animation(uint32_t id, uint16_t width, uint16_t height,
+                         const std::vector<uint16_t>& durations,
+                         const std::vector<uint8_t>& frames) {
+    impl_->apply_animation(id, width, height, durations, frames);
+}
+
 void Ui::on_opened(int64_t now_ms) {
     Impl& im = *impl_;
     im.now_ms_ = now_ms;
@@ -4645,6 +4891,8 @@ const uint8_t* Ui::pixels() const { return impl_->canvas_.rgba.data(); }
 bool Ui::dirty() const { return impl_->dirty_; }
 
 void Ui::mark_dirty() { impl_->dirty_ = true; }
+
+bool Ui::animating() const { return impl_->animating(); }
 
 bool Ui::unread_dot() const { return impl_->unread_total_ > 0; }
 

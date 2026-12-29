@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
@@ -751,6 +752,33 @@ bool install_override_hooks(const pengvin_host_api_t* host, uint64_t image_base,
     return true;
 }
 
+// The game's notification portrait expects a circular image (its stock icons carry an alpha
+// mask); Discord avatars are square. Soft-mask the RGBA used for the game texture itself so the
+// corners become transparent and the toast shows a clean antialiased circle. The mod's own image
+// cache keeps the original square pixels (used by calls.start, which masks the caller photo).
+std::vector<uint8_t> circular_avatar_texture(const std::vector<uint8_t>& rgba, uint16_t width,
+                                             uint16_t height) {
+    std::vector<uint8_t> out = rgba;
+    const size_t expected = static_cast<size_t>(width) * height * 4u;
+    if (width == 0 || height == 0 || out.size() < expected) return out;
+    const float cx = static_cast<float>(width) * 0.5f;
+    const float cy = static_cast<float>(height) * 0.5f;
+    const float radius = std::min<float>(width, height) * 0.5f;
+    for (uint16_t y = 0; y < height; ++y) {
+        for (uint16_t x = 0; x < width; ++x) {
+            const float dx = (static_cast<float>(x) + 0.5f) - cx;
+            const float dy = (static_cast<float>(y) + 0.5f) - cy;
+            const float d = std::sqrt(dx * dx + dy * dy);
+            float cover = radius - d + 0.5f;
+            if (cover >= 1.0f) continue;
+            if (cover < 0.0f) cover = 0.0f;
+            const size_t a = (static_cast<size_t>(y) * width + x) * 4u + 3u;
+            out[a] = static_cast<uint8_t>(std::lround(static_cast<float>(out[a]) * cover));
+        }
+    }
+    return out;
+}
+
 enum class PictureResolveResult { ok, image_missing, failed };
 
 class PictureRegistry {
@@ -1083,9 +1111,11 @@ private:
         TextureDescBytes desc{};
         desc.width = image.width;
         desc.height = image.height;
+        const std::vector<uint8_t> texture_rgba =
+            circular_avatar_texture(image.rgba, image.width, image.height);
         TextureSourceBytes source{};
-        source.pixels = image.rgba.data();
-        source.size = static_cast<uint64_t>(image.rgba.size());
+        source.pixels = texture_rgba.data();
+        source.size = static_cast<uint64_t>(texture_rgba.size());
         std::array<uint8_t, 0x30> extra{};
 
         CreateTextureCall tex{};

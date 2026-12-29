@@ -6,8 +6,10 @@ Vicord adds a round **Vicord** app to your in-game phone that looks and works li
 mobile app: Onyx dark theme with Discord's blurple accent, the server rail on the left, Messages/
 DMs, friends, server channels, grouped chats, the pill chat bar and the You Bar. It signs in to
 your own Discord account and supports **text and voice only**: DMs, group DMs, server text
-channels, 1-to-1 DM calls, group DM calls and server voice channels. There is **no video, screen
-sharing or camera**.
+channels, 1-to-1 DM calls, group DM calls and server voice channels. Chat shows **inline photos and
+animated GIFs** and sends photos/GIFs from the PC, and the full Twemoji emoji set renders in colour
+in the app (toasts show emoji as readable `:shortcode:` names). There is **no video, screen sharing
+or camera**.
 
 Calls run **in the background** through the game's audio (headphones or speakers); you keep
 playing while a call stays live, even if you close Vicord or put the phone away. **Incoming
@@ -15,8 +17,8 @@ playing while a call stays live, even if you close Vicord or put the phone away.
 answer, or use Vicord's in-app card), and answer/decline/hang-up stay synced with Discord.
 **Outgoing calls and server voice channels** are controlled from the Discord-style call bar
 inside the Vicord phone app. Incoming DMs, @mentions and calls show in the game's bottom-right
-phone notification feed, with sender avatars; while a message notification is live and the phone
-is put away, pressing **Up** opens Vicord at that conversation.
+phone notification feed, with circular sender avatars; while a message notification is live and
+the phone is put away, pressing **Up** opens Vicord at that conversation.
 
 ## Install (ready-made package)
 
@@ -87,7 +89,8 @@ Open the **Vicord** tile on the phone home screen. The screen shows the Discord-
   under it with their avatars.
 - **Chat** — top bar with Back and Call buttons, grouped message rows (avatar, author, time,
   bold/italic/underline/strikethrough/code, links with long URLs wrapping across lines, highlighted
-  @mentions, reply reference, image/file/video placeholders), typing indicator, unread divider,
+  @mentions, reply reference, file/video placeholders), inline rounded **photo and animated GIF**
+  thumbnails (from image attachments and Discord GIF embeds), typing indicator, unread divider,
   pill chat bar (`+`, input, keyboard, emoji, send), and the **call bar** while a call/voice
   channel is active.
 - **Profile/settings** (from the You Bar) — your account name/avatar, connection state, and
@@ -117,8 +120,12 @@ a controller, or the real keyboard:
   Enter/ACCEPT on the keyboard icon (or Enter on an empty draft) to open **Vicord's on-screen
   keyboard** (top row includes `@`; arrows move keys, ACCEPT types the highlighted key, FIRST
   deletes, BACK closes; Shift toggles capitals; real keyboard works in parallel).
-  **FIRST (X on controller / phone FIRST key)** opens the emoji picker (arrows move, ACCEPT
-  inserts, BACK/SECOND closes). **SECOND (Y on controller / phone SECOND key)** sends the typed
+  **FIRST (X on controller / phone FIRST key)** opens the full emoji picker (all standard emoji,
+  including skin tones, flags, keycaps and combined emoji; arrows move, ACCEPT inserts,
+  BACK/SECOND closes). With the chat bar focused, **ACCEPT on `+`** opens a small photo/GIF picker
+  page in the PC browser (choose PNG/JPG/WebP/GIF files and an optional caption, then Send; the
+  message appears in the chat with its image). **SECOND (Y on controller / phone SECOND key)**
+  sends the typed
   message directly when the draft has text — including while the on-screen keyboard is open (it
   closes and sends in one press). With an empty draft, Y starts a DM/group call (same as the Call
   button in the top bar) and does nothing in a server text channel. **UP** from the composer
@@ -160,8 +167,10 @@ a controller, or the real keyboard:
   screen sends the matching action to Discord, and ending the call in Vicord or on the other side
   ends the game call too.
 - **Outgoing calls and server voice channels** are started and controlled inside Vicord (Call
-  button in the chat, channel list for server voice, call bar for Mute and red Hang up). They
-  never open the game's call UI.
+  button in the chat, channel list for server voice, call bar for Mute and red Hang up). Starting a
+  DM/group call rings the other side's Discord as soon as the voice connection is set up; the call
+  bar shows `Ringing…` until someone answers, then the connected timer. They never open the
+  game's call UI.
 - A call keeps running while you close Vicord, open another phone app or put the phone away;
   reopening Vicord shows the call bar with the running timer. The phone is never closed or lowered
   automatically on a call, the phone's put-away key is never injected and the game's phone-line
@@ -173,9 +182,12 @@ While you play, Vicord shows notifications in **the game's own bottom-right phon
 pill** (the same native incoming-message style the title uses for phone texts) with a notification
 chime:
 
-- **DM / group DM message**: `Alex: are you on tonight?` — shows the sender's avatar (the
-  notification waits briefly for the avatar image to arrive; if it still cannot be registered
-  Vicord logs a `native notification picture:` line in `vicord.log` and uses the default icon);
+- **DM / group DM message**: `Alex: are you on tonight?` — shows the sender's **circular**
+  avatar (the notification waits briefly for the avatar image to arrive; if it still cannot be
+  registered Vicord logs a `native notification picture:` line in `vicord.log` and uses the
+  default icon). Emoji in notification text appear as readable shortcodes such as `:joy:` or
+  `:fire:` because the game's notification font cannot draw colour emoji; the chat itself shows
+  colour Twemoji;
   while the notification is live and the phone is away, pressing **Up** (keyboard, D-pad or the
   game's prompt) dismisses it and opens Vicord at that conversation
 - **Server @mention**: `Alex mentioned you in #general: @you …` (ordinary server messages do not
@@ -229,8 +241,10 @@ In **Pause → Settings → PengVIn → Mods → Vicord**:
 ## Limits (v1 out of scope)
 
 - No video calls, screen sharing/Go Live, camera, voice messages, soundboard.
-- No GIFs, stickers, reactions, threads, forums, polls, apps/slash commands, file uploads, inline
-  image/attachment previews, link embeds, message editing/deleting or search.
+- No stickers, reactions, threads, forums, polls, apps/slash commands, non-image file uploads,
+  video attachments, link embeds/previews, message editing/deleting, search or an in-app GIF
+  search picker (photos and GIFs are sent as files through the `+` PC picker page; receiving and
+  showing GIF attachments and Discord GIF embeds works).
 - No server administration, joining/leaving servers, friend-request management, profile editing,
   Rich Presence/status editing, Nitro features, custom themes or light mode (Onyx dark only).
 - No notification/mute settings UI, per-server overrides or quiet hours; no push-to-talk and no
@@ -240,7 +254,8 @@ In **Pause → Settings → PengVIn → Mods → Vicord**:
   others may hear an echo).
 - Messages are trimmed to Discord's 2000-character limit; recent history is loaded on demand and
   kept only in a bounded session cache (no offline message cache across restarts).
-- Avatars, server icons and a bundled Twemoji subset are cached with bounded size limits.
+- Avatars, server icons, chat photos/GIFs and the full bundled Twemoji set are cached with bounded
+  size limits (helper images up to 64 MiB, mod images 24 MiB, animations 16 MiB).
 
 ## Package files
 
@@ -250,11 +265,12 @@ In **Pause → Settings → PengVIn → Mods → Vicord**:
   incoming-call sync via `host->calls`, notification chime, background audio stream playback,
   prompt guard.
 - `vicord-helper` — Rust helper (vendored Serein crates + Vicord bridge): Discord login, gateway,
-  text, voice, images, login page and local data folder (`--data-dir`). Started only through
-  PengVIn's network-enabled program runner; exits when its stdin closes.
+  text, voice, image/GIF media and uploads, login + photo/GIF picker pages and local data folder
+  (`--data-dir`). Started only through PengVIn's network-enabled program runner; exits when its
+  stdin closes.
 - `fonts/` — Inter (Regular, Medium, SemiBold) with `Inter-OFL.txt`.
 - `assets/icons/` — bundled Phosphor icon atlas (+ licences).
-- `assets/emoji/` — bundled Twemoji subset index and PNGs.
+- `assets/emoji/` — full bundled Twemoji set (index, PNGs and `names.tsv` shortcode names).
 - `icon.png` — 256×256 round Vicord tile icon for PengVIn's Mods page.
 - `LICENSES/` — third-party licence texts and notices.
 
@@ -286,6 +302,10 @@ In **Pause → Settings → PengVIn → Mods → Vicord**:
   use the QR code (phone Discord app → User Settings → Scan QR Code) or the token fallback.
 - **Notifications look like a small dark-blue corner box instead of the game's bottom-right phone
   pill:** the native notification feed fell back; check `vicord.log` for `game notify` lines.
+- **`+` didn't open the photo/GIF page:** it opens in your default browser as
+  `http://127.0.0.1:<port>/a/<one-time-token>/`; check that a browser window/tab opened (or
+  wasn't blocked) and that you're in an open conversation. The page accepts up to 10 PNG/JPG/
+  WebP/GIF files (max 20 MB each, 40 MB total) and an optional caption.
 - **No voice audio / nobody hears you:** make sure the game's audio output and your PC's default
   microphone are what you expect (Vicord uses the game's audio output and the PC default mic).
   Headphones are recommended because echo cancellation is not included.

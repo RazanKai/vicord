@@ -26,8 +26,9 @@ find_rlib() {
 MODEL=$(find "$BUILD" -path '*/model/*' -name 'libmodel-*.rlib' | head -1)
 SERDE=$(find "$BUILD" -path '*serde_json*' -name 'libserde_json-*.rlib' | head -1)
 TIME=$(find "$BUILD" -path '*/time/*' -name 'libtime-*.rlib' | head -1)
+URL=$(find "$BUILD" -path '*/url/*' -name 'liburl-*.rlib' | head -1)
 TEST_SUPPORT=$(find "$BUILD" -path '*test-support*' -name 'libtest_support-*.rlib' | head -1)
-if [ -z "$MODEL" ] || [ -z "$SERDE" ] || [ -z "$TIME" ] || [ -z "$TEST_SUPPORT" ]; then
+if [ -z "$MODEL" ] || [ -z "$SERDE" ] || [ -z "$TIME" ] || [ -z "$URL" ] || [ -z "$TEST_SUPPORT" ]; then
   echo "error: helper rlibs not found under $BUILD (run cargo test --release in helper/)" >&2
   exit 1
 fi
@@ -48,7 +49,8 @@ for CC in "$BUILD"/client-core/*/out/libclient_core-*.rlib; do
       --extern model="$MODEL" \
       --extern serde_json="$SERDE" \
       --extern test_support="$TEST_SUPPORT" \
-      --extern time="$TIME" 2>/dev/null; then
+      --extern time="$TIME" \
+      --extern url="$URL" 2>/dev/null; then
     built=1
     break
   fi

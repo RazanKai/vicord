@@ -11,6 +11,7 @@ const KIND_JSON: u8 = 1;
 const KIND_VOICE: u8 = 2;
 const KIND_MIC: u8 = 3;
 const KIND_IMAGE: u8 = 4;
+const KIND_ANIM: u8 = 5;
 
 fn encode(kind: u8, payload: &[u8]) -> Vec<u8> {
 	let mut out = Vec::with_capacity(5 + payload.len());
@@ -133,14 +134,35 @@ fn demo_mode_serves_protocol_fixtures_and_exits_on_eof() {
 	assert_eq!(status["state"], "online");
 	assert_eq!(status["account"]["display"], "Nazar");
 	let mut images = 0;
+	let mut animations = 0;
+	let mut saw_photo = false;
 	let mut saw_call_idle = false;
-	// Drain startup images / call / unread frames.
+	// Drain startup images / animation / call / unread frames.
 	let deadline = Instant::now() + Duration::from_secs(3);
-	while Instant::now() < deadline && (images < 9 || !saw_call_idle) {
+	while Instant::now() < deadline && (images < 10 || animations < 1 || !saw_call_idle) {
 		match helper.next_frame(Duration::from_secs(2)) {
 			Some((KIND_IMAGE, payload)) => {
-				assert_eq!(payload.len(), 8 + 48 * 48 * 4);
+				let id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+				let w = u16::from_le_bytes(payload[4..6].try_into().unwrap()) as usize;
+				let h = u16::from_le_bytes(payload[6..8].try_into().unwrap()) as usize;
+				assert!(id > 0 && w > 0 && h > 0);
+				assert_eq!(payload.len(), 8 + w * h * 4);
+				if id == 10 {
+					assert_eq!((w, h), (240, 160));
+					saw_photo = true;
+				}
 				images += 1;
+			}
+			Some((KIND_ANIM, payload)) => {
+				assert!(payload.len() >= 12);
+				let id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+				let w = u16::from_le_bytes(payload[4..6].try_into().unwrap()) as usize;
+				let h = u16::from_le_bytes(payload[6..8].try_into().unwrap()) as usize;
+				let frames = u16::from_le_bytes(payload[8..10].try_into().unwrap()) as usize;
+				assert_eq!(id, 11);
+				assert_eq!((w, h, frames), (120, 90, 4));
+				assert_eq!(payload.len(), 12 + frames * 2 + frames * w * h * 4);
+				animations += 1;
 			}
 			Some((KIND_JSON, payload)) => {
 				let value: Value = serde_json::from_slice(&payload).unwrap();
@@ -151,7 +173,9 @@ fn demo_mode_serves_protocol_fixtures_and_exits_on_eof() {
 			_ => break,
 		}
 	}
-	assert_eq!(images, 9);
+	assert_eq!(images, 10);
+	assert_eq!(animations, 1);
+	assert!(saw_photo);
 	assert!(saw_call_idle);
 
 	helper.send(&json!({"t": "open", "view": "dms"}));

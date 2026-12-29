@@ -82,11 +82,14 @@ for f in assets/icons/atlas.png assets/icons/index.tsv assets/icons/Phosphor-LIC
   check_file "$PKG/$f"
 done
 check_file "$PKG/assets/emoji/index.tsv"
+check_file "$PKG/assets/emoji/names.tsv"
 check_file "$PKG/assets/emoji/README.md"
 emoji_n=$(find "$PKG/assets/emoji" -maxdepth 1 -name '*.png' | wc -l)
 if [ "$emoji_n" -ge 100 ]; then pass; else fail "only $emoji_n emoji PNGs in package (expected >= 100)"; fi
 emoji_index_n=$(grep -c $'\t' "$PKG/assets/emoji/index.tsv" 2>/dev/null || echo 0)
 if [ "$emoji_index_n" -ge "$emoji_n" ]; then pass; else fail "emoji index has $emoji_index_n entries but $emoji_n PNGs"; fi
+emoji_names_n=$(grep -c $'\t' "$PKG/assets/emoji/names.tsv" 2>/dev/null || echo 0)
+if [ "$emoji_names_n" -ge "$emoji_n" ]; then pass; else fail "emoji names has $emoji_names_n entries but $emoji_n PNGs"; fi
 
 # --- Licences ---------------------------------------------------------------------------------
 check_file "$PKG/LICENSES/README.txt"
@@ -147,8 +150,10 @@ if [ -f "$ZIP" ] && command -v unzip >/dev/null 2>&1; then
   listing=$(unzip -Z1 "$ZIP" 2>/dev/null || true)
   for f in mod.toml libvicord.so vicord-helper icon.png README.md \
     LICENSES/BoringSSL-LICENSE.txt LICENSES/nnnoiseless-COPYING.txt LICENSES/libopus-COPYING.txt \
-    LICENSES/twemoji/Twemoji-CC-BY-4.0.txt assets/emoji/index.tsv; do
-    if printf '%s\n' "$listing" | grep -qxF "package/$f"; then pass; else fail "zip missing package/$f"; fi
+    LICENSES/twemoji/Twemoji-CC-BY-4.0.txt assets/emoji/index.tsv assets/emoji/names.tsv; do
+    # Use a here-string (not a pipe) so grep -q exiting early cannot SIGPIPE the writer
+    # under `set -o pipefail` now that the zip listing includes thousands of emoji files.
+    if grep -qxF "package/$f" <<< "$listing"; then pass; else fail "zip missing package/$f"; fi
   done
 else
   fail "could not list $ZIP with unzip"

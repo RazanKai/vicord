@@ -2,7 +2,8 @@
 //! Serein/Discord actions and projects state changes into protocol events on stdout.
 use crate::{
 	app::{AppMsg, NetMsg, VoiceNotice},
-	images::Registry,
+	attach_page::{AttachPage, AttachRequest},
+	images::{Registry, Resend},
 	net::{NetHandle, spawn_session},
 	protocol::{self, Output},
 	session::{LoginManager, LoginReport},
@@ -116,6 +117,11 @@ pub struct Controller {
 	last_incoming: Option<Id>,
 	history_anchor: Option<Id>,
 	typing_last: Vec<String>,
+	attach_page: Option<AttachPage>,
+	attach_rx: Option<std::sync::mpsc::Receiver<AttachRequest>>,
+	attach_channel: Option<Id>,
+	auto_open: bool,
+	upload_nonces: HashSet<String>,
 }
 
 impl Controller {
@@ -128,6 +134,7 @@ impl Controller {
 		login: LoginManager,
 		voice_rt: tokio::sync::mpsc::UnboundedSender<VoiceRtCmd>,
 		images: Registry,
+		auto_open: bool,
 	) -> Self {
 		Self {
 			output,
@@ -164,6 +171,11 @@ impl Controller {
 			last_incoming: None,
 			history_anchor: None,
 			typing_last: Vec::new(),
+			attach_page: None,
+			attach_rx: None,
+			attach_channel: None,
+			auto_open,
+			upload_nonces: HashSet::new(),
 		}
 	}
 
@@ -228,6 +240,7 @@ impl Controller {
 		}
 		let _ = self.voice_rt.send(VoiceRtCmd::Shutdown);
 		self.login.shutdown();
+		self.close_attach_page();
 	}
 
 	fn handle(&mut self, msg: AppMsg) {
@@ -237,12 +250,42 @@ impl Controller {
 			AppMsg::Login(report) => self.emit_login(report),
 			AppMsg::TokenCandidate { secret } => self.handle_token_candidate(secret),
 			AppMsg::Image(result) => {
-				if let Some((id, width, height, rgba)) = self.images.store(result) {
+				if let Some((id, width, height, rgba)) = self.images.store_static(result) {
 					self.output.send_image(id, width, height, &rgba);
+				}
+			}
+			AppMsg::Animation(result) => {
+				if let Some((id, width, height, durations, frames_rgba)) =
+					self.images.store_animation(result)
+				{
+					self.output
+						.send_animation(id, width, height, &durations, &frames_rgba);
 				}
 			}
 			AppMsg::Voice(notice) => self.handle_voice_notice(notice),
 			AppMsg::StdinClosed => {}
+		}
+	}
+
+	fn close_attach_page(&mut self) {
+		self.attach_page = None;
+		self.attach_rx = None;
+		self.attach_channel = None;
+	}
+
+	fn poll_attach_requests(&mut self) {
+		loop {
+			let Some(rx) = &self.attach_rx else {
+				return;
+			};
+			match rx.try_recv() {
+				Ok(request) => self.handle_attach_request(request),
+				Err(std::sync::mpsc::TryRecvError::Empty) => return,
+				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+					self.close_attach_page();
+					return;
+				}
+			}
 		}
 	}
 
@@ -286,17 +329,22 @@ impl Controller {
 	}
 
 	fn emit_toast(&self, text: &str, duration_ms: u32) {
-		let text = viewmodel::truncate_chars(text, viewmodel::TOAST_MAX_CHARS);
+		let plain = crate::emoji_text::to_shortcodes(text);
+		let text = viewmodel::truncate_chars(&plain, viewmodel::TOAST_MAX_CHARS);
 		self.output
 			.send_json(&json!({"t": "toast", "text": text, "duration_ms": duration_ms}));
 	}
 
 	fn send_notify(&self, spec: viewmodel::NotifySpec) {
+		// The game's notification font has no colour emoji glyphs: show readable `:name:`
+		// shortcodes in toasts while chat messages keep the raw Unicode emoji for Twemoji.
+		let title = crate::emoji_text::to_shortcodes(&spec.title);
+		let text = crate::emoji_text::to_shortcodes(&spec.text);
 		self.output.send_json(&json!({
 			"t": "notify",
 			"kind": spec.kind,
-			"title": viewmodel::truncate_chars(&spec.title, viewmodel::TOAST_MAX_CHARS),
-			"text": viewmodel::truncate_chars(&spec.text, viewmodel::TOAST_MAX_CHARS),
+			"title": viewmodel::truncate_chars(&title, viewmodel::TOAST_MAX_CHARS),
+			"text": viewmodel::truncate_chars(&text, viewmodel::TOAST_MAX_CHARS),
 			"duration_ms": spec.duration_ms,
 			"channel": spec.channel.to_string(),
 			"avatar": spec.avatar,
@@ -430,6 +478,8 @@ impl Controller {
 	// ───────────────────────── connections ─────────────────────────
 
 	fn start_connection(&mut self, secret: Arc<SessionSecret>) {
+		self.close_attach_page();
+		self.upload_nonces.clear();
 		if let Some(old) = self.net.take() {
 			old.shutdown();
 		}
@@ -487,6 +537,8 @@ impl Controller {
 				self.active_connection = None;
 				self.net = None;
 				self.reconnect_at = None;
+				self.close_attach_page();
+				self.upload_nonces.clear();
 				self.stop_local_voice_local();
 				let _ = self.voice_rt.send(VoiceRtCmd::Stop);
 				let _ = expiry;
@@ -598,6 +650,8 @@ impl Controller {
 	}
 
 	fn reset_account_state(&mut self) {
+		self.close_attach_page();
+		self.upload_nonces.clear();
 		self.state.logout();
 		self.previews = Previews::new();
 		self.prefetch_requested.clear();
@@ -634,6 +688,23 @@ impl Controller {
 		let mut folders_changed = false;
 		let mut voice_event_seen = false;
 		let mut patch_channel: Option<Id> = None;
+		let send_error = match &event {
+			Event::SendResult {
+				nonce,
+				result: Err(failure),
+			} => {
+				let was_upload = self.upload_nonces.remove(nonce);
+				Some((was_upload, *failure))
+			}
+			Event::SendResult {
+				nonce,
+				result: Ok(_),
+			} => {
+				self.upload_nonces.remove(nonce);
+				None
+			}
+			_ => None,
+		};
 
 		match &event {
 			Event::Voice(voice_event) => {
@@ -749,6 +820,15 @@ impl Controller {
 			&& self.state.selected == Some(channel)
 		{
 			self.emit_channel(channel);
+		}
+
+		if let Some((was_upload, failure)) = send_error {
+			let message = if was_upload {
+				format!("Could not send photo: {}", failure.label())
+			} else {
+				format!("Could not send: {}", failure.label())
+			};
+			self.emit_error(message);
 		}
 
 		self.after_voice_state();
@@ -989,14 +1069,72 @@ impl Controller {
 			V::RingFailed {
 				channel, request, ..
 			} => {
-				if let Some(local) = &mut self.local_call
+				// A failed or ambiguous ringing write is never replayed automatically
+				// (Serein's once-per-call ringing policy); the joined call stays active.
+				if let Some(local) = &self.local_call
 					&& local.matches(*channel, *request)
 				{
-					local.ring_sent = false;
+					let _ = local;
 				}
 			}
 			_ => {}
 		}
+		self.maybe_send_ring();
+	}
+
+	/// True while an outgoing DM/group call has sent its ring and is still waiting for a
+	/// peer to join the voice channel. Media progress must not flip the call bar to
+	/// "connected" before someone actually answers.
+	fn ring_waiting_for_peer(&self, channel: Id, request: u64) -> bool {
+		let Some(local) = &self.local_call else {
+			return false;
+		};
+		if !local.matches(channel, request) || !local.ring || !local.ring_sent {
+			return false;
+		}
+		let own = self.state.user.as_ref().map(|user| user.id);
+		!self.state.voice.active.as_ref().is_some_and(|call| {
+			call.channel == channel
+				&& call.request == request
+				&& call.participants.iter().any(|p| Some(p.user) != own)
+		})
+	}
+
+	/// Send the explicit Discord `/call/ring` write once, after the voice transport session is
+	/// confirmed (Serein: outgoing ringing is a separate once-per-request REST command after
+	/// transport allocation is confirmed, before waiting for the peer-dependent DAVE group).
+	fn maybe_send_ring(&mut self) {
+		let Some(local) = &self.local_call else {
+			return;
+		};
+		if !local.ring || local.ring_sent || !local.confirmed {
+			return;
+		}
+		let (channel, request) = (local.channel, local.request);
+		let active = self.state.voice.active.as_ref().is_some_and(|call| {
+			call.channel == channel && call.request == request && call.phase != Phase::Failed
+		});
+		if !active {
+			return;
+		}
+		if let Some(local) = &mut self.local_call {
+			local.ring_sent = true;
+		}
+		if let Some(net) = &self.net {
+			net.ring_call(channel, request, false, None);
+		}
+		if !matches!(
+			self.state.voice.active.as_ref().map(|call| call.phase),
+			Some(Phase::Connected | Phase::Failed)
+		) {
+			self.state
+				.apply_voice(client_core::voice::Event::Progress {
+					channel,
+					request,
+					phase: Phase::Ringing,
+				});
+		}
+		self.emit_call_if_changed(false);
 	}
 
 	fn after_voice_state(&mut self) {
@@ -1024,6 +1162,7 @@ impl Controller {
 		}
 		self.maybe_start_media();
 		self.maybe_mark_connected();
+		self.maybe_send_ring();
 		// Keep the media task's mute gate and channel bitrate in step with call state.
 		if let Some(local) = &self.local_call
 			&& local.started_media
@@ -1135,18 +1274,7 @@ impl Controller {
 					phase: Phase::Connected,
 				});
 		}
-		let should_ring = self
-			.local_call
-			.as_ref()
-			.is_some_and(|local| local.ring && !local.ring_sent);
-		if should_ring {
-			if let Some(local) = &mut self.local_call {
-				local.ring_sent = true;
-			}
-			if let Some(net) = &self.net {
-				net.ring_call(channel, request, false, None);
-			}
-		}
+		self.maybe_send_ring();
 	}
 
 	fn effective_muted(&self) -> bool {
@@ -1398,6 +1526,12 @@ impl Controller {
 				} else {
 					return;
 				}
+				if self.ring_waiting_for_peer(channel, request) {
+					// Still ringing the peer: keep the call bar on "Ringing…" while the
+					// media task discovers/secures transport.
+					self.emit_call_if_changed(false);
+					return;
+				}
 				self.state
 					.apply_voice(client_core::voice::Event::Progress {
 						channel,
@@ -1420,6 +1554,12 @@ impl Controller {
 				{
 					local.waiting_for_peer = true;
 				} else {
+					return;
+				}
+				if self.ring_waiting_for_peer(channel, request) {
+					// Sole-member DAVE waiting after an outgoing ring is still ringing,
+					// not connected/waiting-for-others.
+					self.emit_call_if_changed(false);
 					return;
 				}
 				self.state
@@ -1544,6 +1684,7 @@ impl Controller {
 				self.request_missing_previews();
 			}
 			"send" => self.handle_send(&value),
+			"attach_open" => self.handle_attach_open(&value),
 			"mark_read" => self.handle_mark_read(&value),
 			"history" => self.handle_history(&value),
 			"call_start" => {
@@ -1578,10 +1719,29 @@ impl Controller {
 			"reconnect" => self.handle_reconnect(),
 			"sign_out" => self.handle_sign_out(),
 			"image_need" => {
-				if let Some(id) = value["id"].as_u64().and_then(|id| u32::try_from(id).ok())
-					&& let Some((id, width, height, rgba)) = self.images.resend(id)
-				{
-					self.output.send_image(id, width, height, &rgba);
+				if let Some(id) = value["id"].as_u64().and_then(|id| u32::try_from(id).ok()) {
+					match self.images.resend(id) {
+						Some(Resend::Static {
+							id,
+							width,
+							height,
+							rgba,
+						}) => self.output.send_image(id, width, height, &rgba),
+						Some(Resend::Animation {
+							id,
+							width,
+							height,
+							durations,
+							frames_rgba,
+						}) => self.output.send_animation(
+							id,
+							width,
+							height,
+							&durations,
+							&frames_rgba,
+						),
+						None => {}
+					}
 				}
 			}
 			"app_closed" => self.handle_app_closed(),
@@ -1659,6 +1819,105 @@ impl Controller {
 				self.auto_mark_read(id);
 			}
 			_ => self.emit_error("open needs view: dms, friends, guild or channel."),
+		}
+	}
+
+	fn handle_attach_open(&mut self, value: &Value) {
+		let Some(channel) = parse_id(&value["channel"]) else {
+			self.emit_error("Open the conversation before sending a photo.");
+			return;
+		};
+		let Some(channel_info) = self.state.channel(channel) else {
+			self.emit_error("Open the conversation before sending a photo.");
+			return;
+		};
+		if self.conn != ConnState::Online
+			|| self.net.is_none()
+			|| self.state.selected != Some(channel)
+		{
+			self.emit_error("Open the conversation before sending a photo.");
+			return;
+		}
+		let title = viewmodel::conversation_name(&self.state, channel_info);
+		self.close_attach_page();
+		let (tx, rx) = std::sync::mpsc::channel();
+		match AttachPage::start(title, tx) {
+			Ok(page) => {
+				if self.auto_open {
+					crate::session::open_browser(&page.url());
+				}
+				self.attach_page = Some(page);
+				self.attach_rx = Some(rx);
+				self.attach_channel = Some(channel);
+			}
+			Err(_) => self.emit_error("Could not open the local photo page on 127.0.0.1."),
+		}
+	}
+
+	fn handle_attach_request(&mut self, request: AttachRequest) {
+		let Some(channel) = self.attach_channel.take() else {
+			self.close_attach_page();
+			return;
+		};
+		// The page already showed "Sent!" when the server accepted and queued the request;
+		// stop its listener now that the files belong to the helper.
+		self.close_attach_page();
+		if self.conn != ConnState::Online || self.net.is_none() {
+			self.emit_error("Not connected to Discord.");
+			return;
+		}
+		if request.files.is_empty() || request.files.len() > crate::attach_page::MAX_FILES {
+			self.emit_error("Choose PNG, JPG, GIF or WebP images.");
+			return;
+		}
+		let mut sources = Vec::with_capacity(request.files.len());
+		for file in request.files {
+			let Some(kind) = detect_image_kind(&file.bytes) else {
+				self.emit_error("Choose PNG, JPG, GIF or WebP images.");
+				return;
+			};
+			let name = sanitize_image_filename(&file.name, kind);
+			match discord_api::upload::Source::from_bytes(
+				&name,
+				file.bytes,
+				20 * 1024 * 1024,
+			) {
+				Ok(source) => sources.push(source),
+				Err(_) => {
+					self.emit_error("Choose PNG, JPG, GIF or WebP images.");
+					return;
+				}
+			}
+		}
+		let caption = viewmodel::trim_message_text(&request.caption, 2000);
+		let filenames: Vec<&str> = sources.iter().map(|source| source.filename()).collect();
+		match self
+			.state
+			.prepare_attachment_send_in(channel, &caption, &filenames)
+		{
+			Some(command) => {
+				let nonce = match &command {
+					CoreCommand::Send { nonce, .. } => Some(nonce.clone()),
+					_ => None,
+				};
+				if let Some(nonce) = nonce {
+					self.upload_nonces.insert(nonce);
+				}
+				if let Some(net) = &self.net {
+					net.send_upload(command, sources);
+				} else {
+					self.upload_nonces.clear();
+					self.emit_error("Not connected to Discord.");
+				}
+			}
+			None => {
+				let status = self.state.status;
+				self.emit_error(if status.is_empty() {
+					"Sending is unavailable right now.".to_owned()
+				} else {
+					status.to_owned()
+				});
+			}
 		}
 	}
 
@@ -1760,6 +2019,8 @@ impl Controller {
 	}
 
 	fn handle_reconnect(&mut self) {
+		self.close_attach_page();
+		self.upload_nonces.clear();
 		let Some(secret) = self.secret.clone() else {
 			self.emit_error("Not signed in.");
 			self.conn = ConnState::SignedOut;
@@ -1806,6 +2067,8 @@ impl Controller {
 
 	fn handle_sign_out(&mut self) {
 		self.login.cancel();
+		self.close_attach_page();
+		self.upload_nonces.clear();
 		self.stop_local_voice_leave();
 		self.stop_net();
 		let _ = self.voice_rt.send(VoiceRtCmd::Stop);
@@ -1849,6 +2112,7 @@ impl Controller {
 	// ───────────────────────── periodic ─────────────────────────
 
 	fn tick(&mut self) {
+		self.poll_attach_requests();
 		self.try_reconnect();
 		if self.candidate.is_some()
 			&& self
@@ -1954,6 +2218,93 @@ fn departure_matches(awaiting: Option<(Id, u64)>, channel: Id, request: u64) -> 
 	awaiting == Some((channel, request))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageKind {
+	Png,
+	Jpeg,
+	Gif,
+	Webp,
+}
+
+impl ImageKind {
+	fn default_extension(self) -> &'static str {
+		match self {
+			Self::Png => "png",
+			Self::Jpeg => "jpg",
+			Self::Gif => "gif",
+			Self::Webp => "webp",
+		}
+	}
+
+	fn matches_extension(self, extension: &str) -> bool {
+		match self {
+			Self::Png => extension.eq_ignore_ascii_case("png"),
+			Self::Jpeg => {
+				extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg")
+			}
+			Self::Gif => extension.eq_ignore_ascii_case("gif"),
+			Self::Webp => extension.eq_ignore_ascii_case("webp"),
+		}
+	}
+}
+
+fn detect_image_kind(bytes: &[u8]) -> Option<ImageKind> {
+	if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+		Some(ImageKind::Png)
+	} else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+		Some(ImageKind::Jpeg)
+	} else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+		Some(ImageKind::Gif)
+	} else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+		Some(ImageKind::Webp)
+	} else {
+		None
+	}
+}
+
+/// Basename-only ASCII-safe upload filename with an extension matching the detected magic.
+fn sanitize_image_filename(name: &str, kind: ImageKind) -> String {
+	let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+	let cleaned: String = base.chars().filter(|c| !c.is_control()).collect();
+	let cleaned = cleaned.trim();
+	let (stem, original_ext) = match cleaned.rsplit_once('.') {
+		Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+		_ => (cleaned, None),
+	};
+	let extension = match original_ext {
+		Some(ext) if kind.matches_extension(ext) => ext.to_ascii_lowercase(),
+		_ => kind.default_extension().to_owned(),
+	};
+	let mut safe_stem: String = stem
+		.chars()
+		.map(|c| {
+			if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+				c
+			} else if c.is_whitespace() {
+				'_'
+			} else {
+				'\0'
+			}
+		})
+		.filter(|c| *c != '\0')
+		.collect();
+	while safe_stem.starts_with('.') {
+		safe_stem.remove(0);
+	}
+	if safe_stem.is_empty() {
+		safe_stem = "image".to_owned();
+	}
+	let max_stem = 100usize.saturating_sub(1 + extension.len()).max(1);
+	if safe_stem.len() > max_stem {
+		safe_stem.truncate(max_stem);
+		safe_stem = safe_stem.trim_matches('_').to_owned();
+		if safe_stem.is_empty() {
+			safe_stem = "image".to_owned();
+		}
+	}
+	format!("{safe_stem}.{extension}")
+}
+
 pub fn parse_id(value: &Value) -> Option<Id> {
 	match value {
 		Value::String(text) => text.parse().ok(),
@@ -1965,6 +2316,7 @@ pub fn parse_id(value: &Value) -> Option<Id> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::net::SessionCmd;
 	use crate::protocol::{KIND_JSON, Output};
 	use client_core::auth::SessionSecret;
 	use std::sync::Arc;
@@ -2003,6 +2355,7 @@ mod tests {
 			login,
 			voice_rt,
 			images,
+			false,
 		);
 		(controller, rx, runtime)
 	}
@@ -2343,4 +2696,337 @@ mod tests {
 		assert!(!departure_matches(Some((Id(5), 9)), Id(6), 9));
 		assert!(!departure_matches(None, Id(5), 9));
 	}
+	#[test]
+	fn outgoing_call_rings_once_after_session_confirmed_and_keeps_ringing_state() {
+		let (mut controller, rx, _runtime) = test_controller();
+		let mut state = test_support::call_demo_state();
+		state.demo = false;
+		state.auth = AuthState::Authenticated;
+		state.gateway_connected = true;
+		let call = state.voice.active.as_mut().unwrap();
+		call.channel = Id(22);
+		call.request = 7;
+		call.phase = Phase::Connecting;
+		call.connected_at = None;
+		call.participants.clear();
+		state.selected = Some(Id(22));
+		controller.state = state;
+		controller.conn = ConnState::Online;
+		controller.active_connection = Some(9);
+		controller.view = View::Channel(Id(22));
+		let generation = controller.state.generation;
+		let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel();
+		controller.net = Some(NetHandle { connection: 9, tx: net_tx });
+		let mut local = LocalCall::new(9, generation, Id(22), 7, true);
+		local.negotiation_revision = Some(3);
+		controller.local_call = Some(local);
+		let _ = drain_json(&rx);
+
+		// Before the voice transport session is confirmed nothing is rung.
+		controller.maybe_send_ring();
+		assert!(net_rx.try_recv().is_err());
+
+		// Transport confirmation -> explicit REST ring once, call bar says ringing_out.
+		controller.handle(AppMsg::Net(NetMsg::Event {
+			connection: 9,
+			generation,
+			event: Event::Voice(client_core::voice::Event::SessionConfirmed {
+				channel: Id(22),
+				request: 7,
+				revision: 3,
+			}),
+		}));
+		match net_rx.try_recv() {
+			Ok(SessionCmd::RingCall {
+				channel,
+				request,
+				stop,
+				recipient,
+			}) => assert_eq!((channel, request, stop, recipient), (Id(22), 7, false, None)),
+			_ => panic!("expected one RingCall after SessionConfirmed"),
+		}
+		assert!(net_rx.try_recv().is_err(), "ring must be sent only once");
+		let events = drain_json(&rx);
+		assert!(
+			events
+				.iter()
+				.any(|event| event["t"] == "call" && event["state"] == "ringing_out"),
+			"events: {events:?}"
+		);
+
+		// Sole-member DAVE waiting (peer has not answered yet) must keep ringing_out and not
+		// start the connected timer.
+		controller.handle(AppMsg::Voice(VoiceNotice::WaitingForPeer {
+			connection: 9,
+			generation,
+			channel: Id(22),
+			request: 7,
+		}));
+		assert_eq!(
+			controller.state.voice.active.as_ref().unwrap().phase,
+			Phase::Ringing
+		);
+		assert!(controller.state.voice.active.as_ref().unwrap().connected_at.is_none());
+		let events = drain_json(&rx);
+		assert!(
+			events
+				.iter()
+				.all(|event| !(event["t"] == "call" && event["state"] == "connected")),
+			"events: {events:?}"
+		);
+
+		// Progress updates while still ringing do not flip the call bar to connected.
+		controller.handle(AppMsg::Voice(VoiceNotice::Progress {
+			connection: 9,
+			generation,
+			channel: Id(22),
+			request: 7,
+			phase: Phase::Securing,
+		}));
+		assert_eq!(
+			controller.state.voice.active.as_ref().unwrap().phase,
+			Phase::Ringing
+		);
+
+		// Peer joined + DAVE ready -> connected timer starts, still no second ring.
+		controller.handle(AppMsg::Voice(VoiceNotice::MediaReady {
+			connection: 9,
+			generation,
+			channel: Id(22),
+			request: 7,
+			privacy_code: Some("ABCD".into()),
+		}));
+		assert_eq!(
+			controller.state.voice.active.as_ref().unwrap().phase,
+			Phase::Connected
+		);
+		assert!(controller.state.voice.active.as_ref().unwrap().connected_at.is_some());
+		assert!(net_rx.try_recv().is_err());
+		let events = drain_json(&rx);
+		assert!(
+			events
+				.iter()
+				.any(|event| event["t"] == "call" && event["state"] == "connected"),
+			"events: {events:?}"
+		);
+
+		// Hanging up stops the ring and leaves the call.
+		controller.handle(AppMsg::Mod(json!({"t": "call_hangup"})));
+		let mut saw_stop = false;
+		while let Ok(cmd) = net_rx.try_recv() {
+			if let SessionCmd::RingCall {
+				channel,
+				request,
+				stop,
+				recipient,
+			} = cmd
+			{
+				assert_eq!((channel, request, stop, recipient), (Id(22), 7, true, None));
+				saw_stop = true;
+			}
+		}
+		assert!(saw_stop, "hangup must send stop-ringing");
+	}
+
+	#[test]
+	fn attach_open_requires_open_conversation_and_picker_request_sends_upload() {
+		let (mut controller, rx, _runtime) = test_controller();
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		state.auth = AuthState::Authenticated;
+		state.gateway_connected = true;
+		state.selected = Some(Id(22));
+		controller.state = state;
+		controller.conn = ConnState::Online;
+		controller.active_connection = Some(9);
+		controller.view = View::Channel(Id(22));
+		let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel();
+		controller.net = Some(NetHandle { connection: 9, tx: net_tx });
+		let _ = drain_json(&rx);
+
+		// Not open on the target conversation: refuse with the fixed hint.
+		controller.state.selected = Some(Id(99));
+		controller.handle(AppMsg::Mod(json!({"t": "attach_open", "channel": "22"})));
+		let events = drain_json(&rx);
+		assert!(
+			events.iter().any(|event| event["t"] == "error"
+				&& event["message"] == "Open the conversation before sending a photo."),
+			"{events:?}"
+		);
+		assert!(controller.attach_page.is_none());
+
+		// Offline / no net also refuses.
+		controller.state.selected = Some(Id(22));
+		controller.conn = ConnState::Offline;
+		controller.handle(AppMsg::Mod(json!({"t": "attach_open", "channel": "22"})));
+		let events = drain_json(&rx);
+		assert!(events.iter().any(|event| event["t"] == "error"));
+		controller.conn = ConnState::Online;
+
+		// Open conversation: a tokenized loopback page is created.
+		controller.handle(AppMsg::Mod(json!({"t": "attach_open", "channel": "22"})));
+		let page_url = controller.attach_page.as_ref().expect("attach page").url();
+		assert!(page_url.starts_with("http://127.0.0.1:"));
+		assert!(page_url.contains("/a/"));
+		assert!(drain_json(&rx).iter().all(|event| event["t"] != "error"));
+
+		// A valid picker submission is sanitized and handed to the net task as an upload.
+		let png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 1, 2, 3];
+		controller.handle_attach_request(AttachRequest {
+			caption: "hi from pc".into(),
+			files: vec![crate::attach_page::AttachFile {
+				name: "C:\\tmp\\My Photo.PNG".into(),
+				bytes: png.clone(),
+			}],
+		});
+		let Ok(SessionCmd::Upload { command, sources }) = net_rx.try_recv() else {
+			panic!("expected upload command");
+		};
+		match command {
+			CoreCommand::Send {
+				channel,
+				content,
+				sticker: None,
+				reply: None,
+				..
+			} => {
+				assert_eq!(channel, Id(22));
+				assert_eq!(content, "hi from pc");
+			}
+			_ => panic!("expected send command"),
+		}
+		assert_eq!(sources.len(), 1);
+		assert_eq!(sources[0].filename(), "My_Photo.png");
+		assert_eq!(sources[0].size(), png.len() as u64);
+		assert!(controller.attach_page.is_none());
+		assert!(controller.upload_nonces.len() == 1);
+
+		// Non-image magic bytes are rejected and the page is closed after the request.
+		controller.handle_attach_open(&json!({"t": "attach_open", "channel": "22"}));
+		let _ = drain_json(&rx);
+		controller.handle_attach_request(AttachRequest {
+			caption: String::new(),
+			files: vec![crate::attach_page::AttachFile {
+				name: "evil.png".into(),
+				bytes: b"not an image".to_vec(),
+			}],
+		});
+		let events = drain_json(&rx);
+		assert!(
+			events.iter().any(|event| event["t"] == "error"
+				&& event["message"] == "Choose PNG, JPG, GIF or WebP images."),
+			"{events:?}"
+		);
+		assert!(net_rx.try_recv().is_err());
+		assert!(controller.attach_page.is_none());
+
+		// Sign out closes any open picker page.
+		controller.handle_attach_open(&json!({"t": "attach_open", "channel": "22"}));
+		assert!(controller.attach_page.is_some());
+		controller.handle(AppMsg::Mod(json!({"t": "sign_out"})));
+		assert!(controller.attach_page.is_none());
+
+		// An upload failure emits the photo-specific error message.
+		controller.conn = ConnState::Online;
+		controller.active_connection = Some(9);
+		let generation = controller.state.generation;
+		controller.upload_nonces.insert("upload-nonce".into());
+		controller.handle(AppMsg::Net(NetMsg::Event {
+			connection: 9,
+			generation,
+			event: Event::SendResult {
+				nonce: "upload-nonce".into(),
+				result: Err(Failure::ProtocolAt("File upload rejected")),
+			},
+		}));
+		let events = drain_json(&rx);
+		assert!(
+			events.iter().any(|event| event["t"] == "error"
+				&& event["message"] == "Could not send photo: File upload rejected"),
+			"{events:?}"
+		);
+	}
+
+	#[test]
+	fn answered_and_server_voice_calls_never_ring_and_failed_ring_is_not_replayed() {
+		for ring in [false, true] {
+			let (mut controller, rx, _runtime) = test_controller();
+			let mut state = test_support::call_demo_state();
+			state.demo = false;
+			state.auth = AuthState::Authenticated;
+			state.gateway_connected = true;
+			let call = state.voice.active.as_mut().unwrap();
+			call.channel = Id(22);
+			call.request = 11;
+			call.phase = Phase::Connecting;
+			call.connected_at = None;
+			call.participants.clear();
+			state.selected = Some(Id(22));
+			controller.state = state;
+			controller.conn = ConnState::Online;
+			controller.active_connection = Some(9);
+			controller.view = View::Channel(Id(22));
+			let generation = controller.state.generation;
+			let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel();
+			controller.net = Some(NetHandle { connection: 9, tx: net_tx });
+			let mut local = LocalCall::new(9, generation, Id(22), 11, ring);
+			local.negotiation_revision = Some(5);
+			controller.local_call = Some(local);
+			let _ = drain_json(&rx);
+			controller.handle(AppMsg::Net(NetMsg::Event {
+				connection: 9,
+				generation,
+				event: Event::Voice(client_core::voice::Event::SessionConfirmed {
+					channel: Id(22),
+					request: 11,
+					revision: 5,
+				}),
+			}));
+			let mut rings = 0;
+			while let Ok(cmd) = net_rx.try_recv() {
+				if matches!(cmd, SessionCmd::RingCall { .. }) {
+					rings += 1;
+				}
+			}
+			assert_eq!(rings, usize::from(ring), "ring={ring}");
+			if ring {
+				// A failed/ambiguous ring write is not replayed automatically.
+				controller.handle(AppMsg::Net(NetMsg::Event {
+					connection: 9,
+					generation,
+					event: Event::Voice(client_core::voice::Event::RingFailed {
+						channel: Id(22),
+						request: 11,
+						message: "rate limited",
+					}),
+				}));
+				controller.maybe_send_ring();
+				let mut replay = false;
+				while let Ok(cmd) = net_rx.try_recv() {
+					if matches!(cmd, SessionCmd::RingCall { .. }) {
+						replay = true;
+					}
+				}
+				assert!(!replay, "failed ring must not be replayed");
+			}
+		}
+	}
+
+	#[test]
+	fn notifications_show_emoji_as_shortcodes_while_messages_keep_unicode() {
+		let (controller, rx, _runtime) = test_controller();
+		controller.send_notify(viewmodel::NotifySpec {
+			kind: "dm",
+			title: "Sam: online tonight? 🎮 🔥".into(),
+			text: "online tonight? 🎮 🔥".into(),
+			duration_ms: 4500,
+			channel: Id(22),
+			avatar: 0,
+		});
+		let events = drain_json(&rx);
+		let notify = events.iter().find(|e| e["t"] == "notify").unwrap();
+		assert_eq!(notify["title"], "Sam: online tonight? :video_game: :fire:");
+		assert_eq!(notify["text"], "online tonight? :video_game: :fire:");
+	}
+
 }

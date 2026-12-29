@@ -156,11 +156,11 @@
         }
 
         // AC4/AC8: the demo's timed DM from Sam (at helper +3 s) raises one toast with
-        // "Sam: are you coming online tonight? 🎮" + the chime, while the call stays live.
+        // "Sam: are you coming online tonight? :video_game:" + the chime, while the call stays live.
         {
             // The toast may already have arrived while we waited for the call to connect, so
             // check absolute counts: this is the first notification of the session.
-            const std::string dm_toast = "Sam: are you coming online tonight? 🎮";
+            const std::string dm_toast = "Sam: are you coming online tonight? :video_game:";
             const bool got = wait_for_toast_text(dm_toast, 5000);
             if (!got) {
                 std::fprintf(stderr, "entry_smoke: toasts seen so far:\n");

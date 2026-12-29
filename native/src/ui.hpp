@@ -48,6 +48,13 @@ public:
     // Kind-4 image frame (RGBA top-down, width*height*4 bytes). Cached by id (bounded LRU).
     void apply_image(uint32_t id, uint16_t width, uint16_t height, const std::vector<uint8_t>& rgba);
 
+    // Kind-5 animation frame: width*height RGBA frames stored contiguously (frame_count = number
+    // of durations), one duration in ms per frame. Cached in a bounded animation LRU; frames are
+    // drawn at the current time when a message media item references the id.
+    void apply_animation(uint32_t id, uint16_t width, uint16_t height,
+                         const std::vector<uint16_t>& durations,
+                         const std::vector<uint8_t>& frames);
+
     // Phone app lifecycle (called from the mod's callbacks / worker).
     void on_opened(int64_t now_ms);
     void on_closed(uint32_t why, int64_t now_ms);
@@ -68,6 +75,10 @@ public:
     const uint8_t* pixels() const;  // 512*1024*4 RGBA, valid after init()
     bool dirty() const;
     void mark_dirty();
+
+    // True while the Chat screen shows a conversation with a multi-frame animation visible in the
+    // animation cache (the mod worker uses this to redraw at ~12 fps). Cheap; no allocation.
+    bool animating() const;
 
     // Unread indicator for the Vicord tile dot (driven by "unread" events; cleared at 0).
     bool unread_dot() const;

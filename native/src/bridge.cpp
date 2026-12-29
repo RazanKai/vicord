@@ -12,12 +12,17 @@
 namespace vicord {
 namespace {
 
-constexpr uint32_t kMaxFramePayload = 512u * 1024u;
+// Incoming frames (helper -> mod) may carry chat photos and animated GIF frames up to 4 MiB.
+// Outgoing commands/PCM keep their original 512 KiB frame limit.
+constexpr uint32_t kMaxFramePayload = 4u * 1024u * 1024u;
+constexpr size_t kMaxOutgoingFramePayload = 512u * 1024u;
 constexpr int64_t kRespawnBackoffMs = 1500;
 constexpr size_t kMaxOutboxBytes = 256u * 1024u;
 constexpr size_t kMaxWriteBufferBytes = 1024u * 1024u;
 constexpr size_t kMaxErrorBufferBytes = 64u * 1024u;
-constexpr size_t kReadBudgetPerService = 512u * 1024u;
+// Read at least a full 4 MiB frame (plus the 5-byte frame header) per service() call so large
+// animation frames are dispatched promptly instead of trickling in across many ticks.
+constexpr size_t kReadBudgetPerService = 4u * 1024u * 1024u + 64u * 1024u;
 constexpr char kHelloFrame[] =
     "{\"t\":\"hello\",\"proto\":1,\"mod\":\"vicord\",\"version\":\"0.1.0\"}";
 
@@ -311,6 +316,42 @@ void Bridge::handle_frame(uint8_t kind, const uint8_t* payload, size_t len) {
             if (callbacks_.on_image) callbacks_.on_image(id, width, height, std::move(rgba));
             break;
         }
+        case 5: {  // animation: [u32 id][u16 w][u16 h][u16 frames][u16 reserved]
+            if (len < 12) {
+                log_warn("ignored short animation frame from helper");
+                break;
+            }
+            const uint32_t id = read_u32_le(payload);
+            const uint16_t width = read_u16_le(payload + 4);
+            const uint16_t height = read_u16_le(payload + 6);
+            const uint16_t frame_count = read_u16_le(payload + 8);
+            if (width == 0 || height == 0) {
+                log_warn("ignored animation frame with empty dimensions");
+                break;
+            }
+            if (frame_count == 0 || frame_count > 32) {
+                log_warn("ignored animation frame with invalid frame count (" +
+                         std::to_string(frame_count) + ")");
+                break;
+            }
+            const uint64_t frame_bytes = static_cast<uint64_t>(width) * height * 4u;
+            const uint64_t need =
+                12u + 2u * static_cast<uint64_t>(frame_count) +
+                static_cast<uint64_t>(frame_count) * frame_bytes;
+            if (static_cast<uint64_t>(len) != need) {
+                log_warn("ignored malformed animation frame from helper (length mismatch)");
+                break;
+            }
+            std::vector<uint16_t> durations(frame_count);
+            for (uint16_t i = 0; i < frame_count; ++i) {
+                durations[i] = read_u16_le(payload + 12 + static_cast<size_t>(i) * 2u);
+            }
+            const uint8_t* px = payload + 12 + static_cast<size_t>(frame_count) * 2u;
+            std::vector<uint8_t> rgba(px, px + static_cast<size_t>(frame_count * frame_bytes));
+            if (callbacks_.on_animation)
+                callbacks_.on_animation(id, width, height, std::move(durations), std::move(rgba));
+            break;
+        }
         default:
             // Kind 3 (microphone, mod->helper) and unknown kinds are ignored on this side.
             break;
@@ -432,7 +473,7 @@ void Bridge::service(int64_t now_ms, int poll_timeout_ms) {
 
 bool Bridge::send_json(const std::string& json) {
     if (json.empty() || shutting_down_.load(std::memory_order_acquire)) return false;
-    if (json.size() > kMaxFramePayload) {
+    if (json.size() > kMaxOutgoingFramePayload) {
         log_warn("outgoing JSON command too large; dropped");
         return false;
     }
@@ -454,7 +495,7 @@ bool Bridge::send_json(const std::string& json) {
 
 bool Bridge::send_pcm(const float* samples, size_t count) {
     if (!samples || count == 0 || shutting_down_.load(std::memory_order_acquire)) return false;
-    const size_t max_samples = kMaxFramePayload / 4;
+    const size_t max_samples = kMaxOutgoingFramePayload / 4;
     if (count > max_samples) count = max_samples;
     std::string frame;
     frame.reserve(5 + count * 4);

@@ -5,7 +5,7 @@ use crate::images::{self, Registry};
 use client_core::State;
 use model::{Channel, Id, Message, User};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const TOAST_MAX_CHARS: usize = 200;
 pub const PREVIEW_MAX_CHARS: usize = 120;
@@ -456,11 +456,21 @@ fn is_image_attachment(attachment: &model::Attachment) -> bool {
 /// Short placeholder for a message's attachments: `[image]`, `[video]`, `[file]`, joined by
 /// spaces, or `""` when there are none.
 pub fn attachment_placeholder(message: &Message) -> String {
+	attachment_placeholder_excluding(message, &HashSet::new())
+}
+
+/// Attachment placeholders for the UI message view, skipping attachments shown inline as media.
+fn attachment_placeholder_excluding(
+	message: &Message,
+	consumed: &HashSet<usize>,
+) -> String {
 	message
 		.attachments
 		.iter()
 		.take(10)
-		.map(|attachment| {
+		.enumerate()
+		.filter(|(index, _)| !consumed.contains(index))
+		.map(|(_, attachment)| {
 			if attachment.is_video() {
 				"[video]"
 			} else if is_image_attachment(attachment) {
@@ -471,6 +481,185 @@ pub fn attachment_placeholder(message: &Message) -> String {
 		})
 		.collect::<Vec<_>>()
 		.join(" ")
+}
+
+const GIF_EMBED_HOSTS: &[&str] = &[
+	"tenor.com",
+	"www.tenor.com",
+	"media.tenor.com",
+	"c.tenor.com",
+	"media1.tenor.com",
+	"klipy.com",
+	"www.klipy.com",
+	"static.klipy.com",
+	"static1.klipy.com",
+	"static2.klipy.com",
+	"giphy.com",
+	"www.giphy.com",
+	"media.giphy.com",
+	"media0.giphy.com",
+	"media1.giphy.com",
+	"media2.giphy.com",
+	"media3.giphy.com",
+	"media4.giphy.com",
+	"i.giphy.com",
+];
+
+const GIF_MEDIA_HOSTS: &[&str] = &[
+	"media.tenor.com",
+	"c.tenor.com",
+	"media1.tenor.com",
+	"static.klipy.com",
+	"static1.klipy.com",
+	"static2.klipy.com",
+	"media.giphy.com",
+	"media0.giphy.com",
+	"media1.giphy.com",
+	"media2.giphy.com",
+	"media3.giphy.com",
+	"media4.giphy.com",
+	"i.giphy.com",
+];
+
+fn url_host_lower(url: &str) -> Option<String> {
+	url::Url::parse(url)
+		.ok()?
+		.host_str()
+		.map(str::to_ascii_lowercase)
+}
+
+fn url_path_lower(url: &str) -> String {
+	url.split(['?', '#'])
+		.next()
+		.unwrap_or(url)
+		.to_ascii_lowercase()
+}
+
+/// Heuristic for whether an embed/attachment URL is an animated GIF image.
+fn url_looks_gif(url: &str) -> bool {
+	let path = url_path_lower(url);
+	if path.ends_with(".gif") {
+		return true;
+	}
+	if [
+		".png", ".jpg", ".jpeg", ".webp", ".avif", ".bmp", ".mp4", ".webm", ".mov",
+	]
+	.iter()
+	.any(|extension| path.ends_with(extension))
+	{
+		return false;
+	}
+	url_host_lower(url).is_some_and(|host| GIF_MEDIA_HOSTS.contains(&host.as_str()))
+}
+
+fn attachment_looks_gif(attachment: &model::Attachment, url: &str) -> bool {
+	let gif_type = attachment.content_type.as_deref().is_some_and(|kind| {
+		kind.split(';')
+			.next()
+			.unwrap_or(kind)
+			.trim()
+			.eq_ignore_ascii_case("image/gif")
+	});
+	let gif_name = attachment
+		.filename
+		.trim_start_matches("SPOILER_")
+		.rsplit_once('.')
+		.is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("gif"));
+	attachment.media.animated || gif_type || gif_name || url_looks_gif(url)
+}
+
+/// Inline chat media for a message (max 4, deduped by URL) and the indices of attachments
+/// consumed as media (so the UI attachment placeholder skips them).
+fn message_media(message: &Message, images: &Registry) -> (Vec<Value>, HashSet<usize>) {
+	let mut media = Vec::new();
+	let mut used_urls: HashSet<String> = HashSet::new();
+	let mut consumed: HashSet<usize> = HashSet::new();
+	for (index, attachment) in message.attachments.iter().take(10).enumerate() {
+		if media.len() >= 4 {
+			break;
+		}
+		if !is_image_attachment(attachment) {
+			continue;
+		}
+		let Some(url) = attachment
+			.media
+			.url
+			.as_deref()
+			.filter(|url| !url.is_empty())
+			.or_else(|| attachment.media.proxy_url.as_deref().filter(|url| !url.is_empty()))
+		else {
+			continue;
+		};
+		if used_urls.contains(url) {
+			continue;
+		}
+		let animated_hint = attachment_looks_gif(attachment, url);
+		let info = images.media_id(
+			url,
+			attachment.media.width,
+			attachment.media.height,
+			animated_hint,
+		);
+		if info.id == 0 {
+			continue;
+		}
+		used_urls.insert(url.to_owned());
+		consumed.insert(index);
+		media.push(json!({
+			"id": info.id,
+			"kind": if animated_hint { "gif" } else { "photo" },
+			"width": info.width,
+			"height": info.height,
+		}));
+	}
+	for embed in message.embeds.iter().take(4) {
+		if media.len() >= 4 {
+			break;
+		}
+		let gifv = embed.kind.eq_ignore_ascii_case("gifv");
+		let gif_provider = embed
+			.url
+			.as_deref()
+			.and_then(url_host_lower)
+			.is_some_and(|host| GIF_EMBED_HOSTS.contains(&host.as_str()));
+		let candidate = if gifv {
+			embed.thumbnail.as_ref().or(embed.image.as_ref())
+		} else {
+			embed
+				.image
+				.as_ref()
+				.or_else(|| gif_provider.then_some(embed.thumbnail.as_ref()).flatten())
+		};
+		let Some(candidate) = candidate else {
+			continue;
+		};
+		let Some(url) = candidate
+			.url
+			.as_deref()
+			.filter(|url| !url.is_empty())
+			.or_else(|| candidate.proxy_url.as_deref().filter(|url| !url.is_empty()))
+		else {
+			continue;
+		};
+		if used_urls.contains(url) {
+			continue;
+		}
+		let animated_hint = gifv || url_looks_gif(url);
+		let orig_w = if candidate.width == 0 { 160 } else { candidate.width };
+		let orig_h = if candidate.height == 0 { 120 } else { candidate.height };
+		let info = images.media_id(url, orig_w, orig_h, animated_hint);
+		if info.id == 0 {
+			continue;
+		}
+		used_urls.insert(url.to_owned());
+		media.push(json!({
+			"id": info.id,
+			"kind": if animated_hint { "gif" } else { "photo" },
+			"width": info.width,
+			"height": info.height,
+		}));
+	}
+	(media, consumed)
 }
 
 /// One-line preview text for a message (no markdown processing, whitespace collapsed).
@@ -1109,7 +1298,8 @@ pub fn message_json(
 			})
 		})
 		.unwrap_or_default();
-	let attachment = attachment_placeholder(message);
+	let (media, consumed_attachments) = message_media(message, images);
+	let attachment = attachment_placeholder_excluding(message, &consumed_attachments);
 	// Highest coloured role on the member, falling back to the message's roles and 0.
 	let color = state.message_author_color(message).unwrap_or(0);
 	json!({
@@ -1125,6 +1315,7 @@ pub fn message_json(
 		"mentions": mentions,
 		"reply": reply,
 		"attachment": attachment,
+		"media": media,
 		"edited": message.edited,
 	})
 }
@@ -1542,7 +1733,7 @@ mod tests {
 		for message in messages {
 			for key in [
 				"id", "author", "author_id", "avatar", "color", "time", "text", "own", "system",
-				"mentions", "reply", "attachment", "edited",
+				"mentions", "reply", "attachment", "media", "edited",
 			] {
 				assert!(message.get(key).is_some(), "message missing {key}: {message}");
 			}
@@ -1640,8 +1831,8 @@ mod tests {
 		assert_ne!(with_avatar.avatar, 0);
 		assert_eq!(with_avatar.channel, Id(22));
 		let mut requested = Vec::new();
-		while let Ok(url) = job_rx.try_recv() {
-			requested.push(url);
+		while let Ok(job) = job_rx.try_recv() {
+			requested.push(job.url);
 		}
 		assert!(requested
 			.iter()
@@ -1717,8 +1908,8 @@ mod tests {
 			dm.author.id.0
 		);
 		let mut requested = Vec::new();
-		while let Ok(url) = job_rx.try_recv() {
-			requested.push(url);
+		while let Ok(job) = job_rx.try_recv() {
+			requested.push(job.url);
 		}
 		assert!(requested.contains(&sender_url), "sender avatar must be registered: {requested:?}");
 		assert!(notify_for_message(&state, &dm, Some(Id(22)), &registry).is_none());
@@ -2093,8 +2284,8 @@ mod tests {
 		assert_eq!(details[2]["avatar"], 0, "member without avatar hash gets 0");
 		// The avatar URLs were registered with the image registry.
 		let mut requested = Vec::new();
-		while let Ok(url) = job_rx.try_recv() {
-			requested.push(url);
+		while let Ok(job) = job_rx.try_recv() {
+			requested.push(job.url);
 		}
 		assert!(requested
 			.iter()
@@ -2189,6 +2380,203 @@ mod tests {
 			"Robin (synthetic) mentioned you: @You (synthetic) check #long-form and @Robin (synthetic)!"
 		);
 		assert!(!notify.title.contains("<@") && !notify.title.contains("<#"));
+	}
+
+	fn attachment(
+		id: u64,
+		filename: &str,
+		content_type: Option<&str>,
+		url: Option<&str>,
+		width: u32,
+		height: u32,
+	) -> model::Attachment {
+		model::Attachment {
+			id: Id(id),
+			filename: filename.into(),
+			description: None,
+			content_type: content_type.map(str::to_owned),
+			size: 100,
+			media: model::EmbedMedia {
+				url: url.map(str::to_owned),
+				proxy_url: None,
+				width,
+				height,
+				placeholder: Vec::new(),
+				animated: false,
+			},
+			spoiler: false,
+			duration_ms: None,
+			waveform: Vec::new(),
+		}
+	}
+
+	#[test]
+	fn message_json_extracts_attachment_media_and_keeps_other_placeholders() {
+		let state = test_support::demo_state();
+		let (jobs, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+		let images = Registry::new(jobs);
+		let mut message = test_support::message(3001, Id(22));
+		message.content = String::new();
+		message.mentions.clear();
+		let photo = "https://cdn.discordapp.com/attachments/1/2/photo.png?ex=1";
+		let gif = "https://cdn.discordapp.com/attachments/1/2/party.gif?ex=1";
+		let photo2 = "https://cdn.discordapp.com/attachments/1/2/second.jpg";
+		let photo3 = "https://cdn.discordapp.com/attachments/1/2/third.webp";
+		let photo4 = "https://cdn.discordapp.com/attachments/1/2/fourth.png";
+		message.attachments = vec![
+			attachment(1, "photo.png", Some("image/png"), Some(photo), 800, 600),
+			attachment(2, "clip.mp4", Some("video/mp4"), Some("https://cdn.discordapp.com/attachments/1/2/clip.mp4"), 0, 0),
+			attachment(3, "party.gif", Some("image/gif"), Some(gif), 320, 240),
+			attachment(4, "notes.txt", Some("text/plain"), Some("https://cdn.discordapp.com/attachments/1/2/notes.txt"), 0, 0),
+			attachment(5, "second.jpg", Some("image/jpeg"), Some(photo2), 160, 100),
+			attachment(6, "third.webp", Some("image/webp"), Some(photo3), 300, 300),
+			attachment(7, "fourth.png", Some("image/png"), Some(photo4), 100, 100),
+			attachment(8, "dupe.png", Some("image/png"), Some(photo), 800, 600),
+			attachment(9, "evil.png", Some("image/png"), Some("https://evil.example/evil.png"), 100, 100),
+		];
+		message.embeds = vec![model::Embed {
+			kind: "image".into(),
+			image: Some(model::EmbedMedia {
+				url: Some("https://cdn.discordapp.com/attachments/9/9/embed.png".into()),
+				width: 400,
+				height: 200,
+				..model::EmbedMedia::default()
+			}),
+			..model::Embed::default()
+		}];
+
+		let row = message_json(&state, &message, &images, &HashMap::new());
+		let media = row["media"].as_array().unwrap();
+		assert_eq!(media.len(), 4, "media array is capped at four items");
+		assert_eq!(media[0]["kind"], "photo");
+		assert_eq!((media[0]["width"].as_u64(), media[0]["height"].as_u64()), (Some(352), Some(264)));
+		assert_eq!(media[1]["kind"], "gif");
+		assert_eq!((media[1]["width"].as_u64(), media[1]["height"].as_u64()), (Some(160), Some(120)));
+		assert_eq!(media[2]["kind"], "photo");
+		assert_eq!(media[2]["width"], 160);
+		assert_eq!(media[3]["kind"], "photo");
+		assert!(media.iter().all(|item| item["id"].as_u64().is_some_and(|id| id > 0)));
+		// Video, file, the fifth image and the invalid-URL image stay placeholders; the
+		// consumed photo/gif/duplicate/overflowed attachments are omitted from the placeholder.
+		assert_eq!(row["attachment"], "[video] [file] [image] [image] [image]");
+		// The legacy preview helper still renders image placeholders for notifications/REST.
+		assert_eq!(message_preview(&state, &message), "[image] [video] [image] [file] [image] [image] [image] [image] [image]");
+
+		let mut jobs = Vec::new();
+		while let Ok(job) = job_rx.try_recv() {
+			jobs.push(job);
+		}
+		assert!(jobs.iter().any(|job| job.url == photo
+			&& job.mode == images::JobMode::Media { animated_hint: false }));
+		assert!(jobs.iter().any(|job| job.url == gif
+			&& job.mode == images::JobMode::Media { animated_hint: true }));
+		assert!(!jobs.iter().any(|job| job.url.contains("fourth.png")), "beyond-cap media is not fetched");
+		assert!(!jobs.iter().any(|job| job.url.contains("evil.example")));
+
+		// A photo-only message has an empty attachment placeholder and one media entry.
+		let mut photo_only = test_support::message(3002, Id(22));
+		photo_only.content = String::new();
+		photo_only.mentions.clear();
+		photo_only.attachments = vec![attachment(
+			10,
+			"only.png",
+			Some("image/png"),
+			Some("https://cdn.discordapp.com/attachments/1/2/only.png"),
+			200,
+			100,
+		)];
+		let row = message_json(&state, &photo_only, &images, &HashMap::new());
+		assert_eq!(row["attachment"], "");
+		assert_eq!(row["media"].as_array().unwrap().len(), 1);
+		assert_eq!(row["media"][0]["kind"], "photo");
+	}
+
+	#[test]
+	fn embeds_become_gif_or_photo_media_and_dedup_with_attachments() {
+		let state = test_support::demo_state();
+		let (jobs, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+		let images = Registry::new(jobs);
+		let mut message = test_support::message(3003, Id(22));
+		message.content = String::new();
+		message.mentions.clear();
+		let thumb = "https://media.tenor.com/abc/tenor.gif";
+		let image = "https://cdn.discordapp.com/attachments/5/5/embed.png?ex=2";
+		message.attachments = vec![attachment(
+			1,
+			"dup.png",
+			Some("image/png"),
+			Some(image),
+			300,
+			150,
+		)];
+		message.embeds = vec![
+			model::Embed {
+				kind: "gifv".into(),
+				url: Some("https://tenor.com/view/abc".into()),
+				thumbnail: Some(model::EmbedMedia {
+					url: Some(thumb.into()),
+					width: 0,
+					height: 0,
+					..model::EmbedMedia::default()
+				}),
+				..model::Embed::default()
+			},
+			model::Embed {
+				kind: "image".into(),
+				image: Some(model::EmbedMedia {
+					url: Some(image.into()),
+					width: 300,
+					height: 150,
+					..model::EmbedMedia::default()
+				}),
+				..model::Embed::default()
+			},
+			model::Embed {
+				kind: "article".into(),
+				author: Some(model::EmbedAuthor {
+					name: "Author".into(),
+					url: None,
+					icon: Some(model::EmbedMedia {
+						url: Some("https://cdn.discordapp.com/attachments/9/9/icon.png".into()),
+						..model::EmbedMedia::default()
+					}),
+				}),
+				..model::Embed::default()
+			},
+			model::Embed {
+				kind: "article".into(),
+				url: Some("https://tenor.com/view/provider".into()),
+				thumbnail: Some(model::EmbedMedia {
+					url: Some("https://media.tenor.com/xyz/preview.gif".into()),
+					width: 200,
+					height: 100,
+					..model::EmbedMedia::default()
+				}),
+				..model::Embed::default()
+			},
+		];
+
+		let row = message_json(&state, &message, &images, &HashMap::new());
+		let media = row["media"].as_array().unwrap();
+		assert_eq!(media.len(), 3, "attachment + two distinct embed media; icon ignored");
+		assert_eq!(media[0]["kind"], "photo");
+		assert_eq!((media[0]["width"].as_u64(), media[0]["height"].as_u64()), (Some(300), Some(150)));
+		assert_eq!(media[1]["kind"], "gif");
+		assert_eq!((media[1]["width"].as_u64(), media[1]["height"].as_u64()), (Some(160), Some(120)));
+		assert_eq!(media[2]["kind"], "gif");
+		assert_eq!((media[2]["width"].as_u64(), media[2]["height"].as_u64()), (Some(160), Some(80)));
+		// The consumed attachment is not repeated in the placeholder.
+		assert_eq!(row["attachment"], "");
+
+		let mut jobs = Vec::new();
+		while let Ok(job) = job_rx.try_recv() {
+			jobs.push(job);
+		}
+		assert!(jobs.iter().any(|job| job.url == thumb
+			&& job.mode == images::JobMode::Media { animated_hint: true }));
+		assert!(jobs.iter().any(|job| job.url == image));
+		assert!(!jobs.iter().any(|job| job.url.contains("icon.png")));
+		assert!(!jobs.iter().any(|job| job.url.contains("embed.png") && job.url != image));
 	}
 
 	#[test]

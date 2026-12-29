@@ -2,8 +2,10 @@
 //! Vicord bridge helper: runs headless next to GTA VI / PengVIn and talks to the native Vicord
 //! mod over stdin/stdout frames. See `specs/vicord/protocol.md` and `README.md`.
 mod app;
+mod attach_page;
 mod controller;
 mod demo;
+mod emoji_text;
 mod images;
 mod login_page;
 mod mic;
@@ -88,15 +90,20 @@ fn main() {
 	};
 	let handle = runtime.handle().clone();
 
-	// Image fetch worker: jobs → runtime → AppMsg::Image.
-	let (image_jobs, image_jobs_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-	let (image_results, mut image_results_rx) = tokio::sync::mpsc::unbounded_channel();
+	// Image fetch worker: jobs → runtime → AppMsg::Image / AppMsg::Animation.
+	let (image_jobs, image_jobs_rx) = tokio::sync::mpsc::unbounded_channel::<images::Job>();
+	let (image_results, mut image_results_rx) =
+		tokio::sync::mpsc::unbounded_channel::<images::MediaResult>();
 	images::spawn_worker(&handle, image_jobs_rx, image_results);
 	{
 		let to_controller = to_controller.clone();
 		handle.spawn(async move {
 			while let Some(result) = image_results_rx.recv().await {
-				if to_controller.send(AppMsg::Image(result)).is_err() {
+				let message = match result {
+					images::MediaResult::Static(result) => AppMsg::Image(result),
+					images::MediaResult::Animation(result) => AppMsg::Animation(result),
+				};
+				if to_controller.send(message).is_err() {
 					break;
 				}
 			}
@@ -114,6 +121,7 @@ fn main() {
 		login,
 		voice_commands.clone(),
 		images,
+		!args.no_browser,
 	);
 	spawn_stdin_reader(to_controller, Some(voice_commands), false);
 	controller.run(rx);
@@ -168,7 +176,10 @@ fn spawn_stdin_reader(
 /// Spawn the real binary in `--demo` mode, drive the handshake and commands, check the
 /// protocol responses and that it exits cleanly on stdin EOF.
 fn run_selftest() -> i32 {
-	use protocol::{KIND_IMAGE, decode_image_frame, encode_frame, read_frame};
+	use protocol::{
+		KIND_ANIM, KIND_IMAGE, decode_animation_frame, decode_image_frame, encode_frame,
+		read_frame,
+	};
 	use std::{
 		io::Write,
 		process::{Command, Stdio},
@@ -208,6 +219,7 @@ fn run_selftest() -> i32 {
 	let mut seen_home = false;
 	let mut seen_pong = false;
 	let mut images = 0;
+	let mut animations = 0;
 	let mut failures: Vec<String> = Vec::new();
 	send(
 		&mut stdin,
@@ -229,6 +241,12 @@ fn run_selftest() -> i32 {
 					} else {
 						failures.push("malformed image frame".into());
 					}
+				} else if frame.kind == KIND_ANIM {
+					if decode_animation_frame(&frame.payload).is_some() {
+						animations += 1;
+					} else {
+						failures.push("malformed animation frame".into());
+					}
 				} else if frame.kind == KIND_JSON {
 					let Ok(value) = serde_json::from_slice::<serde_json::Value>(&frame.payload) else {
 						failures.push("malformed JSON frame".into());
@@ -247,7 +265,13 @@ fn run_selftest() -> i32 {
 						_ => {}
 					}
 				}
-				if seen_hello && seen_online && seen_home && seen_pong && images >= 9 {
+				if seen_hello
+					&& seen_online
+					&& seen_home
+					&& seen_pong
+					&& images >= 10
+					&& animations >= 1
+				{
 					break;
 				}
 			}
@@ -273,8 +297,11 @@ fn run_selftest() -> i32 {
 	if !seen_pong {
 		failures.push("missing pong".into());
 	}
-	if images < 9 {
-		failures.push(format!("expected 9 image frames, saw {images}"));
+	if images < 10 {
+		failures.push(format!("expected 10 image frames, saw {images}"));
+	}
+	if animations < 1 {
+		failures.push(format!("expected at least 1 animation frame, saw {animations}"));
 	}
 	// Commands exercising a conversation and sending a message.
 	send(&mut stdin, &serde_json::json!({"t": "open", "view": "channel", "id": "200000000000000001"}));

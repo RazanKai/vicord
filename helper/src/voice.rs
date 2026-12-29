@@ -380,8 +380,8 @@ mod tests {
 		let avatar = active["avatar"].as_u64().unwrap();
 		assert_ne!(avatar, 0, "DM call must carry the peer avatar image id");
 		let mut requested = Vec::new();
-		while let Ok(url) = job_rx.try_recv() {
-			requested.push(url);
+		while let Ok(job) = job_rx.try_recv() {
+			requested.push(job.url);
 		}
 		assert!(requested.contains(&expected_url), "avatar URL must be registered: {requested:?}");
 		// Incoming DM ring uses the same peer avatar.

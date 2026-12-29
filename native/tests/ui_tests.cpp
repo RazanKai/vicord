@@ -31,6 +31,7 @@
 
 #include "icons.hpp"
 #include "json.hpp"
+#include "render.hpp"
 #include "ui.hpp"
 
 using namespace vicord;
@@ -435,11 +436,28 @@ static void test_send_typing_and_keys(const std::string& mod_dir) {
     r.press(PRESS_ACCEPT);  // ACCEPT on input with preserved draft sends it
     CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"c1\",\"text\":\"draft for alex\"}");
 
-    // Plus button shows a hint and emits nothing; emoji button opens the picker via navigation.
+    // Plus button opens the PC media picker (attach_open for the current conversation) and
+    // flashes an info hint; emoji button opens the picker via navigation.
     r.clear();
-    r.press(PRESS_LEFT);  // Send -> Emoji? focus was Input -> LEFT -> Plus
+    r.render();
+    std::vector<uint8_t> before_flash(r.ui.pixels(), r.ui.pixels() + SCREEN_W * SCREEN_H * 4);
+    r.press(PRESS_LEFT);  // focus was Input -> LEFT -> Plus
     r.press(PRESS_ACCEPT);
-    CHECK(r.sent.empty());
+    CHECK(r.last("attach_open") == "{\"t\":\"attach_open\",\"channel\":\"c1\"}");
+    CHECK(r.count("attach_open") == 1);
+    r.render();
+    int flash_diff = 0;
+    {
+        const uint8_t* p = r.ui.pixels();
+        for (size_t i = 0; i < before_flash.size(); i += 4) {
+            if (std::abs(int(p[i]) - int(before_flash[i])) +
+                    std::abs(int(p[i + 1]) - int(before_flash[i + 1])) +
+                    std::abs(int(p[i + 2]) - int(before_flash[i + 2])) >
+                24)
+                ++flash_diff;
+        }
+    }
+    CHECK(flash_diff > 150);  // the info flash is drawn over the composer area
     r.press(PRESS_RIGHT); // Plus -> Input
     r.press(PRESS_LEFT);  // wraparound Input -> Plus? no: Input idx1 -> LEFT -> Plus idx0
     r.press(PRESS_RIGHT);
@@ -1295,6 +1313,167 @@ static void test_image_cache_and_image_need(const std::string& mod_dir) {
     }
 }
 
+static void test_media_messages_and_animations(const std::string& mod_dir) {
+    Rig r;
+    CHECK(r.init(mod_dir));
+    status_online(r);
+    r.ev(kDmsHome2);
+    r.press(PRESS_DOWN);
+    r.press(PRESS_ACCEPT);
+    // Synthetic channel snapshot with a photo message and a media-only GIF message.
+    r.ev(R"({"t":"channel","kind":"dm","id":"c1","title":"Alex","subtitle":"online","icon":0,"color":0,
+      "voice_members":[],"can_call":true,"has_more":false,"unread":0,"typing":[],
+      "messages":[
+        {"id":"mm1","author":"Alex","author_id":"u1","avatar":0,"color":0,"time":"Today at 2:12 PM","text":"look at this","own":false,"system":false,"mentions":[],"reply":"","attachment":"","media":[{"id":601,"kind":"photo","width":400,"height":300}],"edited":false},
+        {"id":"mm2","author":"Alex","author_id":"u1","avatar":0,"color":0,"time":"Today at 2:13 PM","text":"","own":false,"system":false,"mentions":[],"reply":"","attachment":"","media":[{"id":602,"kind":"gif","width":300,"height":300}],"edited":false}
+      ]})");
+    r.clear();
+    r.render();
+    // Photo/GIF placeholders request their images once each via image_need.
+    CHECK(r.count("image_need") >= 1);
+    CHECK(count_substr(r.sent, "\"t\":\"image_need\",\"id\":601") == 1);
+    CHECK(count_substr(r.sent, "\"t\":\"image_need\",\"id\":602") == 1);
+    CHECK(count_substr(r.sent, "\"t\":\"image_need\",\"id\":0") == 0);
+    r.render();
+    CHECK(count_substr(r.sent, "\"t\":\"image_need\",\"id\":601") == 1);
+
+    // More than 4 media items are tolerated; layout/render only use the first 4.
+    {
+        Rig m;
+        CHECK(m.init(mod_dir));
+        status_online(m);
+        m.ev(kDmsHome2);
+        m.press(PRESS_DOWN);
+        m.press(PRESS_ACCEPT);
+        m.ev(R"({"t":"channel","kind":"dm","id":"c1","title":"Alex","subtitle":"online","icon":0,"color":0,
+          "voice_members":[],"can_call":true,"has_more":false,"unread":0,"typing":[],
+          "messages":[{"id":"mm3","author":"Alex","author_id":"u1","avatar":0,"color":0,"time":"Today at 2:14 PM","text":"five media","own":false,"system":false,"mentions":[],"reply":"","attachment":"","media":[{"id":604,"width":100,"height":200},{"id":605,"kind":"photo"},{"id":606,"kind":"photo"},{"id":607,"kind":"gif"},{"id":608,"kind":"gif"}],"edited":false}]})");
+        m.clear();
+        m.render();
+        CHECK(count_substr(m.sent, "\"t\":\"image_need\",\"id\":608") == 0);
+        m.render();
+    }
+
+    // Before any animation arrives, animating() is false.
+    CHECK(!r.ui.animating());
+
+    // Apply a synthetic 4x4 red photo: render still works and colored pixels appear in chat.
+    std::vector<uint8_t> red(4 * 4 * 4);
+    for (size_t i = 0; i < 16; ++i) {
+        red[i * 4 + 0] = 235;
+        red[i * 4 + 1] = 50;
+        red[i * 4 + 2] = 45;
+        red[i * 4 + 3] = 255;
+    }
+    r.ui.apply_image(601, 4, 4, red);
+    r.render();
+    int red_px = 0;
+    {
+        const uint8_t* p = r.ui.pixels();
+        for (int y = 72; y < 912; ++y) {
+            for (int x = 60; x < 504; ++x) {
+                const uint8_t* q = p + (static_cast<size_t>(y) * SCREEN_W + x) * 4;
+                if (q[0] > 180 && q[1] < 100 && q[2] < 100) ++red_px;
+            }
+        }
+    }
+    CHECK(red_px > 500);
+    // The photo image was requested once and not again after apply_image.
+    CHECK(count_substr(r.sent, "\"t\":\"image_need\",\"id\":601") == 1);
+
+    // Apply an animation (3 frames, distinct colors) for the GIF media item.
+    std::vector<uint8_t> frames(3 * 4 * 4 * 4);
+    const uint8_t colors[3][3] = {{240, 40, 40}, {40, 220, 60}, {50, 70, 240}};
+    for (int f = 0; f < 3; ++f) {
+        for (int i = 0; i < 16; ++i) {
+            size_t at = (static_cast<size_t>(f) * 16 + i) * 4;
+            frames[at + 0] = colors[f][0];
+            frames[at + 1] = colors[f][1];
+            frames[at + 2] = colors[f][2];
+            frames[at + 3] = 255;
+        }
+    }
+    std::vector<uint16_t> durations = {200, 200, 200};
+    r.ui.apply_animation(602, 4, 4, durations, frames);
+    CHECK(r.ui.animating());
+    r.render(T0 + 1000);
+    r.render(T0 + 1200);
+    // Scrolling with media rows doesn't crash and contributes height.
+    r.press(PRESS_UP);
+    r.press(PRESS_UP);
+    r.render(T0 + 1300);
+    r.press(PRESS_DOWN);
+    r.render(T0 + 1400);
+    r.press(PRESS_DOWN);
+    r.render(T0 + 1500);
+
+    // Invalid animation payloads are ignored (existing animation stays active).
+    r.ui.apply_animation(602, 4, 4, {100}, std::vector<uint8_t>(10, 0));
+    r.ui.apply_animation(0, 4, 4, {100}, frames);
+    r.ui.apply_animation(609, 4, 4, {}, frames);
+    CHECK(r.ui.animating());
+    // A static image for the same id supersedes the animation; re-applying animation supersedes
+    // the static image again.
+    std::vector<uint8_t> yellow(4 * 4 * 4, 255);
+    for (int i = 0; i < 16; ++i) {
+        yellow[i * 4 + 0] = 240;
+        yellow[i * 4 + 1] = 220;
+        yellow[i * 4 + 2] = 40;
+    }
+    r.ui.apply_image(602, 4, 4, yellow);
+    CHECK(!r.ui.animating());
+    r.ui.apply_animation(602, 4, 4, durations, frames);
+    CHECK(r.ui.animating());
+    // apply_animation erased requested_images_ / static cache for that id and does not re-request.
+    r.clear();
+    r.render(T0 + 1600);
+    CHECK(count_substr(r.sent, "\"t\":\"image_need\",\"id\":602") == 0);
+
+    // Leaving Chat (Esc) makes animating() false even while the animation remains cached.
+    r.key(0x1B);
+    CHECK(!r.ui.animating());
+    r.render(T0 + 1700);
+    // Reopen c1 with only text: animating() stays false.
+    r.press(PRESS_ACCEPT);
+    r.ev(R"({"t":"channel","kind":"dm","id":"c1","title":"Alex","subtitle":"online","icon":0,"color":0,
+      "voice_members":[],"can_call":true,"has_more":false,"unread":0,"typing":[],
+      "messages":[{"id":"t1","author":"Alex","author_id":"u1","avatar":0,"color":0,"time":"Today at 2:12 PM","text":"just text","own":false,"system":false,"mentions":[],"reply":"","attachment":"","edited":false}]})");
+    r.render();
+    CHECK(!r.ui.animating());
+
+    // Plus in a fresh chat (focus defaults to Input -> LEFT -> Plus) emits attach_open.
+    r.key(0x1B);
+    r.press(PRESS_ACCEPT);
+    r.ev(R"({"t":"channel","kind":"text","id":"c1","title":"general","subtitle":"Vice City","icon":0,"color":0,
+      "voice_members":[],"can_call":false,"has_more":false,"unread":0,"typing":[],
+      "messages":[{"id":"t2","author":"Alex","author_id":"u1","avatar":0,"color":0,"time":"Today at 2:12 PM","text":"hi","own":false,"system":false,"mentions":[],"reply":"","attachment":"","edited":false}]})");
+    r.clear();
+    r.press(PRESS_LEFT);
+    r.press(PRESS_ACCEPT);
+    CHECK(r.last("attach_open") == "{\"t\":\"attach_open\",\"channel\":\"c1\"}");
+
+    // Animation cache is bounded to 16 entries (LRU eviction drops the oldest animation).
+    {
+        Rig e;
+        CHECK(e.init(mod_dir));
+        status_online(e);
+        e.ev(kDmsHome2);
+        e.press(PRESS_DOWN);
+        e.press(PRESS_ACCEPT);
+        e.ev(R"({"t":"channel","kind":"dm","id":"c1","title":"Alex","subtitle":"online","icon":0,"color":0,
+          "voice_members":[],"can_call":true,"has_more":false,"unread":0,"typing":[],
+          "messages":[{"id":"a1","author":"Alex","author_id":"u1","avatar":0,"color":0,"time":"Today at 2:12 PM","text":"","own":false,"system":false,"mentions":[],"reply":"","attachment":"","media":[{"id":700,"kind":"gif","width":4,"height":4}],"edited":false}]})");
+        std::vector<uint8_t> f(2 * 4 * 4 * 4, 200);
+        e.ui.apply_animation(700, 4, 4, {100, 100}, f);
+        CHECK(e.ui.animating());
+        for (uint32_t id = 800; id < 815; ++id) e.ui.apply_animation(id, 4, 4, {100, 100}, f);
+        CHECK(e.ui.animating());  // 700 is still among the 16 newest entries
+        e.ui.apply_animation(815, 4, 4, {100, 100}, f);
+        CHECK(!e.ui.animating());  // 700 is now the evicted 17th-oldest entry
+        e.render();
+    }
+}
+
 int main(int argc, char** argv) {
     std::string mod_dir = argc > 1 ? argv[1] : ".";
     test_signin_flow(mod_dir);
@@ -1311,6 +1490,7 @@ int main(int argc, char** argv) {
     test_voice_member_avatars_and_badge(mod_dir);
     test_open_conversation_public_api(mod_dir);
     test_image_cache_and_image_need(mod_dir);
+    test_media_messages_and_animations(mod_dir);
 
     if (g_failed) {
         std::fprintf(stderr, "ui_tests: %d/%d checks failed\n", g_failed, g_checks);

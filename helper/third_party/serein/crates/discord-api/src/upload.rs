@@ -160,6 +160,36 @@ impl Source {
 			bytes: Some(bytes.into()),
 		})
 	}
+	/// In-memory image selected from the loopback photo picker: validates the safe filename,
+	/// nonempty bounded bytes and keeps no temporary path on disk.
+	pub fn from_bytes(
+		filename: &str,
+		bytes: Vec<u8>,
+		max_bytes: u64,
+	) -> Result<Self, &'static str> {
+		if filename.trim().is_empty()
+			|| matches!(filename, "." | "..")
+			|| filename.len() > 256
+			|| filename
+				.chars()
+				.any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+		{
+			return Err("Unsupported filename");
+		}
+		if bytes.is_empty()
+			|| bytes.len() as u64 > max_bytes.min(MAX_BYTES)
+		{
+			return Err("Choose a nonempty image within the size limit");
+		}
+		Ok(Self {
+			path: PathBuf::new(),
+			spoiler: None,
+			filename: filename.into(),
+			size: bytes.len() as u64,
+			modified: SystemTime::UNIX_EPOCH,
+			bytes: Some(bytes.into()),
+		})
+	}
 	/// Pasted text too long for one message becomes an in-memory `message.txt`, like Discord.
 	pub fn pasted_text(text: String) -> Result<Self, &'static str> {
 		if text.is_empty() || text.len() as u64 > MAX_BYTES {
@@ -905,6 +935,25 @@ mod tests {
 			"secret.tar.gz/../x",
 			"an invalid stem changes nothing"
 		);
+	}
+	#[test]
+	fn from_bytes_validates_filename_and_bounds_for_picker_images() {
+		let source = super::Source::from_bytes("photo.png", vec![1, 2, 3], 20 * 1024 * 1024)
+			.unwrap();
+		assert_eq!(source.filename(), "photo.png");
+		assert_eq!(source.size(), 3);
+		assert_eq!(source.resident_bytes(), 3);
+		assert!(source.spoiler() == false);
+		assert!(source.path.as_os_str().is_empty());
+		for name in ["", " ", ".", "..", "../x.png", "a/b.png", "a\\b.png", "a:b.png", "bad\n.png"] {
+			assert!(
+				super::Source::from_bytes(name, vec![1], 1024).is_err(),
+				"{name:?}"
+			);
+		}
+		assert!(super::Source::from_bytes("photo.png", vec![], 1024).is_err());
+		assert!(super::Source::from_bytes("photo.png", vec![1; 5], 4).is_err());
+		assert!(super::Source::from_bytes(&format!("{}.png", "a".repeat(253)), vec![1], 1024).is_err());
 	}
 	#[test]
 	fn image_sources_only_accept_bounded_generated_raster_names() {

@@ -6,7 +6,10 @@
 // PENGVIN_PROGRAM_NETWORK. Wire format (specs/vicord/protocol.md):
 //   [u32 payload_len LE][u8 kind][payload]
 // kind 1 = UTF-8 JSON, 2 = voice PCM (f32 LE 48 kHz mono, helper->mod), 3 = mic PCM (mod->helper),
-// 4 = RGBA image ([u32 id][u16 w][u16 h][width*height*4 RGBA]).
+// 4 = RGBA image ([u32 id][u16 w][u16 h][width*height*4 RGBA]),
+// 5 = animation ([u32 id][u16 w][u16 h][u16 frame_count][u16 reserved], frame_count*u16
+//     duration_ms, then frame_count*w*h*4 RGBA frames). Incoming frames may be up to 4 MiB so a
+//     full animated GIF frame (or a large chat photo) fits in one frame.
 //
 // Threading: service() runs on the mod's worker thread and dispatches callbacks there.
 // send_json()/send_pcm()/request_respawn()/shutdown() may be called from any thread; outgoing frames
@@ -32,6 +35,11 @@ struct BridgeCallbacks {
     std::function<void(const float*, size_t)> on_pcm;
     // Image frame (kind 4): id, width, height, top-down RGBA.
     std::function<void(uint32_t, uint16_t, uint16_t, std::vector<uint8_t>&&)> on_image;
+    // Animation frame (kind 5): id, width, height, per-frame durations (ms), and
+    // frame_count * width * height * 4 bytes of top-down RGBA frames stored contiguously.
+    std::function<void(uint32_t, uint16_t, uint16_t, std::vector<uint16_t>&&,
+                       std::vector<uint8_t>&&)>
+        on_animation;
     // The helper died or could not be started. reason: "helper_stopped" or "helper_failed".
     std::function<void(const std::string& reason)> on_down;
 };

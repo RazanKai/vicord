@@ -1,5 +1,8 @@
 //! Messages passed between the bridge controller thread and the tokio runtime side.
-use crate::{images::ImageResult, session::LoginReport};
+use crate::{
+	images::{AnimationResult, ImageResult},
+	session::LoginReport,
+};
 use client_core::{
 	Event,
 	auth::{Failure, SessionSecret},
@@ -17,6 +20,7 @@ pub enum AppMsg {
 		secret: Arc<SessionSecret>,
 	},
 	Image(ImageResult),
+	Animation(AnimationResult),
 	Voice(VoiceNotice),
 	StdinClosed,
 }

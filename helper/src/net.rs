@@ -34,6 +34,11 @@ pub enum SessionCmd {
 		stop: bool,
 		recipient: Option<model::Id>,
 	},
+	/// Attachment send (photo/GIF) staged from the loopback picker page.
+	Upload {
+		command: Command,
+		sources: Vec<discord_api::upload::Source>,
+	},
 	Shutdown,
 }
 
@@ -63,6 +68,13 @@ impl NetHandle {
 			stop,
 			recipient,
 		});
+	}
+	pub fn send_upload(
+		&self,
+		command: Command,
+		sources: Vec<discord_api::upload::Source>,
+	) {
+		let _ = self.tx.send(SessionCmd::Upload { command, sources });
 	}
 	pub fn shutdown(&self) {
 		let _ = self.tx.send(SessionCmd::Shutdown);
@@ -369,6 +381,28 @@ async fn run_session(
 								if failure.ends_session() {
 									api.stop_with(failure);
 								}
+							}
+						});
+					}
+					SessionCmd::Upload { command, sources } => {
+						let api = api.clone();
+						let to_controller = to_controller.clone();
+						tokio::spawn(async move {
+							let (progress_tx, _progress_rx) = watch::channel(discord_api::upload::Status::Preparing);
+							let (cancel_tx, cancel_rx) = watch::channel(false);
+							let event = api
+								.upload_messages(command, sources, progress_tx, cancel_rx, None)
+								.await;
+							// Keep the cancel sender alive until the upload task finishes.
+							drop(cancel_tx);
+							let failure = session_failure(&event);
+							let _ = to_controller.send(AppMsg::Net(NetMsg::Event {
+								connection,
+								generation,
+								event,
+							}));
+							if let Some(failure) = failure {
+								api.stop_with(failure);
 							}
 						});
 					}

@@ -1,9 +1,9 @@
-Vicord 0.1.0 — Discord in the GTA VI in-game phone (text and background voice calls)
+Vicord 0.2.4 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
 ====================================================================================
 
 WHAT IS IN THIS FOLDER
 - package/              the Vicord PengVIn mod: copy this folder into PengVIn's mods folder as "vicord"
-- Vicord-0.1.0.zip      the same package zipped
+- Vicord-0.2.4.zip      the same package zipped
 - INSTALL.txt           this file
 
 WHAT YOU NEED
@@ -60,11 +60,20 @@ USING VICORD IN GAME
   Call button in a chat, the voice channel in a server's channel list, and the Discord-style call
   bar with Mute and red Hang up). Closing Vicord or putting the phone away keeps the call
   connected, and the phone is never lowered automatically.
+- Chat shows inline rounded photos and animated GIFs (image attachments and Discord GIF embeds).
+  In an open chat, focus the chat bar and press ACCEPT on the "+" button to open a small page in
+  your PC browser where you can pick PNG/JPG/WebP/GIF files (up to 10, optional caption) and send
+  them to that conversation. Non-image files keep a placeholder.
+- The full Twemoji emoji set renders in colour in chat, drafts, previews and the emoji picker
+  (skin tones, flags, keycaps, combined emoji). Notification toasts show emoji as readable
+  :shortcode: text (e.g. :joy:) because the game's notification font cannot draw colour emoji.
+- Outgoing DM/group calls ring the other person's Discord as soon as the call connects; the call
+  bar shows "Ringing…" until they answer, then the connected timer.
 - New DMs, @mentions and calls appear in the game's own bottom-right phone notification feed with
-  a short chime; message notifications show the sender's avatar, and while one is live with the
-  phone put away, pressing Up opens Vicord at that conversation. Server voice-channel activity
-  never shows a notification (it only shows the connected members and a green voice badge in
-  Vicord). If notifications ever appear as the small corner toast instead, check
+  a short chime; message notifications show the sender's circular avatar, and while one is live
+  with the phone put away, pressing Up opens Vicord at that conversation. Server voice-channel
+  activity never shows a notification (it only shows the connected members and a green voice
+  badge in Vicord). If notifications ever appear as the small corner toast instead, check
   .../PengVIn/mods/.pengvin/logs/vicord.log for "game notify" lines and tell me.
 - Settings buttons Reconnect, Sign out and Sign in again are in
   Pause -> Settings -> PengVIn -> Mods -> Vicord.
@@ -72,8 +81,8 @@ USING VICORD IN GAME
 NOTES
 - Vicord never touches game saves, Contacts or the built-in Messages app. Its own settings and
   login live only in <mods folder>/.pengvin/data/vicord/.
-- No video calls, screen sharing, camera, GIFs, stickers, reactions, file uploads or inline image
-  previews in this version.
+- No video calls, screen sharing, camera, stickers, reactions, non-image file uploads, video
+  attachments or an in-app GIF search picker in this version.
 - The helper exits by itself within 2 seconds when Vicord unloads or the game closes; no
   background process is left behind.
 - If Discord is unreachable or offline, the game keeps running normally and Vicord shows

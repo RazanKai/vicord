@@ -582,6 +582,139 @@ static void test_voice_members_and_call_avatar(const std::string& mod_dir) {
     CHECK(near(pixel(*c.ui, 256, 64), 150, 60, 220, 24));
 }
 
+static const char* kChannelMediaPhoto = R"({"t":"channel","kind":"dm","id":"c1","title":"Alex","subtitle":"online","icon":201,"color":0,
+  "voice_members":[],"can_call":true,"has_more":false,"unread":0,"typing":[],
+  "messages":[
+    {"id":"mm1","author":"Alex","author_id":"u1","avatar":201,"color":0,"time":"Today at 2:20 PM","text":"","own":false,"system":false,"mentions":[],"reply":"","attachment":"","media":[{"id":601,"kind":"photo","width":400,"height":300}],"edited":false}
+  ]})";
+
+static const char* kChannelMediaGif = R"({"t":"channel","kind":"dm","id":"c1","title":"Alex","subtitle":"online","icon":201,"color":0,
+  "voice_members":[],"can_call":true,"has_more":false,"unread":0,"typing":[],
+  "messages":[
+    {"id":"mm2","author":"Alex","author_id":"u1","avatar":201,"color":0,"time":"Today at 2:21 PM","text":"","own":false,"system":false,"mentions":[],"reply":"","attachment":"","media":[{"id":602,"kind":"gif","width":400,"height":300}],"edited":false}
+  ]})";
+
+// Media-only chat message geometry (512x1024, no inset/overlay, empty typing):
+//   box.y=6, body_h=270 (media 380x285 clamped to 346.67x260 + 10 gap), total=302,
+//   msgs_bot=912 -> content_top=610 -> msg y=616 -> group header 26 -> draw_rich y=642
+//   -> media card at (72, 644) size 346.67x260 (centre ~(245, 774)).
+static void test_media_render(const std::string& mod_dir) {
+    // Placeholder -> static photo -> aspect fit inside the card.
+    {
+        Rig r;
+        CHECK(r.init(mod_dir));
+        setup_online(r);
+        open_chat(r);
+        r.ev(kChannelMediaPhoto);
+        r.clear_sent();
+        r.render();
+        // Placeholder: dark panel rgb(30,31,35) + centered label, image requested once.
+        CHECK(near(pixel(*r.ui, 100, 660), 30, 31, 35, 6));
+        CHECK(count_if(*r.ui, Rect{185, 778, 310, 804},
+                       [](Px p) { return p.r + p.g + p.b > 330; }) > 8);  // "Photo" label
+        CHECK(r.count_sent("{\"t\":\"image_need\",\"id\":601}") == 1);
+        r.render();
+        CHECK(r.count_sent("{\"t\":\"image_need\",\"id\":601}") == 1);
+
+        // Apply a 4x4 red photo: the card fills with it, preserving the image aspect (letterboxed
+        // to a centered square inside the 4:3 card) on the dark rounded backing.
+        r.ui->apply_image(601, 4, 4, solid_image(4, 4, 235, 50, 45));
+        r.render();
+        CHECK(near(pixel(*r.ui, 245, 774), 235, 50, 45, 24));
+        CHECK(near(pixel(*r.ui, 130, 700), 235, 50, 45, 24));
+        CHECK(near(pixel(*r.ui, 88, 774), 17, 18, 21, 8));  // left letterbox bar
+        CHECK(!near(pixel(*r.ui, 88, 774), 235, 50, 45, 20));
+        int red_px = count_if(*r.ui, Rect{110, 644, 382, 904},
+                              [](Px p) { return p.r > 190 && p.g < 100 && p.b < 100; });
+        CHECK(red_px > 20000);
+        CHECK(r.count_sent("{\"t\":\"image_need\",\"id\":601}") == 1);
+    }
+
+    // Animated GIF: placeholder "GIF", 3-frame animation changes color with now_ms, animating().
+    {
+        Rig a;
+        CHECK(a.init(mod_dir));
+        setup_online(a);
+        open_chat(a);
+        a.ev(kChannelMediaGif);
+        a.clear_sent();
+        a.render(T0);
+        CHECK(near(pixel(*a.ui, 100, 660), 30, 31, 35, 6));
+        CHECK(count_if(*a.ui, Rect{200, 778, 300, 804},
+                       [](Px p) { return p.r + p.g + p.b > 330; }) > 4);  // "GIF" label
+        CHECK(a.count_sent("{\"t\":\"image_need\",\"id\":602}") == 1);
+        CHECK(!a.ui->animating());
+
+        std::vector<uint8_t> frames(3 * 4 * 4 * 4);
+        const uint8_t cols[3][3] = {{240, 40, 40}, {40, 220, 60}, {50, 70, 240}};
+        for (int f = 0; f < 3; ++f) {
+            for (int i = 0; i < 16; ++i) {
+                size_t at = (static_cast<size_t>(f) * 16 + i) * 4;
+                frames[at + 0] = cols[f][0];
+                frames[at + 1] = cols[f][1];
+                frames[at + 2] = cols[f][2];
+                frames[at + 3] = 255;
+            }
+        }
+        std::vector<uint16_t> durations = {200, 200, 200};
+        a.ui->apply_animation(602, 4, 4, durations, frames);
+        CHECK(a.ui->animating());
+        a.render(T0);  // t=0 ms -> frame 0 (red)
+        CHECK(near(pixel(*a.ui, 245, 774), 240, 40, 40, 24));
+        CHECK(near(pixel(*a.ui, 88, 774), 17, 18, 21, 8));  // square frame letterboxed
+        a.render(T0 + 300);  // t=300 ms -> frame 1 (green)
+        CHECK(near(pixel(*a.ui, 245, 774), 40, 220, 60, 24));
+        a.render(T0 + 450);  // t=450 ms -> frame 2 (blue)
+        CHECK(near(pixel(*a.ui, 245, 774), 50, 70, 240, 24));
+        a.render(T0 + 600);  // loops back to frame 0 (red)
+        CHECK(near(pixel(*a.ui, 245, 774), 240, 40, 40, 24));
+        CHECK(a.count_sent("{\"t\":\"image_need\",\"id\":602}") == 1);
+
+        // A one-frame animation renders its frame but does not count as animating.
+        std::vector<uint8_t> one(4 * 4 * 4);
+        for (size_t i = 0; i < 16; ++i) {
+            one[i * 4 + 0] = 240; one[i * 4 + 1] = 40; one[i * 4 + 2] = 40; one[i * 4 + 3] = 255;
+        }
+        a.ui->apply_animation(602, 4, 4, {100}, one);
+        CHECK(!a.ui->animating());
+        a.render(T0);
+        CHECK(near(pixel(*a.ui, 245, 774), 240, 40, 40, 24));
+        a.ui->apply_animation(602, 4, 4, durations, frames);
+        CHECK(a.ui->animating());
+
+        // A static image with the same id supersedes the animation; re-applying animation wins.
+        a.ui->apply_image(602, 4, 4, solid_image(4, 4, 240, 220, 40));
+        CHECK(!a.ui->animating());
+        a.render(T0);
+        CHECK(near(pixel(*a.ui, 245, 774), 240, 220, 40, 24));
+        a.ui->apply_animation(602, 4, 4, durations, frames);
+        CHECK(a.ui->animating());
+        a.render(T0);
+        CHECK(near(pixel(*a.ui, 245, 774), 240, 40, 40, 24));
+
+        // Leaving Chat turns animating() off even though the animation stays cached.
+        a.ui->on_edit_key(0x1B, 0, 0, T0 + 700);
+        CHECK(!a.ui->animating());
+        a.render(T0 + 700);
+    }
+
+    // Plus button in chat: emits attach_open and shows the info flash.
+    {
+        Rig p;
+        CHECK(p.init(mod_dir));
+        setup_online(p);
+        open_chat(p);
+        p.clear_sent();
+        p.render();
+        p.snapshot();
+        p.press(PRESS_LEFT);   // Input -> Plus
+        p.press(PRESS_ACCEPT);
+        CHECK(p.count_sent("{\"t\":\"attach_open\",\"channel\":\"c1\"}") == 1);
+        p.render();
+        CHECK(p.diff_with_snapshot() > 150);
+    }
+}
+
 int main(int argc, char** argv) {
     std::string mod_dir = argc > 1 ? argv[1] : ".";
     test_assets_and_png(mod_dir);
@@ -591,6 +724,7 @@ int main(int argc, char** argv) {
     test_voice_members_and_call_avatar(mod_dir);
     test_flash_and_misc_render(mod_dir);
     test_extra_events_render(mod_dir);
+    test_media_render(mod_dir);
     if (g_failed) {
         std::fprintf(stderr, "render_tests: %d/%d checks failed\n", g_failed, g_checks);
         return 1;

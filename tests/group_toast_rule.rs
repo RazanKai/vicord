@@ -24,10 +24,30 @@ mod images {
     pub fn group_icon_url(_: Id, _: &str) -> Option<String> {
         None
     }
+    pub struct MediaFrameInfo {
+        pub id: u32,
+        pub width: u32,
+        pub height: u32,
+        pub animated: bool,
+    }
     pub struct Registry;
     impl Registry {
         pub fn id_for(&self, _url: Option<String>) -> u32 {
             0
+        }
+        pub fn media_id(
+            &self,
+            _url: &str,
+            _orig_w: u32,
+            _orig_h: u32,
+            _animated_hint: bool,
+        ) -> MediaFrameInfo {
+            MediaFrameInfo {
+                id: 0,
+                width: 0,
+                height: 0,
+                animated: false,
+            }
         }
     }
 }

@@ -48,8 +48,12 @@ constexpr int kLoopIntervalMs = 16;    // ~60 Hz worker loop
 constexpr int kBridgePollMs = 8;       // poll timeout for helper pipes
 constexpr int64_t kPeriodicRenderMs = 250;
 constexpr int64_t kCallNotifyWaitMs = 300;  // notify-before-call-event grace period
-constexpr size_t kMaxCachedImages = 160;
-constexpr size_t kMaxCachedImageBytes = 8u * 1024u * 1024u;
+constexpr size_t kMaxCachedImages = 256;
+constexpr size_t kMaxCachedImageBytes = 24u * 1024u * 1024u;
+// Only small avatars are forwarded to the native notification feed; chat photos and animation
+// frames stay in the mod/UI caches so they never evict notification avatars from game_notify.
+constexpr size_t kMaxNotifyImageDim = 128;
+constexpr size_t kMaxNotifyImageBytes = kMaxNotifyImageDim * kMaxNotifyImageDim * 4u;
 
 int64_t now_ms() {
     using namespace std::chrono;
@@ -152,8 +156,8 @@ struct Mod {
     bool incoming_start_failed = false;
     CallNotifyPayload pending_call_notify;
 
-    // Bounded avatar image cache (bounded id -> RGBA) for calls.start pictures. Also forwarded to
-    // game_notify_set_image on every image frame.
+    // Bounded image cache (bounded id -> RGBA) for calls.start pictures and chat photos. Small
+    // avatar images are also forwarded to game_notify_set_image; large photos are not.
     std::mutex image_mu;
     std::map<uint32_t, CachedImage> image_cache;
     std::deque<uint32_t> image_order;
@@ -995,8 +999,10 @@ void Mod::worker_main() {
                 std::lock_guard<std::mutex> lk(mu);
                 refresh_typing_desired_locked(*this);
                 if (app_open && ui_ready) {
+                    // Animated GIFs redraw at ~12 fps while visible; otherwise the normal cadence.
+                    const int64_t interval = ui.animating() ? 80 : kPeriodicRenderMs;
                     const bool need_render =
-                        dirty || ui.dirty() || (now - last_render_ms >= kPeriodicRenderMs);
+                        dirty || ui.dirty() || (now - last_render_ms >= interval);
                     if (need_render) {
                         ui.render(now);
                         const uint8_t* pix = ui.pixels();
@@ -1510,17 +1516,21 @@ extern "C" PENGVIN_MOD_EXPORT bool pengvin_mod_entry(const pengvin_host_api_t* h
             }
         };
         cbs.on_image = [m](uint32_t id, uint16_t w, uint16_t h, std::vector<uint8_t>&& rgba) {
-            // Keep a bounded copy for calls.start caller pictures and register every image with
-            // the native notification feed (late images still resolve for queued notifications).
+            // Keep a bounded copy for calls.start caller pictures/chat photos; register only small
+            // avatar images with the native notification feed so large chat photos never evict
+            // notification avatars from game_notify's image store.
             try {
                 m->store_image(id, w, h, rgba);
             } catch (...) {
                 safe_log(m, PENGVIN_LOG_WARN, "image cache failed");
             }
-            try {
-                game_notify_set_image(id, w, h, rgba);
-            } catch (...) {
-                safe_log(m, PENGVIN_LOG_WARN, "game notification image failed");
+            if (w <= kMaxNotifyImageDim && h <= kMaxNotifyImageDim &&
+                rgba.size() <= kMaxNotifyImageBytes) {
+                try {
+                    game_notify_set_image(id, w, h, rgba);
+                } catch (...) {
+                    safe_log(m, PENGVIN_LOG_WARN, "game notification image failed");
+                }
             }
             try {
                 std::lock_guard<std::mutex> lk(m->mu);
@@ -1531,6 +1541,19 @@ extern "C" PENGVIN_MOD_EXPORT bool pengvin_mod_entry(const pengvin_host_api_t* h
                 m->dirty = true;
             } catch (...) {
                 safe_log(m, PENGVIN_LOG_ERROR, "image apply failed");
+            }
+        };
+        cbs.on_animation = [m](uint32_t id, uint16_t w, uint16_t h, std::vector<uint16_t>&& durations,
+                               std::vector<uint8_t>&& rgba) {
+            try {
+                std::lock_guard<std::mutex> lk(m->mu);
+                if (m->ui_ready) {
+                    m->ui.apply_animation(id, w, h, durations, rgba);
+                    m->ui.mark_dirty();
+                }
+                m->dirty = true;
+            } catch (...) {
+                safe_log(m, PENGVIN_LOG_ERROR, "animation apply failed");
             }
         };
         cbs.on_down = [m](const std::string& reason) { m->handle_helper_down(reason); };

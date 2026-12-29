@@ -595,9 +595,11 @@ bool EmojiStore::load(const std::string& mod_dir, std::string& err) {
     std::string line;
     while (std::getline(idx, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty() || line[0] == '#') continue;
+        // Comments are lines without a tab; a keycap entry like "#️⃣<TAB>23-20e3" starts
+        // with '#' as its emoji sequence and must still be loaded.
         size_t tab = line.find('\t');
-        if (tab == std::string::npos) continue;
+        if (line.empty() || tab == std::string::npos) continue;
+        if (line[0] == '#' && tab == 0) continue;
         Entry e;
         e.seq = line.substr(0, tab);
         e.key = line.substr(tab + 1);
@@ -658,7 +660,8 @@ const Image* EmojiStore::lookup_cluster(const std::vector<uint32_t>& cps, size_t
     if (start >= cps.size() || lookup_.empty()) return nullptr;
     auto is_ri = [](uint32_t cp) { return cp >= 0x1F1E6 && cp <= 0x1F1FF; };
     auto is_mod = [](uint32_t cp) {
-        return cp == 0xFE0F || cp == 0x20E3 || (cp >= 0x1F3FB && cp <= 0x1F3FF);
+        return cp == 0xFE0F || cp == 0x20E3 || (cp >= 0x1F3FB && cp <= 0x1F3FF) ||
+               (cp >= 0xE0020 && cp <= 0xE007F);  // emoji tag sequences (subdivision flags)
     };
     size_t i = start;
     if (is_ri(cps[start]) && start + 1 < cps.size() && is_ri(cps[start + 1])) {

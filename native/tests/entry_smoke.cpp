@@ -1765,7 +1765,7 @@ int main(int argc, char** argv) {
                 bool got_toast = false;
                 int chimes = 0;
                 for (const auto& t : fake2.toasts)
-                    if (t.first == "Sam: are you coming online tonight? 🎮") got_toast = true;
+                    if (t.first == "Sam: are you coming online tonight? :video_game:") got_toast = true;
                 for (const auto& p : fake2.audio_plays)
                     if (p.slot == 7) ++chimes;
                 return got_toast && chimes == chimes_before + 1;

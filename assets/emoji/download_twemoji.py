@@ -3,12 +3,15 @@
 
 `index.tsv` is the maintained emoji list and picker order:
     <emoji sequence>\t<file key>
-where the key is the lowercase hex codepoints joined by '-' (without U+FE0F), which is also the
-Twemoji PNG basename. The PNGs come from jdecked/twemoji v17.0.3 (72x72, graphics CC-BY 4.0,
-code/Unicode data MIT); the licence texts live in mods/vicord/licenses/ and ship in the package
-under LICENSES/twemoji/. The curated subset is intentionally committed, so the script is
-idempotent: existing PNGs are skipped unless --force, and `--check` verifies the index against the
-PNGs without using the network.
+where the key is the normalized lowercase hex codepoints joined by '-' with every U+FE0F
+removed, which is also the local PNG basename. The PNGs come from jdecked/twemoji v17.0.3
+(72x72, graphics CC-BY 4.0, code/Unicode data MIT); the licence texts live in
+mods/vicord/licenses/ and ship in the package under LICENSES/twemoji/. Upstream Twemoji
+filenames keep some U+FE0F segments (e.g. `1f469-200d-2764-fe0f-200d-1f469`), so the
+fetcher derives the upstream candidate names from the sequence (including U+FE0F) plus the
+normalized `key.png` / `key-fe0f.png` variants. The full set is committed, so the script is
+idempotent: existing PNGs are skipped unless --force, and `--check` verifies every index
+key has a PNG without using the network.
 
 Usage: python3 assets/emoji/download_twemoji.py [--limit N] [--force] [--check]
 """
@@ -54,11 +57,26 @@ def read_index():
     return rows
 
 
-def fetch(key):
-    names = [key + ".png"]
+def upstream_names(seq, key):
+    """Candidate Twemoji 72x72 basenames (with .png) for a normalized index row."""
+    names = []
+
+    def add(name):
+        if name not in names:
+            names.append(name)
+
+    # Twemoji keeps FE0F segments inside ZWJ sequence filenames (e.g. ...-2640-fe0f);
+    # the row's sequence carries the proper FE0F positions, while `key` is normalized.
+    if "\u200d" in seq:
+        add("-".join("%x" % ord(ch) for ch in seq))
+    add(key)
     if "-" in key:
-        names.append(key + "-fe0f.png")
-    for name in names:
+        add(key + "-fe0f")
+    return [name + ".png" for name in names]
+
+
+def fetch(seq, key):
+    for name in upstream_names(seq, key):
         url = BASE_URL + name
         for attempt in range(3):
             try:
@@ -103,12 +121,12 @@ def main():
     downloaded = 0
     kept = 0
     failed = []
-    for i, (_seq, key) in enumerate(rows):
+    for i, (seq, key) in enumerate(rows):
         path = os.path.join(HERE, key + ".png")
         if os.path.exists(path) and not args.force:
             kept += 1
             continue
-        data = fetch(key)
+        data = fetch(seq, key)
         if data is None:
             failed.append(key)
             continue
