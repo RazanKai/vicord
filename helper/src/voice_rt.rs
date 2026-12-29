@@ -10,6 +10,7 @@ use std::sync::{
 	Arc,
 	atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 use tokio::{sync::{mpsc, watch}, task::JoinHandle};
 
 pub enum VoiceRtCmd {
@@ -40,6 +41,8 @@ struct Active {
 	mic_thread: Option<mic::Handles>,
 	mic_stop: Arc<AtomicBool>,
 	mic_failed: Arc<AtomicBool>,
+	playback_stop: Arc<AtomicBool>,
+	playback_thread: Option<std::thread::JoinHandle<()>>,
 	capture: std::sync::mpsc::SyncSender<mic::Frame>,
 }
 
@@ -52,10 +55,16 @@ impl Runtime {
 		let Some(active) = self.active.take() else {
 			return;
 		};
+		// Stop the playback bridge first so no stale PCM frame can be forwarded after a hangup,
+		// then cancel the media task and stop microphone capture.
+		active.playback_stop.store(true, Ordering::Relaxed);
 		active.task.abort();
 		active.mic_stop.store(true, Ordering::Relaxed);
 		if let Some(threads) = active.mic_thread {
 			threads.join();
+		}
+		if let Some(thread) = active.playback_thread {
+			let _ = thread.join();
 		}
 	}
 
@@ -76,13 +85,24 @@ impl Runtime {
 		let (playback_tx, playback_rx) =
 			std::sync::mpsc::sync_channel::<discord_voice::PlaybackFrame>(8);
 		let playback_output = output.clone();
-		let _ = std::thread::Builder::new()
+		let playback_stop = Arc::new(AtomicBool::new(false));
+		let playback_stop_thread = playback_stop.clone();
+		let playback_thread = std::thread::Builder::new()
 			.name("vicord-playback".into())
 			.spawn(move || {
-				while let Ok(frame) = playback_rx.recv() {
-					playback_output.send_pcm(&frame.samples);
+				while !playback_stop_thread.load(Ordering::Relaxed) {
+					match playback_rx.recv_timeout(Duration::from_millis(20)) {
+						Ok(frame) => {
+							if !playback_stop_thread.load(Ordering::Relaxed) {
+								playback_output.send_pcm(&frame.samples);
+							}
+						}
+						Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+						Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+					}
 				}
-			});
+			})
+			.ok();
 		let mic_stop = Arc::new(AtomicBool::new(false));
 		let mic_failed = Arc::new(AtomicBool::new(false));
 		let mic_thread = Some(mic::spawn(
@@ -182,6 +202,8 @@ impl Runtime {
 			mic_thread,
 			mic_stop,
 			mic_failed,
+			playback_stop,
+			playback_thread,
 			capture: capture_tx,
 		});
 	}

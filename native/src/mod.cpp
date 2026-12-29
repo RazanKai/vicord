@@ -736,7 +736,6 @@ void Mod::handle_event(const vicord::JsonValue& ev) {
         std::string toast_text;
         uint32_t toast_ms = 4000;
         bool chime = false;
-        bool close_audio = false;
         bool is_call_notify = false;
         CallNotifyPayload call_payload;
         bool have_call = false;
@@ -784,7 +783,11 @@ void Mod::handle_event(const vicord::JsonValue& ev) {
             unread = ev.integer("total", 0) > 0;
         } else if (t == "call") {
             have_call = parse_call_event(ev, parsed_call);
-            if (have_call && call_is_idle(parsed_call)) close_audio = true;
+            if (have_call) {
+                // Gate voice PCM/streams to an active call: idle closes the stream now and late
+                // helper frames after hangup are dropped instead of reopening it while idle.
+                audio.set_call_active(!call_is_idle(parsed_call));
+            }
         }
 
         {
@@ -877,7 +880,6 @@ void Mod::handle_event(const vicord::JsonValue& ev) {
             host->toast(host->ctx, utf8_view(toast_text), toast_ms);
         }
         if (chime) audio.play_notify_chime();
-        if (close_audio) audio.close_stream();
         if (is_notify) log_info(this, "notify " + notify_kind);
     } catch (...) {
         safe_log(this, PENGVIN_LOG_ERROR, "error handling helper event");
@@ -926,7 +928,7 @@ void Mod::handle_helper_down(const std::string& reason) {
             }
             dirty = true;
         }
-        audio.close_stream();
+        audio.set_call_active(false);
         if (reason == "helper_stopped") {
             log_warn(this, "helper stopped; restarting");
         } else {

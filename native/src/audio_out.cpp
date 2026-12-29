@@ -72,6 +72,7 @@ void AudioOut::log_warn(const std::string& text) const {
 void AudioOut::init(const pengvin_host_api_t* host) {
     host_ = host;
     stream_ = 0;
+    call_active_ = false;
     muted_ = false;
     paused_applied_ = false;
     open_fail_logged_ = false;
@@ -83,8 +84,22 @@ void AudioOut::init(const pengvin_host_api_t* host) {
     chime_ = make_notify_chime();
 }
 
+void AudioOut::set_call_active(bool active) {
+    if (call_active_ == active) return;
+    call_active_ = active;
+    if (!active) {
+        close_stream();
+    } else {
+        // Fresh call: drop any stale buffered voice and let PCM open the stream again.
+        ring_head_ = 0;
+        ring_count_ = 0;
+        zero_writes_ = 0;
+        next_open_ms_ = 0;
+    }
+}
+
 void AudioOut::push_pcm(const float* samples, size_t count) {
-    if (!samples || count == 0 || !host_ || muted_) return;
+    if (!samples || count == 0 || !host_ || muted_ || !call_active_) return;
     if (count > kRingCapacity) {
         samples += count - kRingCapacity;
         count = kRingCapacity;
@@ -111,6 +126,13 @@ void AudioOut::push_pcm(const float* samples, size_t count) {
 void AudioOut::service(int64_t now_ms) {
     if (!host_) return;
     const pengvin_audio_api_t& audio = host_->audio;
+    if (!call_active_) {
+        // Never keep (or reopen) a game audio stream while no call is active.
+        if (stream_ != 0) close_stream();
+        ring_head_ = 0;
+        ring_count_ = 0;
+        return;
+    }
 
     if (muted_) {
         if (stream_ != 0 && !paused_applied_ && audio.stream_set_paused) {
@@ -214,6 +236,7 @@ void AudioOut::stop_chime() {
 void AudioOut::shutdown() {
     if (shutdown_done_) return;
     shutdown_done_ = true;
+    call_active_ = false;
     close_stream();
     stop_chime();
 }

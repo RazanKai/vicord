@@ -33,6 +33,13 @@ test_prompt_guard() {
   "$WORK/prompt_guard_tests"
 }
 
+# --- C++ audio output tests (call gating / stream lifecycle) -----------------------------
+test_audio_out() {
+  g++ "${CXXFLAGS[@]}" -I native/include -I native/src \
+    native/tests/audio_out_tests.cpp native/src/audio_out.cpp -o "$WORK/audio_out_tests" || return 1
+  "$WORK/audio_out_tests"
+}
+
 # --- C++ native game notification feed tests (port of VISE feed) -------------------------
 test_game_notify() {
   if [ ! -f native/tests/game_notify_tests.cpp ]; then
@@ -132,6 +139,7 @@ test_package() {
 }
 
 run_step "C++ prompt guard tests" test_prompt_guard
+run_step "C++ audio output tests" test_audio_out
 run_step "C++ native notification feed tests" test_game_notify
 run_step "C++ UI logic tests" test_ui
 run_step "C++ renderer tests" test_render

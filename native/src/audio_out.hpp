@@ -37,6 +37,11 @@ public:
     // Opens/reopens the audio stream lazily, tops up the stream queue from the ring, and closes a
     // stalled stream. Call every worker loop iteration.
     void service(int64_t now_ms);
+    // Tells AudioOut whether a call/voice channel is active right now (from the helper's call
+    // events). Incoming PCM while idle is dropped and inactive service never opens/reopens the
+    // stream, so a late frame after hangup cannot leave a game audio stream running.
+    void set_call_active(bool active);
+    bool call_active() const { return call_active_; }
     // Stops playback and closes the stream, dropping buffered voice (helper death / call idle).
     void close_stream();
     // Output mute/pause toggle (applies stream_set_paused and drops incoming/queued voice).
@@ -55,6 +60,7 @@ public:
 private:
     const pengvin_host_api_t* host_ = nullptr;
     uint32_t stream_ = 0;
+    bool call_active_ = false;
     bool muted_ = false;
     bool paused_applied_ = false;
     bool open_fail_logged_ = false;
