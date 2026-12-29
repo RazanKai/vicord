@@ -731,7 +731,7 @@ impl Controller {
 				self.history_anchor = None;
 				if let Some(latest) = self.state.timeline.iter().next_back().cloned() {
 					let author = self.state.message_author_name(&latest).to_owned();
-					self.previews.observe_named(&latest, &author);
+					self.previews.observe_named(&self.state, &latest, &author);
 				}
 				self.emit_channel(channel);
 				self.auto_mark_read(channel);
@@ -767,7 +767,7 @@ impl Controller {
 		}
 		let channel = message.channel;
 		let author = self.state.message_author_name(&message).to_owned();
-		self.previews.observe_named(&message, &author);
+		self.previews.observe_named(&self.state, &message, &author);
 		if !author.is_empty() {
 			self.known_names.insert(message.author.id, author);
 		}

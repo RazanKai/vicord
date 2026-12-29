@@ -56,7 +56,7 @@ impl Previews {
 	}
 
 	/// Record a live or history message preview; an older message never replaces a newer one.
-	pub fn observe_named(&mut self, message: &Message, author: &str) {
+	pub fn observe_named(&mut self, state: &State, message: &Message, author: &str) {
 		if message.id.0 == 0 {
 			return;
 		}
@@ -70,7 +70,7 @@ impl Previews {
 		self.store(
 			message.channel,
 			Preview {
-				text: message_preview(message),
+				text: message_preview(state, message),
 				author: author.chars().take(64).collect(),
 				time_ms: snowflake_time_ms(message.id),
 				message_id: message.id.0,
@@ -78,8 +78,8 @@ impl Previews {
 		);
 	}
 
-	pub fn observe(&mut self, message: &Message) {
-		self.observe_named(message, "");
+	pub fn observe(&mut self, state: &State, message: &Message) {
+		self.observe_named(state, message, "");
 	}
 
 	/// Merge a REST-prefetched preview. Returns true when it was stored (newer than any cached
@@ -116,7 +116,37 @@ pub fn preview_from_rest(value: &Value) -> Option<Preview> {
 		.unwrap_or("");
 	let author: String = author.chars().take(64).collect();
 	let content = value["content"].as_str().unwrap_or("");
-	let collapsed = strip_custom_emoji(content)
+	// REST messages carry their mentioned users inline; resolve `<@id>` tags without State.
+	let mentions: Vec<(Id, String)> = value["mentions"]
+		.as_array()
+		.map(|items| {
+			items
+				.iter()
+				.take(32)
+				.filter_map(|user| {
+					let id = user["id"].as_str()?.parse::<u64>().ok().filter(|id| *id != 0)?;
+					let name = user["global_name"]
+						.as_str()
+						.filter(|name| !name.trim().is_empty())
+						.or_else(|| user["username"].as_str())
+						.map(str::trim)?;
+					(!name.is_empty()).then(|| (Id(id), name.chars().take(64).collect()))
+				})
+				.collect()
+		})
+		.unwrap_or_default();
+	let resolved = resolve_tags(
+		content,
+		&|id| {
+			mentions
+				.iter()
+				.find(|(user, _)| *user == id)
+				.map(|(_, name)| name.clone())
+		},
+		&|_| None,
+		&|_| None,
+	);
+	let collapsed = strip_custom_emoji(&resolved)
 		.split_whitespace()
 		.collect::<Vec<_>>()
 		.join(" ");
@@ -265,6 +295,144 @@ pub fn strip_custom_emoji(text: &str) -> String {
 	out
 }
 
+/// Parse a Discord snowflake mention body (digits only, bounded) into an id.
+fn parse_mention_id(digits: &str) -> Option<Id> {
+	if digits.is_empty() || digits.len() > 20 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+		return None;
+	}
+	digits.parse::<u64>().ok().filter(|id| *id != 0).map(Id)
+}
+
+/// Replace Discord mention tags in one pass. `user_name`, `role_name` and `channel_name` return
+/// the display name for an id (None → readable fallback `@user` / `@role` / `#channel`). Custom
+/// emoji (`<:name:id>`, `<a:name:id>`), `@everyone`/`@here` and ordinary text are left intact.
+fn resolve_tags(
+	text: &str,
+	user_name: &dyn Fn(Id) -> Option<String>,
+	role_name: &dyn Fn(Id) -> Option<String>,
+	channel_name: &dyn Fn(Id) -> Option<String>,
+) -> String {
+	fn prefixed(prefix: char, name: Option<String>, fallback: &str) -> String {
+		match name.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty()) {
+			Some(name) if name.starts_with(prefix) => name,
+			Some(name) => format!("{prefix}{name}"),
+			None => fallback.to_owned(),
+		}
+	}
+	let mut out = String::with_capacity(text.len());
+	let mut rest = text;
+	while let Some(start) = rest.find('<') {
+		out.push_str(&rest[..start]);
+		let after = &rest[start..];
+		let tag = after
+			.find('>')
+			.filter(|close| *close <= 32)
+			.map(|close| (&after[1..close], close + 1))
+			.and_then(|(inner, consumed)| {
+				let token = if let Some(body) = inner.strip_prefix("@&") {
+					let id = parse_mention_id(body)?;
+					prefixed('@', role_name(id), "@role")
+				} else if let Some(body) = inner.strip_prefix('@') {
+					let digits = body.strip_prefix('!').unwrap_or(body);
+					let id = parse_mention_id(digits)?;
+					prefixed('@', user_name(id), "@user")
+				} else if let Some(body) = inner.strip_prefix('#') {
+					let id = parse_mention_id(body)?;
+					prefixed('#', channel_name(id), "#channel")
+				} else {
+					return None;
+				};
+				Some((token, consumed))
+			});
+		if let Some((token, consumed)) = tag {
+			out.push_str(&token);
+			rest = &after[consumed..];
+		} else {
+			out.push('<');
+			rest = &after[1..];
+		}
+	}
+	out.push_str(rest);
+	out
+}
+
+fn find_mention_user_name(
+	state: &State,
+	guild: Option<Id>,
+	id: Id,
+	mentioned: &[model::User],
+) -> Option<String> {
+	if let Some(user) = mentioned.iter().find(|user| user.id == id) {
+		return Some(state.user_display_name(user).to_owned());
+	}
+	if let Some(user) = state.user.as_ref().filter(|user| user.id == id) {
+		return Some(state.user_display_name(user).to_owned());
+	}
+	for channel in &state.channels {
+		if let Some(user) = channel.recipients.iter().find(|user| user.id == id) {
+			return Some(state.user_display_name(user).to_owned());
+		}
+	}
+	if let Some(user) = state.friend(id) {
+		return Some(state.user_display_name(user).to_owned());
+	}
+	if let Some(list) = &state.members
+		&& guild.is_none_or(|guild| list.guild == Some(guild))
+		&& let Some(member) = list.slots.iter().flatten().find_map(|slot| match slot {
+			model::MemberSlot::Person(member) if member.user.id == id => Some(member),
+			_ => None,
+		})
+	{
+		if let Some(nick) = member.nick.as_deref().filter(|nick| !nick.is_empty()) {
+			return Some(nick.to_owned());
+		}
+		return Some(state.user_display_name(&member.user).to_owned());
+	}
+	if let Some(member) = state
+		.voice
+		.roster
+		.iter()
+		.find(|entry| entry.participant.user == id)
+		.and_then(|entry| entry.member.as_ref())
+	{
+		if let Some(nick) = member.nick.as_deref().filter(|nick| !nick.is_empty()) {
+			return Some(nick.to_owned());
+		}
+		return Some(state.user_display_name(&member.user).to_owned());
+	}
+	None
+}
+
+/// Resolve Discord mention tags in `text`: `<@id>`/`<@!id>` → `@DisplayName`,
+/// `<@&role_id>` → `@Role`, `<#channel_id>` → `#channel`. Unknown ids fall back to `@user`,
+/// `@role` or `#channel`; `@everyone`, `@here` and custom emoji tags are left untouched.
+pub fn resolve_mentions(
+	state: &State,
+	guild: Option<Id>,
+	text: &str,
+	mentioned: &[model::User],
+) -> String {
+	let user_name = |id: Id| find_mention_user_name(state, guild, id, mentioned);
+	let role_name = |id: Id| {
+		guild
+			.and_then(|guild| state.guild_roles(guild))
+			.and_then(|roles| roles.iter().find(|role| role.id == id))
+			.map(|role| role.name.clone())
+	};
+	let channel_name = |id: Id| state.channel(id).map(|channel| channel.name.clone());
+	resolve_tags(text, &user_name, &role_name, &channel_name)
+}
+
+/// Full message-text rendering: mention tags resolved to names, custom emoji to `:name:`.
+pub fn render_message_text(
+	state: &State,
+	guild: Option<Id>,
+	text: &str,
+	mentioned: &[model::User],
+) -> String {
+	strip_custom_emoji(&resolve_mentions(state, guild, text, mentioned))
+}
+
 fn is_image_attachment(attachment: &model::Attachment) -> bool {
 	let content_type = attachment
 		.content_type
@@ -306,8 +474,10 @@ pub fn attachment_placeholder(message: &Message) -> String {
 }
 
 /// One-line preview text for a message (no markdown processing, whitespace collapsed).
-pub fn message_preview(message: &Message) -> String {
-	let text = strip_custom_emoji(&message.display_text());
+pub fn message_preview(state: &State, message: &Message) -> String {
+	let guild = state.channel(message.channel).and_then(|channel| channel.guild);
+	let display = message.display_text();
+	let text = render_message_text(state, guild, &display, &message.mentions);
 	let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
 	let placeholder = attachment_placeholder(message);
 	let combined = match (collapsed.is_empty(), placeholder.is_empty()) {
@@ -442,7 +612,7 @@ fn latest_message_text(state: &State, channel: &Channel, previews: &Previews) ->
 	if state.selected == Some(channel.id)
 		&& let Some(message) = state.timeline.iter().next_back()
 	{
-		let text = message_preview(message);
+		let text = message_preview(state, message);
 		let text = if is_group && !text.is_empty() {
 			truncate_chars(
 				&format!("{}: {text}", state.message_author_name(message)),
@@ -910,11 +1080,12 @@ pub fn message_json(
 		let from_known = known_names.get(&message.author.id).cloned();
 		from_known.unwrap_or_else(|| state.message_author_name(message).to_owned())
 	};
+	let guild = state.channel(message.channel).and_then(|channel| channel.guild);
 	let text = if message.is_system() {
 		let summary = message.display_text().into_owned();
-		strip_custom_emoji(&summary)
+		render_message_text(state, guild, &summary, &message.mentions)
 	} else {
-		strip_custom_emoji(&message.content)
+		render_message_text(state, guild, &message.content, &message.mentions)
 	};
 	let mentions: Vec<String> = message
 		.mentions
@@ -1130,7 +1301,7 @@ pub fn notify_for_message(
 		return None;
 	}
 	let author = state.message_author_name(message).to_owned();
-	let preview = message_preview(message);
+	let preview = message_preview(state, message);
 	if channel.guild.is_none() && is_direct(channel) {
 		// Full toast text in `title` ("Alex: are you on tonight?") as the mod expects; `text`
 		// carries the trimmed preview for consumers that compose title/text themselves.
@@ -1379,6 +1550,16 @@ mod tests {
 
 		assert!(messages.iter().any(|m| !m["mentions"].as_array().unwrap().is_empty()));
 		assert!(messages.iter().any(|m| !m["reply"].as_str().unwrap().is_empty()));
+		// chat_demo_state's message with mention/channel tags is projected as readable names.
+		assert!(messages.iter().any(|m| {
+			m["text"].as_str().is_some_and(|text| {
+				text.contains("@𝖘𝖓𝖎𝖎𝖝. (synthetic)") && text.contains("#long-form")
+			})
+		}));
+		for message in messages {
+			let text = message["text"].as_str().unwrap_or("");
+			assert!(!text.contains("<@2>") && !text.contains("<#21>"), "raw tag left in {text}");
+		}
 		// chat_demo_state gives role 101 colour 0x68ada4 to several message authors.
 		assert!(
 			messages
@@ -1555,10 +1736,10 @@ mod tests {
 		let mut previews = Previews::new();
 		let mut first = test_support::message(601, Id(22));
 		first.content = "hello".into();
-		previews.observe(&first);
+		previews.observe(&state, &first);
 		let mut older = test_support::message(599, Id(22));
 		older.content = "stale".into();
-		previews.observe(&older);
+		previews.observe(&state, &older);
 		assert_eq!(previews.get(Id(22)).unwrap().text, "hello");
 		assert!(total_unread(&state) > 0, "fixture READY carries unread read-state rows");
 	}
@@ -1624,7 +1805,7 @@ mod tests {
 		// A newer live message wins over the prefetched preview.
 		let mut live = test_support::message(6000, dm);
 		live.content = "live message".into();
-		previews.observe_named(&live, "Robin");
+		previews.observe_named(&state, &live, "Robin");
 		assert_eq!(previews.get(dm).unwrap().text, "live message");
 		assert_eq!(previews.get(dm).unwrap().author, "Robin");
 		assert!(!previews.apply_prefetch(dm, prefetched));
@@ -1924,6 +2105,104 @@ mod tests {
 		// Non-voice rows carry an empty member_details array.
 		let text = rows.iter().find(|row| row["type"] == "text").unwrap();
 		assert_eq!(text["member_details"], json!([]));
+	}
+
+
+	#[test]
+	fn mention_tags_resolve_to_names_in_message_text_and_previews() {
+		let state = test_support::chat_demo_state();
+		let registry = registry();
+		let known = HashMap::new();
+		let mut message = test_support::message(2001, Id(20));
+		let mentioned_user = model::User {
+			id: Id(2),
+			name: "Robin".into(),
+			..message.author.clone()
+		};
+		message.mentions = vec![mentioned_user];
+		message.content = "hey <@2>, ping <@!2>! <@&101> see <#21> and <#999999>; <@&999999> <@999999999999999999> <:wave:1> <a:party:2> @everyone @here a < b > c".into();
+		let row = message_json(&state, &message, &registry, &known);
+		assert_eq!(
+			row["text"],
+			"hey @Robin, ping @Robin! @Synthetic colored role see #long-form and #channel; @role @user :wave: :party: @everyone @here a < b > c"
+		);
+		let text = row["text"].as_str().unwrap();
+		assert!(!text.contains("<@") && !text.contains("<#"));
+		assert!(!text.contains("999999999999999999"));
+		assert_eq!(row["mentions"], json!(["Robin"]));
+
+		// Own user and DM recipients resolve even without a mentions array.
+		assert_eq!(
+			resolve_mentions(&state, Some(Id(10)), "hi <@1>", &[]),
+			"hi @You (synthetic)"
+		);
+		assert_eq!(
+			resolve_mentions(&state, Some(Id(10)), "hi <@2>", &[]),
+			"hi @Robin (synthetic)"
+		);
+		// Unknown ids fall back to readable placeholders; literal text stays intact.
+		assert_eq!(
+			resolve_mentions(
+				&state,
+				Some(Id(10)),
+				"<@123>, <@&456>, <#789>, @everyone, <@!321>!",
+				&[]
+			),
+			"@user, @role, #channel, @everyone, @user!"
+		);
+
+		// Notification previews for DMs and mentions use resolved names too.
+		let mut dm = test_support::message(2003, Id(22));
+		dm.mentions = vec![
+			state.user.clone().unwrap(),
+			model::User {
+				id: dm.author.id,
+				name: "Robin".into(),
+				..dm.author.clone()
+			},
+		];
+		dm.content = "yo <@1> and <@!2>!".into();
+		let notify = notify_for_message(&state, &dm, None, &registry).unwrap();
+		assert_eq!(notify.kind, "dm");
+		assert_eq!(notify.title, "Robin (synthetic): yo @You (synthetic) and @Robin!");
+		assert_eq!(notify.text, "yo @You (synthetic) and @Robin!");
+		assert!(!notify.title.contains("<@"));
+		// DM row preview cache stores the resolved text as well.
+		let mut previews = Previews::new();
+		previews.observe_named(&state, &dm, "Robin (synthetic)");
+		assert_eq!(
+			previews.get(Id(22)).unwrap().text,
+			"yo @You (synthetic) and @Robin!"
+		);
+
+		let mut mention = test_support::message(2005, Id(20));
+		mention.mentions = vec![state.user.clone().unwrap()];
+		mention.content = "<@1> check <#21> and <@!2>!".into();
+		let notify = notify_for_message(&state, &mention, None, &registry).unwrap();
+		assert_eq!(notify.kind, "mention");
+		assert_eq!(
+			notify.title,
+			"Robin (synthetic) mentioned you in #getting-started: @You (synthetic) check #long-form and @Robin (synthetic)!"
+		);
+		assert_eq!(
+			notify.text,
+			"Robin (synthetic) mentioned you: @You (synthetic) check #long-form and @Robin (synthetic)!"
+		);
+		assert!(!notify.title.contains("<@") && !notify.title.contains("<#"));
+	}
+
+	#[test]
+	fn rest_preview_resolves_mention_tags_using_rest_mentions() {
+		let value = json!({
+			"id": "900",
+			"content": "hi <@42> see <#7> and <@&3>! <:wave:1>",
+			"author": {"username": "robin_username"},
+			"mentions": [{"id": "42", "username": "riley", "global_name": "Riley"}],
+			"attachments": []
+		});
+		let preview = preview_from_rest(&value).unwrap();
+		assert_eq!(preview.text, "hi @Riley see #channel and @role! :wave:");
+		assert!(!preview.text.contains("<@") && !preview.text.contains("42"));
 	}
 
 }

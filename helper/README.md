@@ -99,8 +99,13 @@ token is).
 - Snapshots are built on demand for the open view; the controller sends `open` replies and live
   updates (`message`, `messages_more`, `typing`, `call`, `notify`, `unread`, `dms_home`/`guild`
   refresh on unread changes).
-- Messages: raw Discord markdown text, custom emoji `<:name:id>`/`<a:name:id>` → `:name:`, mentions
-  as display names, reply author name resolved from the loaded timeline, attachment placeholders,
+- Messages: raw Discord markdown text, Discord mention tags resolved to readable names in one
+  pass (`<@id>`/`<@!id>` → `@DisplayName` via message mentions, own user, DM recipients, friends,
+  member list or voice roster; `<@&role>` → `@Role` via guild roles; `<#channel>` → `#channel`;
+  unknown ids fall back to `@user`/`@role`/`#channel`; `@everyone`/`@here` untouched), custom emoji
+  `<:name:id>`/`<a:name:id>` → `:name:` (same rendering for message text, notification previews,
+  DM-row previews and REST-prefetched previews), mentions array as display names, reply author
+  name resolved from the loaded timeline, attachment placeholders,
   `own`/`system`/`edited` flags, local `HH:MM` time from the snowflake, and the author's top role
   colour (`State::message_author_color`, `0` when default/unknown). `send` trims text to 2000
   characters (code-point safe) before sending.

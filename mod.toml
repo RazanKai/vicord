@@ -1,5 +1,5 @@
 name = "Vicord"
-version = "0.2.0"
+version = "0.2.1"
 author = "nazar"
 description = "Discord in the in-game phone: DMs, servers, text and background voice calls."
 library = "libvicord.so"

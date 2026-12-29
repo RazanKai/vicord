@@ -115,13 +115,17 @@ a controller, or the real keyboard:
   Friends pill, a server in the rail, your profile (You Bar), or switches back to Messages.
 - **Chat**: typing is active immediately — use the **real keyboard** straight away, or press
   Enter/ACCEPT on the keyboard icon (or Enter on an empty draft) to open **Vicord's on-screen
-  keyboard** (arrows move keys, ACCEPT types the highlighted key, FIRST deletes,
-  SECOND/DONE/BACK closes; Shift toggles capitals; real keyboard works in parallel).
+  keyboard** (top row includes `@`; arrows move keys, ACCEPT types the highlighted key, FIRST
+  deletes, BACK closes; Shift toggles capitals; real keyboard works in parallel).
   **FIRST (X on controller / phone FIRST key)** opens the emoji picker (arrows move, ACCEPT
-  inserts, BACK/SECOND closes). **SECOND (Y on controller / phone SECOND key)** starts a
-  DM/group call (same as the Call button in the top bar). **UP** from the composer enters the
-  message list; UP scrolls older messages and, once at the top, UP again moves to the top bar
-  (Call/Back); UP from there enters the call bar.
+  inserts, BACK/SECOND closes). **SECOND (Y on controller / phone SECOND key)** sends the typed
+  message directly when the draft has text — including while the on-screen keyboard is open (it
+  closes and sends in one press). With an empty draft, Y starts a DM/group call (same as the Call
+  button in the top bar) and does nothing in a server text channel. **UP** from the composer
+  enters the message list; UP scrolls older messages and, once at the top, UP again moves to the
+  top bar (Call/Back); UP from there enters the call bar. Discord mention tags in messages
+  (`<@id>`, `<@!id>`, roles, channels) are shown as readable `@Name` / `@Role` / `#channel` and
+  highlighted as mentions.
 - **Guild**: channels are focusable (categories are skipped); ACCEPT opens a `#` text channel or
   joins a voice channel; BACK returns to Messages.
 - **Call bar** (while ringing out, connecting, connected, or in a server voice channel): focus it
@@ -169,9 +173,11 @@ While you play, Vicord shows notifications in **the game's own bottom-right phon
 pill** (the same native incoming-message style the title uses for phone texts) with a notification
 chime:
 
-- **DM / group DM message**: `Alex: are you on tonight?` — shows the sender's avatar; while the
-  notification is live and the phone is away, pressing **Up** (keyboard, D-pad or the game's
-  prompt) dismisses it and opens Vicord at that conversation
+- **DM / group DM message**: `Alex: are you on tonight?` — shows the sender's avatar (the
+  notification waits briefly for the avatar image to arrive; if it still cannot be registered
+  Vicord logs a `native notification picture:` line in `vicord.log` and uses the default icon);
+  while the notification is live and the phone is away, pressing **Up** (keyboard, D-pad or the
+  game's prompt) dismisses it and opens Vicord at that conversation
 - **Server @mention**: `Alex mentioned you in #general: @you …` (ordinary server messages do not
   notify) — same sender avatar and **Up**-to-open behaviour
 - **Incoming 1-to-1 call**: rings on the game's own incoming-call screen with its ringtone (native

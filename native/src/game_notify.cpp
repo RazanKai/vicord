@@ -29,6 +29,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -114,6 +115,9 @@ std::atomic<bool> g_verify_warned{false};
 std::atomic<bool> g_fault_warned{false};
 std::atomic<bool> g_pool_warned{false};
 std::atomic<bool> g_picture_warned{false};
+std::atomic<bool> g_avatar_image_logged{false};
+std::atomic<bool> g_picture_registered_logged{false};
+std::atomic<bool> g_avatar_timeout_warned{false};
 
 // The avatar picture key handed to GameFeedBackend::append for the notification being
 // published (FeedBackend::append's public signature is hashes-only).
@@ -266,6 +270,8 @@ constexpr uint32_t kPictureReleaseTextureRva = 0x4FB0380u;
 constexpr std::size_t kMaxStoredImages = 32;
 constexpr std::size_t kMaxImageStoreBytes = 4u * 1024u * 1024u;
 constexpr std::size_t kMaxRegisteredPictures = 64;
+// How long a notification waits for its avatar image before publishing with the stock icon.
+constexpr uint64_t kAvatarGraceMs = 1500u;
 
 const SymbolSpec kPictureSymbols[] = {
     {"picture.create_texture", kPictureCreateTextureRva,
@@ -376,12 +382,12 @@ public:
         clock_ = 0;
     }
 
-    void set(uint32_t image_id, uint16_t width, uint16_t height,
+    bool set(uint32_t image_id, uint16_t width, uint16_t height,
              const std::vector<uint8_t>& rgba) {
         if (image_id == 0u || width == 0u || height == 0u || width > 4096u || height > 4096u)
-            return;
+            return false;
         const std::size_t expected = static_cast<std::size_t>(width) * height * 4u;
-        if (rgba.size() != expected || expected > kMaxImageStoreBytes) return;
+        if (rgba.size() != expected || expected > kMaxImageStoreBytes) return false;
         try {
             auto data = std::make_shared<ImageData>();
             data->id = image_id;
@@ -409,7 +415,9 @@ public:
             data->last_used = ++clock_;
             images_.push_back(data);
             bytes_ += expected;
+            return true;
         } catch (...) {
+            return false;
         }
     }
 
@@ -430,6 +438,8 @@ private:
     std::size_t bytes_ = 0;
     uint64_t clock_ = 0;
 };
+
+enum class PictureResolveResult { ok, image_missing, failed };
 
 class PictureRegistry {
 public:
@@ -457,40 +467,40 @@ public:
     }
 
     // Title script thread: resolves/registers the game picture for an avatar image id.
-    bool resolve(uint32_t image_id, const pengvin_host_api_t* host, ImageStore& images,
-                 uint64_t& out_key) {
+    PictureResolveResult resolve(uint32_t image_id, const pengvin_host_api_t* host,
+                                 ImageStore& images, uint64_t& out_key) {
         out_key = 0;
-        if (image_id == 0u) return false;
+        if (image_id == 0u) return PictureResolveResult::failed;
         std::lock_guard<std::mutex> lock(mu_);
         const auto it = entries_.find(image_id);
         if (it != entries_.end()) {
             if (it->second.key != 0u) {
                 out_key = it->second.key;
-                return true;
+                return PictureResolveResult::ok;
             }
-            return false;
+            return PictureResolveResult::failed;
         }
-        if (disabled_ || failed_.count(image_id) != 0u) return false;
+        if (disabled_ || failed_.count(image_id) != 0u) return PictureResolveResult::failed;
 
         const auto image = images.get(image_id);
-        if (!image || image->rgba.empty()) return false;
-        if (!verify_locked(host)) return false;
+        if (!image || image->rgba.empty()) return PictureResolveResult::image_missing;
+        if (!verify_locked(host)) return PictureResolveResult::failed;
 
         if (entries_.size() + failed_.size() >= kMaxRegisteredPictures) {
             failed_.insert(image_id);
             report_locked(host_, "the picture cache is full");
-            return false;
+            return PictureResolveResult::failed;
         }
         std::string name;
         try {
             name = "vicord_av_" + std::to_string(image_id);
         } catch (...) {
-            return false;
+            return PictureResolveResult::failed;
         }
         const uint64_t key = picture_key_for_name(name);
         if (key == 0u) {
             failed_.insert(image_id);
-            return false;
+            return PictureResolveResult::failed;
         }
         Entry entry{};
         entry.image_id = image_id;
@@ -500,17 +510,26 @@ public:
         // insert_txd_pixels.
         if (!take_hud_lock_locked(true)) {
             failed_.insert(image_id);
-            return false;
+            return PictureResolveResult::failed;
         }
         const bool inserted = insert_locked(host_, name, key, entry.texture_hash, *image, entry);
         const bool unlocked = take_hud_lock_locked(false);
         if (!inserted || !unlocked) {
             failed_.insert(image_id);
-            return false;
+            return PictureResolveResult::failed;
         }
         entries_[image_id] = entry;
         out_key = key;
-        return true;
+        try {
+            char line[160];
+            std::snprintf(
+                line, sizeof(line),
+                "native notification picture: avatar picture registered (key 0x%016llX)",
+                static_cast<unsigned long long>(key));
+            log_once_cstr(g_picture_registered_logged, host, PENGVIN_LOG_INFO, line);
+        } catch (...) {
+        }
+        return PictureResolveResult::ok;
     }
 
     // Best-effort release of inserted pictures on shutdown.
@@ -1559,6 +1578,8 @@ struct RuntimeItem {
     uint32_t body_hash = 0;
     uint32_t avatar_image_id = 0;
     uint64_t expires_ms = 0;
+    uint64_t duration_ms = 0;
+    uint64_t grace_deadline_ms = 0;
     uint64_t picture_key = 0;
     uint8_t kind = 0;
     bool published = false;
@@ -1677,7 +1698,8 @@ public:
         try {
             std::lock_guard<std::mutex> lock(mu_);
             if (stopped_ || !available_ || !backend_) return false;
-            const uint64_t expires = now_ms() + static_cast<uint64_t>(duration_ms);
+            const uint64_t now = now_ms();
+            const uint64_t expires = now + static_cast<uint64_t>(duration_ms);
             std::string channel_copy =
                 channel.size() > 128u ? channel.substr(0, 128u) : channel;
             for (auto& item : items_) {
@@ -1685,6 +1707,8 @@ public:
                 if (item.kind == static_cast<uint8_t>(kind) &&
                     item.header_hash == header_hash && item.body_hash == body_hash &&
                     item.channel == channel_copy && item.avatar_image_id == avatar_image_id) {
+                    if (static_cast<uint64_t>(duration_ms) > item.duration_ms)
+                        item.duration_ms = duration_ms;
                     if (expires > item.expires_ms) item.expires_ms = expires;
                     return true;
                 }
@@ -1696,10 +1720,13 @@ public:
                 if (next_uid_ == 0u) next_uid_ = kUidFirst;
                 item.header_hash = header_hash;
                 item.body_hash = body_hash;
+                item.duration_ms = duration_ms;
                 item.expires_ms = expires;
+                item.grace_deadline_ms = now + kAvatarGraceMs;
                 item.kind = static_cast<uint8_t>(kind);
                 item.channel = std::move(channel_copy);
                 item.avatar_image_id = avatar_image_id;
+                item.picture_resolved = (avatar_image_id == 0u);
                 return true;
             }
             return false;
@@ -1712,15 +1739,31 @@ public:
                           ImageStore& images) {
         std::lock_guard<std::mutex> lock(mu_);
         if (stopped_) return;
+        const uint64_t now = now_ms();
         for (auto& item : items_) {
             if (item.uid == 0 || item.avatar_image_id == 0 || item.picture_resolved) continue;
             uint64_t key = 0;
-            if (pictures.resolve(item.avatar_image_id, host, images, key)) {
+            const PictureResolveResult result =
+                pictures.resolve(item.avatar_image_id, host, images, key);
+            if (result == PictureResolveResult::ok) {
                 item.picture_key = key;
-            } else {
+                item.picture_resolved = true;
+                item.expires_ms = now + item.duration_ms;
+            } else if (result == PictureResolveResult::failed) {
+                // Registry/vtable/creation failure already logged once via g_picture_warned.
                 item.picture_key = 0;  // build() falls back to the stock picture key
+                item.picture_resolved = true;
+                item.expires_ms = now + item.duration_ms;
+            } else if (now >= item.grace_deadline_ms) {
+                // The image never arrived within the grace window: publish with the default.
+                item.picture_key = 0;
+                item.picture_resolved = true;
+                item.expires_ms = now + item.duration_ms;
+                log_once_cstr(g_avatar_timeout_warned, host, PENGVIN_LOG_WARN,
+                              "native notification picture: avatar picture not available after "
+                              "wait; using default picture");
             }
-            item.picture_resolved = true;
+            // else: image not stored yet -> stay pending and retry on the next tick.
         }
     }
 
@@ -1761,6 +1804,10 @@ public:
         g_append_picture_key.store(0u, std::memory_order_release);
         for (auto& item : items_) {
             if (item.uid == 0) continue;
+            // A pending item waiting for its avatar image must not expire yet and must not
+            // publish with the stock icon while the grace window is open.
+            if (!item.published && item.avatar_image_id != 0u && !item.picture_resolved)
+                continue;
             const bool retiring = now >= item.expires_ms;
             if (retiring && !item.published) {
                 backend_->on_unpublished_expiry();
@@ -1774,6 +1821,7 @@ public:
                     g_append_picture_key.store(item.picture_key, std::memory_order_release);
                     if (backend_->append(item.uid, item.kind, item.header_hash, item.body_hash)) {
                         item.published = true;
+                        item.expires_ms = now + item.duration_ms;
                     } else {
                         item = RuntimeItem{};
                     }
@@ -2285,6 +2333,9 @@ bool game_notify_init(const pengvin_host_api_t* host) {
     g_fault_warned.store(false, std::memory_order_release);
     g_pool_warned.store(false, std::memory_order_release);
     g_picture_warned.store(false, std::memory_order_release);
+    g_avatar_image_logged.store(false, std::memory_order_release);
+    g_picture_registered_logged.store(false, std::memory_order_release);
+    g_avatar_timeout_warned.store(false, std::memory_order_release);
     g_prompt_warned.store(false, std::memory_order_release);
     g_prompt_disabled.store(false, std::memory_order_release);
     g_prompt_created.store(false, std::memory_order_release);
@@ -2339,10 +2390,22 @@ bool game_notify_push(int kind, const std::string& header, const std::string& bo
 
 void game_notify_set_image(uint32_t image_id, uint16_t width, uint16_t height,
                            const std::vector<uint8_t>& rgba) {
+    using namespace game_notify;
+    bool stored = false;
     try {
-        game_notify::g_images.set(image_id, width, height, rgba);
+        stored = g_images.set(image_id, width, height, rgba);
     } catch (...) {
+        stored = false;
     }
+    if (!stored) return;
+    // Wake the next tick so a notification waiting for this image publishes promptly.
+    g_tick_needed.store(1u, std::memory_order_release);
+    const pengvin_host_api_t* const host = g_host.load(std::memory_order_acquire);
+    if (!host) return;
+    char line[96];
+    std::snprintf(line, sizeof(line), "native notification picture: avatar image stored %ux%u",
+                  static_cast<unsigned>(width), static_cast<unsigned>(height));
+    log_once_cstr(g_avatar_image_logged, host, PENGVIN_LOG_INFO, line);
 }
 
 bool game_notify_has_message() { return game_notify::g_runtime.has_message(); }

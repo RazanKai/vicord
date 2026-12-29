@@ -6,11 +6,15 @@
 //
 // Shortcut contract documented here (see also ui.cpp header):
 //   Chat: typing is active immediately. Enter = send (non-empty draft) / toggle keyboard (empty).
-//         FIRST = emoji picker. SECOND = start call in DM/group. Esc = close overlay / back.
-//         Backspace/Delete delete a codepoint. Tab cycles focus.
+//         FIRST = emoji picker. SECOND (Y) = send the draft directly when it has text (closing
+//         the OSK if open); with an empty draft it starts a DM/group call (ignored in a server
+//         text channel). Esc = close overlay / back. Backspace/Delete delete a codepoint. Tab
+//         cycles focus.
 //         Composer: + | input | keyboard | emoji | send with LEFT/RIGHT; UP = messages (scroll,
 //         history at top, then top bar), UP again from top bar = call bar; DOWN returns.
-//   OSK:  arrows move, ACCEPT types, FIRST deletes, SECOND/DONE/BACK closes.
+//   OSK:  arrows move, ACCEPT types, FIRST deletes, DONE/BACK closes; SECOND sends a non-empty
+//         chat draft and closes the keyboard (empty draft / sign-in: just closes). The number
+//         row includes the @ key ("1234567890@").
 //   Picker: arrows move, ACCEPT inserts, BACK/SECOND closes.
 //   Incoming card: LEFT/RIGHT + ACCEPT, FIRST = Answer, SECOND = Decline.
 //   Call bar: UP from the top of a screen focuses it, LEFT/RIGHT picks mute/hang-up, ACCEPT
@@ -371,11 +375,17 @@ static void test_send_typing_and_keys(const std::string& mod_dir) {
     r.press(PRESS_ACCEPT);  // q
     r.press(PRESS_RIGHT);
     r.press(PRESS_ACCEPT);  // w
-    r.press(PRESS_FIRST);   // delete w
-    r.press(PRESS_SECOND);  // close OSK
+    r.press(PRESS_FIRST);   // delete w -> draft "q"
+    // With draft text, SECOND (Y) sends directly and closes the keyboard in one press.
     r.clear();
-    r.press(PRESS_ACCEPT);  // ACCEPT on input with text sends
+    r.press(PRESS_SECOND);
     CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"c1\",\"text\":\"q\"}");
+    CHECK(r.count("send") == 1);
+    // ACCEPT on the now-empty input opens the keyboard again without sending; SECOND with an
+    // empty draft just closes it.
+    r.press(PRESS_ACCEPT);
+    r.press(PRESS_SECOND);
+    CHECK(r.count("send") == 1);
 
     // Whitespace-only draft is treated as empty (opens keyboard, sends nothing).
     r.clear();
@@ -829,6 +839,172 @@ static void test_chat_leave_and_app_lifecycle(const std::string& mod_dir) {
     }
 }
 
+static void test_osk_at_and_y_send(const std::string& mod_dir) {
+    // OSK '@' key: it exists at row 0, col 10 ("1234567890@") and inserts '@' into the draft.
+    {
+        Rig r;
+        CHECK(r.init(mod_dir));
+        status_online(r);
+        r.ev(kDmsHome2);
+        open_c1(r);
+        r.clear();
+        r.press(PRESS_ACCEPT);  // empty draft -> open OSK (row 1 col 0 = q)
+        r.press(PRESS_UP);      // row 0 col 0 = '1'
+        for (int i = 0; i < 10; ++i) r.press(PRESS_RIGHT);  // row 0 col 10 = '@'
+        r.press(PRESS_ACCEPT);
+        r.press(PRESS_BACK);    // closes OSK, never sends
+        CHECK(r.count("send") == 0);
+        r.press(PRESS_ACCEPT);  // draft "@" is non-empty -> send
+        CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"c1\",\"text\":\"@\"}");
+        CHECK(r.count("send") == 1);
+    }
+    // Shift/caps unaffected for letters: shifted letter is uppercase (shift resets); '@' and the
+    // following letter are not shifted; Y sends the mixed draft directly.
+    {
+        Rig r;
+        CHECK(r.init(mod_dir));
+        status_online(r);
+        r.ev(kDmsHome2);
+        open_c1(r);
+        r.clear();
+        r.press(PRESS_ACCEPT);  // OSK opens at row 1 col 0 ('q')
+        r.press(PRESS_DOWN);    // row 2 col 0 ('a')
+        r.press(PRESS_DOWN);    // row 3 col 0 (Shift)
+        r.press(PRESS_ACCEPT);  // shift on
+        r.press(PRESS_RIGHT);   // row 3 col 1 ('z')
+        r.press(PRESS_ACCEPT);  // 'Z' (shift resets)
+        r.press(PRESS_UP);      // row 2 col 1 ('s')
+        r.press(PRESS_UP);      // row 1 col 1 ('w')
+        r.press(PRESS_UP);      // row 0 col 1 ('2')
+        for (int i = 0; i < 9; ++i) r.press(PRESS_RIGHT);  // row 0 col 10 ('@')
+        r.press(PRESS_ACCEPT);  // '@'
+        r.press(PRESS_DOWN);    // row 1 col 10 clamps to col 9 ('p')
+        r.press(PRESS_ACCEPT);  // lowercase 'p' (shift already reset)
+        CHECK(r.count("send") == 0);
+        r.press(PRESS_SECOND);  // Y sends directly + closes OSK
+        CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"c1\",\"text\":\"Z@p\"}");
+        CHECK(r.count("send") == 1);
+        CHECK(r.count("call_start") == 0);
+    }
+    // '@' key also works on the sign-in token field's on-screen keyboard; SECOND there just
+    // closes the keyboard (never sends a token).
+    {
+        Rig s;
+        CHECK(s.init(mod_dir));
+        s.ev(R"({"t":"status","state":"signed_out","reason":""})");
+        s.press(PRESS_DOWN);    // token field
+        s.press(PRESS_ACCEPT);  // open OSK
+        s.press(PRESS_UP);      // row 0 col 0
+        for (int i = 0; i < 10; ++i) s.press(PRESS_RIGHT);
+        s.press(PRESS_ACCEPT);  // '@'
+        s.press(PRESS_SECOND);  // closes OSK, does not submit
+        CHECK(s.count("token_set") == 0);
+        s.ui.on_text("x");
+        s.key(0x0D);  // Enter submits the token
+        CHECK(s.last("token_set") == "{\"t\":\"token_set\",\"token\":\"@x\"}");
+    }
+    // Y with OSK open and draft text: one send command, draft cleared, OSK closed, no call.
+    {
+        Rig r;
+        CHECK(r.init(mod_dir));
+        status_online(r);
+        r.ev(kDmsHome2);
+        open_c1(r);
+        r.clear();
+        r.press(PRESS_ACCEPT);     // open OSK on the empty draft
+        r.ui.on_text("hi @Alex");  // real typing while the OSK is open
+        r.press(PRESS_SECOND);     // Y sends directly
+        CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"c1\",\"text\":\"hi @Alex\"}");
+        CHECK(r.count("send") == 1);
+        CHECK(r.count("call_start") == 0);
+        // OSK is closed and the draft is empty: ACCEPT on the input opens the keyboard (no send),
+        // and Y with the empty draft closes it without sending or calling.
+        r.clear();
+        r.press(PRESS_ACCEPT);
+        CHECK(r.count("send") == 0);
+        r.press(PRESS_SECOND);
+        CHECK(r.count("send") == 0);
+        CHECK(r.count("call_start") == 0);
+    }
+    // Y with a draft typed on the real keyboard (OSK closed) sends directly, no call; a second
+    // Y with the now-empty draft starts the DM call as before.
+    {
+        Rig r;
+        CHECK(r.init(mod_dir));
+        status_online(r);
+        r.ev(kDmsHome2);
+        open_c1(r);
+        r.clear();
+        r.ui.on_text("direct send");
+        r.press(PRESS_SECOND);
+        CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"c1\",\"text\":\"direct send\"}");
+        CHECK(r.count("send") == 1);
+        CHECK(r.count("call_start") == 0);
+        r.press(PRESS_SECOND);  // draft is now empty -> DM call shortcut
+        CHECK(r.last("call_start") == "{\"t\":\"call_start\",\"channel\":\"c1\"}");
+    }
+    // BACK with OSK open + draft closes the keyboard without sending and keeps the draft.
+    {
+        Rig r;
+        CHECK(r.init(mod_dir));
+        status_online(r);
+        r.ev(kDmsHome2);
+        open_c1(r);
+        r.clear();
+        r.press(PRESS_ACCEPT);  // OSK
+        r.ui.on_text("keep this draft");
+        r.press(PRESS_BACK);
+        CHECK(r.count("send") == 0);
+        r.press(PRESS_ACCEPT);  // OSK closed, draft non-empty -> ACCEPT sends it
+        CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"c1\",\"text\":\"keep this draft\"}");
+    }
+    // Server text channel: empty-draft Y does nothing (no send, no call_start); with draft text
+    // Y sends the message directly.
+    {
+        Rig r;
+        CHECK(r.init(mod_dir));
+        status_online(r);
+        r.ev(kDmsHome2);
+        r.press(PRESS_LEFT);
+        r.press(PRESS_DOWN);
+        r.press(PRESS_ACCEPT);
+        r.ev(kGuildG1);
+        r.press(PRESS_ACCEPT);  // general (text, can_call false)
+        r.ev(R"({"t":"channel","kind":"text","id":"ch1","title":"#general","subtitle":"Vice City","icon":0,"color":0,"voice_members":[],"can_call":false,"has_more":false,"unread":0,"typing":[],"messages":[]})");
+        r.clear();
+        r.press(PRESS_SECOND);  // empty draft -> nothing
+        CHECK(r.sent.empty());
+        r.ui.on_text("in general");
+        r.press(PRESS_SECOND);  // draft -> send directly
+        CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"ch1\",\"text\":\"in general\"}");
+        CHECK(r.count("call_start") == 0);
+        r.clear();
+        r.press(PRESS_SECOND);  // empty again -> nothing
+        CHECK(r.sent.empty());
+    }
+    // ACCEPT on Send and FIRST emoji picker still work as before.
+    {
+        Rig r;
+        CHECK(r.init(mod_dir));
+        status_online(r);
+        r.ev(kDmsHome2);
+        open_c1(r);
+        r.clear();
+        r.ui.on_text("via send button");
+        r.key(0x09);  // Input -> Kbd
+        r.key(0x09);  // Kbd -> Emoji
+        r.key(0x09);  // Emoji -> Send
+        r.press(PRESS_ACCEPT);
+        CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"c1\",\"text\":\"via send button\"}");
+        r.press(PRESS_FIRST);   // emoji picker still opens
+        r.press(PRESS_SECOND);  // closes the picker without sending or calling
+        CHECK(r.count("call_start") == 0);
+        r.press(PRESS_ACCEPT);  // empty draft -> opens OSK (picker closed)
+        r.press(PRESS_BACK);    // closes OSK
+        CHECK(r.count("send") == 1);
+    }
+}
+
 static void test_long_word_and_url_wrapping(const std::string& mod_dir) {
     const float kMaxW = 426.0f;  // chat text column width (CHAT_TEXT_W)
     auto concat_rows = [](const std::vector<std::vector<std::string>>& rows) {
@@ -1130,6 +1306,7 @@ int main(int argc, char** argv) {
     test_mark_read_history_and_messages(mod_dir);
     test_profile_status_flash_and_misc(mod_dir);
     test_chat_leave_and_app_lifecycle(mod_dir);
+    test_osk_at_and_y_send(mod_dir);
     test_long_word_and_url_wrapping(mod_dir);
     test_voice_member_avatars_and_badge(mod_dir);
     test_open_conversation_public_api(mod_dir);

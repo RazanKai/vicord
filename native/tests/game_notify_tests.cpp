@@ -2387,16 +2387,21 @@ void test_avatar_picture_registration() {
     CHECK(game.register_dict_calls == 1);
     CHECK(fake.run_guarded_calls == 1);
 
-    // Unknown avatar image -> stock picture, no game calls.
+    // Unknown avatar image -> waits for grace, then publishes with the stock picture.
+    const uint64_t unknown_start = g_now;
     CHECK(game_notify_push(kKindSms, "Alex", "unknown", 4000, std::string(), 77u));
+    game_notify_tick(false);
+    CHECK(game.list_count() == 2);
+    CHECK(fake.warnings == 0);
+    g_now = unknown_start + 1500;
     game_notify_tick(false);
     CHECK(game.list_count() == 3);
     CHECK(feed_picture(game, fake, 2) == kDefaultPictureKey);
     CHECK(g_create_tex.calls == 1);
     CHECK(game.key_exists_calls == 1);
-    CHECK(fake.warnings == 0);
+    CHECK(fake.warnings == 1);
 
-    // Avatar 0 -> stock picture.
+    // Avatar 0 -> stock picture immediately.
     CHECK(game_notify_push(kKindSms, "Alex", "no avatar", 4000, std::string(), 0u));
     game_notify_tick(false);
     CHECK(game.list_count() == 4);
@@ -2415,7 +2420,7 @@ void test_avatar_picture_registration() {
     CHECK(g_create_tex.calls == 1);
     CHECK(game.allocate_calls == 1);
     CHECK(game.register_dict_calls == 1);
-    CHECK(fake.warnings == 0);
+    CHECK(fake.warnings == 1);
 
     // Shutdown releases the inserted picture (slot_holders/remove_slot/dict dtor).
     game_notify_shutdown();
@@ -2713,13 +2718,17 @@ void test_avatar_picture_fallbacks_and_lru() {
         for (uint32_t id = 1000; id <= 1032; ++id) {
             game_notify_set_image(id, 2, 2, small);
         }
-        CHECK(game_notify_push(kKindSms, "A", "evicted", 4000, std::string(), 1000u));
+        CHECK(game_notify_push(kKindSms, "A", "evicted", 30000, std::string(), 1000u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);  // evicted image: wait for grace
+        g_now += 1500;
         game_notify_tick(false);
         CHECK(game.list_count() == 1);
         CHECK(feed_picture(game, fake, 0) == kDefaultPictureKey);
         CHECK(g_create_tex.calls == 0);
+        CHECK(fake.warnings == 1);
 
-        CHECK(game_notify_push(kKindSms, "A", "kept", 4000, std::string(), 1032u));
+        CHECK(game_notify_push(kKindSms, "A", "kept", 30000, std::string(), 1032u));
         game_notify_tick(false);
         CHECK(game.list_count() == 2);
         CHECK(feed_picture(game, fake, 1) == picture_key_for_name("vicord_av_1032"));
@@ -2728,12 +2737,15 @@ void test_avatar_picture_fallbacks_and_lru() {
         const std::vector<uint8_t> big(1024u * 1024u * 4u, 7);
         game_notify_set_image(2000, 1024, 1024, big);
         game_notify_set_image(2001, 2, 2, small);
-        CHECK(game_notify_push(kKindSms, "B", "big evicted", 4000, std::string(), 2000u));
+        CHECK(game_notify_push(kKindSms, "B", "big evicted", 30000, std::string(), 2000u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 2);
+        g_now += 1500;
         game_notify_tick(false);
         CHECK(game.list_count() == 3);
         CHECK(feed_picture(game, fake, 2) == kDefaultPictureKey);
         CHECK(g_create_tex.calls == 1);
-        CHECK(game_notify_push(kKindSms, "C", "small kept", 4000, std::string(), 2001u));
+        CHECK(game_notify_push(kKindSms, "C", "small kept", 30000, std::string(), 2001u));
         game_notify_tick(false);
         CHECK(game.list_count() == 4);
         CHECK(feed_picture(game, fake, 3) == picture_key_for_name("vicord_av_2001"));
@@ -2743,21 +2755,275 @@ void test_avatar_picture_fallbacks_and_lru() {
         game_notify_set_image(2002, 2048, 2048, huge);
         game_notify_set_image(2003, 2, 2, std::vector<uint8_t>(15, 1));
         game_notify_set_image(2004, 5000, 1, std::vector<uint8_t>(5000u * 4u, 1));
-        CHECK(game_notify_push(kKindSms, "D", "oversize", 4000, std::string(), 2002u));
+        CHECK(game_notify_push(kKindSms, "D", "oversize", 30000, std::string(), 2002u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 4);
+        g_now += 1500;
         game_notify_tick(false);
         CHECK(game.list_count() == 5);
         CHECK(feed_picture(game, fake, 4) == kDefaultPictureKey);
-        CHECK(game_notify_push(kKindSms, "E", "badsize", 4000, std::string(), 2003u));
+        CHECK(game_notify_push(kKindSms, "E", "badsize", 30000, std::string(), 2003u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 5);
+        g_now += 1500;
         game_notify_tick(false);
         CHECK(game.list_count() == 6);
         CHECK(feed_picture(game, fake, 5) == kDefaultPictureKey);
-        CHECK(game_notify_push(kKindSms, "F", "wide", 4000, std::string(), 2004u));
+        CHECK(game_notify_push(kKindSms, "F", "wide", 30000, std::string(), 2004u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 6);
+        g_now += 1500;
         game_notify_tick(false);
         CHECK(game.list_count() == 7);
         CHECK(feed_picture(game, fake, 6) == kDefaultPictureKey);
         CHECK(g_create_tex.calls == 2);
+        CHECK(fake.warnings == 1);  // timeout warning logged once
+
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+}
+
+int count_substr(const std::string& haystack, const std::string& needle) {
+    if (needle.empty()) return 0;
+    int count = 0;
+    size_t pos = 0;
+    while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
+void test_avatar_publish_grace_and_diagnostics() {
+    using namespace game_notify;
+    constexpr uint64_t kGrace = 1500u;
+
+    // --- (a) image arrives 200 ms later: pending until then, publishes with key ---------
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 1400000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+
+        CHECK(game_notify_push(kKindSms, "Alex", "hello", 1000, std::string(), 77u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);  // image not stored yet: stays pending
+        CHECK(g_create_tex.calls == 0);
+        CHECK(game.key_exists_calls == 0);
         CHECK(fake.warnings == 0);
 
+        g_now += 100;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
+
+        g_now += 100;  // t = enqueue + 200
+        game_notify_set_image(77, 2, 2, make_rgba(2, 2));
+        CHECK(count_substr(fake.logs, "avatar image stored 2x2") == 1);
+        game_notify_tick(false);
+        const uint64_t publish_time = g_now;
+        CHECK(game.list_count() == 1);
+        const uint64_t key77 = picture_key_for_name("vicord_av_77");
+        CHECK(feed_picture(game, fake, 0) == key77);
+        CHECK(g_create_tex.calls == 1);
+        CHECK(fake.warnings == 0);
+        CHECK(fake.log_lines == 2);  // two INFO diagnostics, no warnings
+        CHECK(fake.logs.find("native notification picture: avatar image stored 2x2") !=
+              std::string::npos);
+        CHECK(fake.logs.find(
+                  "native notification picture: avatar picture registered (key 0x") !=
+              std::string::npos);
+        char key_buf[32];
+        std::snprintf(key_buf, sizeof(key_buf), "%016llX",
+                      static_cast<unsigned long long>(key77));
+        CHECK(fake.logs.find(key_buf) != std::string::npos);
+
+        // Expiry starts at publish (t + duration 1000), not at enqueue.
+        g_now = publish_time + 999;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        g_now = publish_time + 1000;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
+
+        // INFO diagnostics are one-time: a second image and registration do not log again.
+        g_now = publish_time + 5000;
+        game_notify_set_image(78, 2, 2, make_rgba(2, 2, 4));
+        CHECK(count_substr(fake.logs, "avatar image stored") == 1);
+        CHECK(game_notify_push(kKindSms, "Sam", "second", 2000, std::string(), 77u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == key77);
+        CHECK(game_notify_push(kKindSms, "Sam", "third", 2000, std::string(), 78u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 2);
+        CHECK(feed_picture(game, fake, 1) == picture_key_for_name("vicord_av_78"));
+        CHECK(count_substr(fake.logs, "avatar image stored") == 1);
+        CHECK(count_substr(fake.logs, "avatar picture registered") == 1);
+        CHECK(fake.warnings == 0);
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- (b) image never arrives: pending until grace, then stock picture + 1 warning ---
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 1500000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+
+        CHECK(game_notify_push(kKindSms, "Alex", "waiting", 1000, std::string(), 88u));
+        const uint64_t enqueue_time = g_now;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
+        CHECK(fake.warnings == 0);
+
+        // Ticks keep running while waiting (tick_needed stays true; no set_image wake).
+        g_now = enqueue_time + 1000;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
+        g_now = enqueue_time + kGrace - 1;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
+        CHECK(fake.warnings == 0);
+
+        g_now = enqueue_time + kGrace;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == kDefaultPictureKey);
+        CHECK(g_create_tex.calls == 0);
+        CHECK(game.key_exists_calls == 0);
+        CHECK(fake.warnings == 1);
+        CHECK(fake.logs.find("avatar picture not available after wait; using default picture") !=
+              std::string::npos);
+
+        // Expiry starts at publish (grace deadline + duration 1000).
+        const uint64_t publish_time = g_now;
+        g_now = publish_time + 999;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        g_now = publish_time + 1000;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
+
+        // A second timed-out image logs no second timeout warning.
+        g_now = publish_time + 5000;
+        CHECK(game_notify_push(kKindSms, "Sam", "waiting2", 1000, std::string(), 89u));
+        const uint64_t second_enqueue = g_now;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
+        g_now = second_enqueue + kGrace;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == kDefaultPictureKey);
+        CHECK(fake.warnings == 1);
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- (c) avatar id 0 publishes immediately -----------------------------------------
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 1700000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        CHECK(game_notify_push(kKindSms, "Alex", "plain", 1000, std::string(), 0u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == kDefaultPictureKey);
+        CHECK(fake.warnings == 0);
+        CHECK(g_create_tex.calls == 0);
+        g_now += 999;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        g_now += 1;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- (d) waiting longer than duration does not expire; expiry starts at publish ----
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 1800000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+
+        CHECK(game_notify_push(kKindSms, "Alex", "slow image", 1000, std::string(), 90u));
+        const uint64_t enqueue_time = g_now;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
+        g_now = enqueue_time + 1200;  // past duration 1000, still before grace 1500
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);  // must not expire while waiting for the avatar
+        CHECK(fake.warnings == 0);
+
+        game_notify_set_image(90, 2, 2, make_rgba(2, 2));
+        game_notify_tick(false);
+        const uint64_t publish_time = g_now;
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == picture_key_for_name("vicord_av_90"));
+        CHECK(fake.warnings == 0);
+
+        g_now = publish_time + 999;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        g_now = publish_time + 1000;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
         game_notify_shutdown();
         g_fake_host = nullptr;
         set_clock_for_tests(nullptr);
@@ -2786,6 +3052,7 @@ int main() {
     test_message_activation_and_prompt();
     test_avatar_picture_registration();
     test_avatar_picture_fallbacks_and_lru();
+    test_avatar_publish_grace_and_diagnostics();
 
     std::printf("game_notify_tests: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

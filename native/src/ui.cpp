@@ -28,11 +28,15 @@
 //   Chat:       typing is active immediately (wants_text). Enter sends when the draft has text,
 //               otherwise toggles the on-screen keyboard. Backspace/Delete delete a codepoint.
 //               Tab cycles focus. Esc closes the keyboard/picker or goes back to the list.
-//               FIRST (X) opens the emoji picker. SECOND (Y) starts a DM/group call (can_call).
+//               FIRST (X) opens the emoji picker. SECOND (Y) sends the draft immediately when
+//               it has text (closing the on-screen keyboard if open); with an empty draft it
+//               starts a DM/group call (can_call) and does nothing in a server text channel.
 //               Arrows move through the chat bar [ + | input | keyboard | emoji | send ] and the
 //               top bar [ back | call ]; UP enters the message list (scroll + history at top),
 //               UP again reaches the top bar / call bar.
-//   OSK:        arrows move keys, ACCEPT types, FIRST deletes, SECOND / DONE / BACK closes.
+//   OSK:        arrows move keys, ACCEPT types, FIRST deletes, DONE / BACK closes. SECOND in a
+//               chat with draft text sends it directly and closes the keyboard; otherwise SECOND
+//               closes the keyboard. The number row includes the @ key ("1234567890@").
 //               Real keyboard typing works in parallel.
 //   Emoji:      arrows move, ACCEPT inserts into the draft, BACK (or SECOND) closes.
 //   Calls:      call bar focus via UP from the top of a screen; LEFT/RIGHT picks mute/hang-up,
@@ -891,7 +895,7 @@ std::vector<std::vector<OskKey>> build_osk_rows() {
         }
         rows.push_back(std::move(row));
     };
-    normal_row("1234567890");
+    normal_row("1234567890@");  // 11 keys, sized to fit; '@' for @mentions
     normal_row("qwertyuiop");
     // Row 2: a..l inset/centered (9 keys).
     {
@@ -2277,7 +2281,21 @@ struct Ui::Impl {
                 std::string& f = active_field();
                 pop_last_codepoint(f);
                 dirty_ = true;
-            } else if (press == PRESS_SECOND || press == PRESS_BACK) {
+            } else if (press == PRESS_SECOND) {
+                // Y with the keyboard open in a chat: send the draft directly (one press); with
+                // an empty draft (or on sign-in) it just closes the keyboard like DONE.
+                if (screen_ == Screen::Chat) {
+                    Conversation* c = current_conv();
+                    std::string t = c ? trim_copy(drafts_[c->id]) : std::string();
+                    osk_open_ = false;
+                    dirty_ = true;
+                    if (!t.empty()) send_draft();
+                } else {
+                    osk_open_ = false;
+                    dirty_ = true;
+                }
+            } else if (press == PRESS_BACK) {
+                // BACK only closes the keyboard; it never sends.
                 osk_open_ = false;
                 dirty_ = true;
             }
@@ -2581,7 +2599,17 @@ struct Ui::Impl {
             return;
         }
         if (press == PRESS_SECOND) {
-            start_call_for_current();
+            // Y: send the typed draft immediately when there is one (closing any OSK); only when
+            // the draft is empty does it act as the call shortcut in a DM/group. Server text
+            // channels ignore an empty-draft Y (no misleading call error).
+            std::string t = c ? trim_copy(drafts_[c->id]) : std::string();
+            if (!t.empty()) {
+                osk_open_ = false;
+                picker_open_ = false;
+                send_draft();
+                return;
+            }
+            if (c && (c->kind == "dm" || c->kind == "group")) start_call_for_current();
             return;
         }
 
@@ -4243,6 +4271,10 @@ struct Ui::Impl {
         tr_.draw(canvas_, TextRenderer::BOLD, 15.0f, "Keyboard", 16.0f, top + 23.0f, C_MUTED);
         {
             std::string h = "X Delete · Y Done";
+            if (screen_ == Screen::Chat) {
+                Conversation* c = current_conv();
+                if (c && !trim_copy(drafts_[c->id]).empty()) h = "X Delete · Y Send";
+            }
             float w = tr_.width(TextRenderer::MEDIUM, 14.0f, h);
             tr_.draw(canvas_, TextRenderer::MEDIUM, 14.0f, h, 496.0f - w, top + 23.0f, C_FAINT);
         }
@@ -4477,7 +4509,12 @@ struct Ui::Impl {
             if (chat_focus_ == CF_Back || chat_focus_ == CF_Call)
                 return "←→ Back / Call · ↓ Messages · ↑ Call bar";
             if (chat_focus_ == CF_Messages) return "↑↓ Scroll · ↓ at bottom returns · BACK Composer";
-            return "X Emoji · Y Call · Enter Send/Keyboard · ↑ Scroll";
+            {
+                const Conversation* c = current_conv();
+                bool has_draft = c && !trim_copy(drafts_.count(c->id) ? drafts_.at(c->id) : std::string()).empty();
+                return has_draft ? "X Emoji · Y Send · Enter Send · ↑ Scroll"
+                                 : "X Emoji · Y Call · Enter Keyboard · ↑ Scroll";
+            }
         }
         switch (screen_) {
             case Screen::Home:
