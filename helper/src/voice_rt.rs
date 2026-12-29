@@ -25,6 +25,9 @@ pub enum VoiceRtCmd {
 		muted: bool,
 		bitrate: Option<u32>,
 	},
+	/// Start microphone capture once the call's media is actually ready (peer connected);
+	/// ringing/waiting calls stay cheap with no mic/RNNoise threads running.
+	StartCapture,
 	/// Microphone PCM sent by the mod (protocol kind 3), used when CPAL capture is unavailable.
 	MicFrame(Vec<f32>),
 	Stop,
@@ -51,6 +54,20 @@ struct Runtime {
 }
 
 impl Runtime {
+	fn start_capture(&mut self) {
+		let Some(active) = &mut self.active else {
+			return;
+		};
+		if active.mic_thread.is_some() || active.mic_stop.load(Ordering::Relaxed) {
+			return;
+		}
+		active.mic_thread = Some(mic::spawn(
+			active.capture.clone(),
+			active.mic_stop.clone(),
+			active.mic_failed.clone(),
+		));
+	}
+
 	fn stop(&mut self) {
 		let Some(active) = self.active.take() else {
 			return;
@@ -105,11 +122,10 @@ impl Runtime {
 			.ok();
 		let mic_stop = Arc::new(AtomicBool::new(false));
 		let mic_failed = Arc::new(AtomicBool::new(false));
-		let mic_thread = Some(mic::spawn(
-			capture_tx.clone(),
-			mic_stop.clone(),
-			mic_failed.clone(),
-		));
+		// Microphone capture starts lazily on `VoiceRtCmd::StartCapture` (when media is ready /
+		// the peer has actually joined), so ringing or waiting in an empty call costs no
+		// RNNoise/mic CPU while there is nobody to talk to.
+		let mic_thread = None;
 		let (controls, controls_rx) = watch::channel(discord_voice::Controls {
 			muted,
 			channel_bitrate: bitrate,
@@ -248,6 +264,7 @@ pub fn spawn(
 						});
 					}
 				}
+				VoiceRtCmd::StartCapture => rt.start_capture(),
 				VoiceRtCmd::MicFrame(samples) => {
 					if let Some(active) = &rt.active
 						&& active.mic_failed.load(Ordering::Relaxed)

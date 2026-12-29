@@ -38,6 +38,7 @@ struct FakeAudio {
     int open_calls = 0;
     int close_calls = 0;
     int clip_stops = 0;
+    bool chime_playing = false;
     size_t total_written = 0;
 };
 
@@ -95,12 +96,21 @@ void f_stream_close(uintptr_t ctx, uint32_t handle) {
     ++f->close_calls;
 }
 
-bool f_clip_play(uintptr_t, uint32_t, uint32_t, uint16_t, const float*, size_t, float) {
+bool f_clip_play(uintptr_t ctx, uint32_t slot, uint32_t, uint16_t, const float*, size_t, float) {
+    FakeAudio* f = fake_from(ctx);
+    if (slot == 7) f->chime_playing = true;
     return true;
 }
 void f_clip_stop(uintptr_t ctx, uint32_t slot) {
     FakeAudio* f = fake_from(ctx);
-    if (slot == 7) ++f->clip_stops;
+    if (slot == 7) {
+        ++f->clip_stops;
+        f->chime_playing = false;
+    }
+}
+bool f_clip_is_playing(uintptr_t ctx, uint32_t slot) {
+    FakeAudio* f = fake_from(ctx);
+    return slot == 7 && f->chime_playing;
 }
 
 }  // namespace
@@ -118,6 +128,7 @@ int main() {
     host.audio.stream_close = &f_stream_close;
     host.audio.clip_play_pcm = &f_clip_play;
     host.audio.clip_stop = &f_clip_stop;
+    host.audio.clip_is_playing = &f_clip_is_playing;
 
     AudioOut out;
     out.init(&host);
@@ -196,6 +207,19 @@ int main() {
     out.push_pcm(frame, 960);
     out.service(4000);
     CHECK(fake.open_calls == 2);
+
+    // Finished chime clips are released promptly (so their game AudioSink is dropped too).
+    fake.clip_stops = 0;
+    out.play_notify_chime();
+    CHECK(fake.chime_playing);
+    CHECK(fake.clip_stops == 0);
+    out.service(4100);
+    CHECK(fake.clip_stops == 0);
+    fake.chime_playing = false;
+    out.service(4200);
+    CHECK(fake.clip_stops == 1);
+    out.service(4300);
+    CHECK(fake.clip_stops == 1);
 
     std::printf("audio_out_tests: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

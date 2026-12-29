@@ -65,6 +65,7 @@ private:
     bool paused_applied_ = false;
     bool open_fail_logged_ = false;
     bool shutdown_done_ = false;
+    bool chime_active_ = false;
     int64_t next_open_ms_ = 0;
     int zero_writes_ = 0;
 

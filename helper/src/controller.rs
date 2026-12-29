@@ -1601,6 +1601,9 @@ impl Controller {
 				} else {
 					return;
 				}
+				// Peer/media ready: start microphone capture + RNNoise now (not while ringing or
+				// waiting alone in a call/voice channel with nobody connected).
+				let _ = self.voice_rt.send(VoiceRtCmd::StartCapture);
 				self.maybe_mark_connected();
 				self.emit_call_if_changed(false);
 			}

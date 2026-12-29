@@ -73,6 +73,7 @@ void AudioOut::init(const pengvin_host_api_t* host) {
     host_ = host;
     stream_ = 0;
     call_active_ = false;
+    chime_active_ = false;
     muted_ = false;
     paused_applied_ = false;
     open_fail_logged_ = false;
@@ -126,6 +127,11 @@ void AudioOut::push_pcm(const float* samples, size_t count) {
 void AudioOut::service(int64_t now_ms) {
     if (!host_) return;
     const pengvin_audio_api_t& audio = host_->audio;
+    // Release finished chime clips so their PengVIn AudioSink/native stream is dropped instead
+    // of lingering in slot 7 until the next chime or shutdown.
+    if (chime_active_ && audio.clip_is_playing) {
+        if (!audio.clip_is_playing(audio.ctx, kNotifySlot)) stop_chime();
+    }
     if (!call_active_) {
         // Never keep (or reopen) a game audio stream while no call is active.
         if (stream_ != 0) close_stream();
@@ -224,11 +230,12 @@ void AudioOut::set_muted(bool muted) {
 
 void AudioOut::play_notify_chime() {
     if (!host_ || !host_->audio.clip_play_pcm || chime_.empty()) return;
-    host_->audio.clip_play_pcm(host_->audio.ctx, kNotifySlot, kRate, kChannels, chime_.data(),
-                               chime_.size(), kNotifyGain);
+    chime_active_ = host_->audio.clip_play_pcm(host_->audio.ctx, kNotifySlot, kRate, kChannels,
+                                               chime_.data(), chime_.size(), kNotifyGain);
 }
 
 void AudioOut::stop_chime() {
+    chime_active_ = false;
     if (!host_ || !host_->audio.clip_stop) return;
     host_->audio.clip_stop(host_->audio.ctx, kNotifySlot);
 }
