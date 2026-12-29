@@ -148,7 +148,7 @@ if [ -f "$ZIP" ] && command -v unzip >/dev/null 2>&1; then
   for f in mod.toml libvicord.so vicord-helper icon.png README.md \
     LICENSES/BoringSSL-LICENSE.txt LICENSES/nnnoiseless-COPYING.txt LICENSES/libopus-COPYING.txt \
     LICENSES/twemoji/Twemoji-CC-BY-4.0.txt assets/emoji/index.tsv; do
-    if printf '%s\n' "$listing" | grep -qxF "$f"; then pass; else fail "zip missing $f"; fi
+    if printf '%s\n' "$listing" | grep -qxF "package/$f"; then pass; else fail "zip missing package/$f"; fi
   done
 else
   fail "could not list $ZIP with unzip"

@@ -117,7 +117,7 @@ EOF
 
 cp INSTALL.txt "$DIST/INSTALL.txt" 2>/dev/null || true
 rm -f "$DIST/Vicord-$VERSION.zip"
-(cd "$PKG" && zip -qr "../Vicord-$VERSION.zip" .)
+(cd "$DIST" && rm -f "Vicord-$VERSION.zip" && zip -qr "Vicord-$VERSION.zip" package)
 
 echo "== dist/vicord =="
 find "$PKG" -maxdepth 2 -type f | sort | sed "s|$DIST/||"
