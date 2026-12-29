@@ -16,6 +16,7 @@ resolver = "3"
 [package]
 name = "vicord-helper"
 version = "0.1.0"
+authors = ["RazanKai"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Vicord bridge helper: Discord connection, text, voice and login for the Vicord native PengVIn mod"

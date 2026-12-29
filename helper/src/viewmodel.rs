@@ -535,14 +535,19 @@ fn url_path_lower(url: &str) -> String {
 		.to_ascii_lowercase()
 }
 
-/// Heuristic for whether an embed/attachment URL is an animated GIF image.
+/// Heuristic for whether an embed/attachment URL is an animated GIF/WebP image.
+/// Tenor/Clip provider artwork is often an animated `.webp` (e.g. Klipy `gif_src`), while
+/// `thumbnail` on a gifv embed is the static poster frame.
 fn url_looks_gif(url: &str) -> bool {
 	let path = url_path_lower(url);
 	if path.ends_with(".gif") {
 		return true;
 	}
+	if path.ends_with(".webp") {
+		return url_host_lower(url).is_some_and(|host| GIF_MEDIA_HOSTS.contains(&host.as_str()));
+	}
 	if [
-		".png", ".jpg", ".jpeg", ".webp", ".avif", ".bmp", ".mp4", ".webm", ".mov",
+		".png", ".jpg", ".jpeg", ".avif", ".bmp", ".mp4", ".webm", ".mov",
 	]
 	.iter()
 	.any(|extension| path.ends_with(extension))
@@ -612,7 +617,7 @@ fn message_media(message: &Message, images: &Registry) -> (Vec<Value>, HashSet<u
 			"height": info.height,
 		}));
 	}
-	for embed in message.embeds.iter().take(4) {
+	for embed in message.embeds.iter().take(5) {
 		if media.len() >= 4 {
 			break;
 		}
@@ -622,31 +627,53 @@ fn message_media(message: &Message, images: &Registry) -> (Vec<Value>, HashSet<u
 			.as_deref()
 			.and_then(url_host_lower)
 			.is_some_and(|host| GIF_EMBED_HOSTS.contains(&host.as_str()));
-		let candidate = if gifv {
-			embed.thumbnail.as_ref().or(embed.image.as_ref())
+		// gifv embeds put the animated GIF/WebP in `image` and the static first-frame poster in
+		// `thumbnail`; prefer an animated-looking candidate and never pick the poster first.
+		let mut candidates: Vec<&model::EmbedMedia> = Vec::with_capacity(3);
+		if gifv {
+			candidates.extend(embed.image.iter());
+			candidates.extend(embed.thumbnail.iter());
+			candidates.extend(embed.video.iter());
+		} else if gif_provider {
+			candidates.extend(embed.image.iter());
+			candidates.extend(embed.thumbnail.iter());
 		} else {
-			embed
-				.image
-				.as_ref()
-				.or_else(|| gif_provider.then_some(embed.thumbnail.as_ref()).flatten())
-		};
-		let Some(candidate) = candidate else {
-			continue;
-		};
-		let Some(url) = candidate
-			.url
-			.as_deref()
-			.filter(|url| !url.is_empty())
-			.or_else(|| candidate.proxy_url.as_deref().filter(|url| !url.is_empty()))
-		else {
-			continue;
-		};
-		if used_urls.contains(url) {
-			continue;
+			candidates.extend(embed.image.iter());
 		}
+		fn media_url(m: &model::EmbedMedia) -> Option<&str> {
+			m.url
+				.as_deref()
+				.filter(|url| !url.is_empty())
+				.or_else(|| m.proxy_url.as_deref().filter(|url| !url.is_empty()))
+		}
+		let chosen = candidates
+			.iter()
+			.copied()
+			.find(|m| media_url(m).is_some_and(|url| url_looks_gif(url) && !used_urls.contains(url)))
+			.or_else(|| {
+				candidates
+					.iter()
+					.copied()
+					.find(|m| media_url(m).is_some_and(|url| !used_urls.contains(url)))
+			});
+		let Some(candidate) = chosen else {
+			continue;
+		};
+		let Some(url) = media_url(candidate) else {
+			continue;
+		};
 		let animated_hint = gifv || url_looks_gif(url);
-		let orig_w = if candidate.width == 0 { 160 } else { candidate.width };
-		let orig_h = if candidate.height == 0 { 120 } else { candidate.height };
+		let (default_w, default_h) = if animated_hint { (160, 120) } else { (352, 264) };
+		let orig_w = if candidate.width == 0 {
+			default_w
+		} else {
+			candidate.width
+		};
+		let orig_h = if candidate.height == 0 {
+			default_h
+		} else {
+			candidate.height
+		};
 		let info = images.media_id(url, orig_w, orig_h, animated_hint);
 		if info.id == 0 {
 			continue;
@@ -2509,14 +2536,40 @@ mod tests {
 			300,
 			150,
 		)];
+		let poster = "https://media.tenor.com/abc/tenor.png";
+		let webp_gif = "https://static.klipy.com/s/party.webp";
+		let webp_poster = "https://static.klipy.com/s/party.png";
 		message.embeds = vec![
 			model::Embed {
 				kind: "gifv".into(),
 				url: Some("https://tenor.com/view/abc".into()),
-				thumbnail: Some(model::EmbedMedia {
+				image: Some(model::EmbedMedia {
 					url: Some(thumb.into()),
-					width: 0,
-					height: 0,
+					width: 498,
+					height: 280,
+					..model::EmbedMedia::default()
+				}),
+				thumbnail: Some(model::EmbedMedia {
+					url: Some(poster.into()),
+					width: 320,
+					height: 180,
+					..model::EmbedMedia::default()
+				}),
+				..model::Embed::default()
+			},
+			model::Embed {
+				kind: "gifv".into(),
+				url: Some("https://klipy.com/gifs/party".into()),
+				image: Some(model::EmbedMedia {
+					url: Some(webp_gif.into()),
+					width: 480,
+					height: 270,
+					..model::EmbedMedia::default()
+				}),
+				thumbnail: Some(model::EmbedMedia {
+					url: Some(webp_poster.into()),
+					width: 320,
+					height: 180,
 					..model::EmbedMedia::default()
 				}),
 				..model::Embed::default()
@@ -2558,13 +2611,15 @@ mod tests {
 
 		let row = message_json(&state, &message, &images, &HashMap::new());
 		let media = row["media"].as_array().unwrap();
-		assert_eq!(media.len(), 3, "attachment + two distinct embed media; icon ignored");
+		assert_eq!(media.len(), 4, "attachment + three distinct embed media; icon ignored");
 		assert_eq!(media[0]["kind"], "photo");
 		assert_eq!((media[0]["width"].as_u64(), media[0]["height"].as_u64()), (Some(300), Some(150)));
 		assert_eq!(media[1]["kind"], "gif");
-		assert_eq!((media[1]["width"].as_u64(), media[1]["height"].as_u64()), (Some(160), Some(120)));
+		assert_eq!((media[1]["width"].as_u64(), media[1]["height"].as_u64()), (Some(160), Some(90)));
 		assert_eq!(media[2]["kind"], "gif");
-		assert_eq!((media[2]["width"].as_u64(), media[2]["height"].as_u64()), (Some(160), Some(80)));
+		assert_eq!((media[2]["width"].as_u64(), media[2]["height"].as_u64()), (Some(160), Some(90)));
+		assert_eq!(media[3]["kind"], "gif");
+		assert_eq!((media[3]["width"].as_u64(), media[3]["height"].as_u64()), (Some(160), Some(80)));
 		// The consumed attachment is not repeated in the placeholder.
 		assert_eq!(row["attachment"], "");
 
@@ -2572,8 +2627,13 @@ mod tests {
 		while let Ok(job) = job_rx.try_recv() {
 			jobs.push(job);
 		}
+		// gifv picks the animated image, never the static thumbnail poster.
 		assert!(jobs.iter().any(|job| job.url == thumb
 			&& job.mode == images::JobMode::Media { animated_hint: true }));
+		assert!(jobs.iter().any(|job| job.url == webp_gif
+			&& job.mode == images::JobMode::Media { animated_hint: true }));
+		assert!(!jobs.iter().any(|job| job.url == poster));
+		assert!(!jobs.iter().any(|job| job.url == webp_poster));
 		assert!(jobs.iter().any(|job| job.url == image));
 		assert!(!jobs.iter().any(|job| job.url.contains("icon.png")));
 		assert!(!jobs.iter().any(|job| job.url.contains("embed.png") && job.url != image));
