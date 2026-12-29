@@ -384,7 +384,8 @@ pub fn conversation_name(state: &State, channel: &Channel) -> String {
 	"Direct Message".to_owned()
 }
 
-fn dm_icon_url(_state: &State, channel: &Channel) -> Option<String> {
+/// CDN URL for a DM/group icon: group icon if set, else the first recipient's avatar.
+pub(crate) fn dm_icon_url(channel: &Channel) -> Option<String> {
 	if channel.guild.is_some() {
 		return None;
 	}
@@ -480,7 +481,7 @@ pub fn dm_row_json(state: &State, channel: &Channel, images: &Registry, previews
 	let (preview, time) = latest_message_text(state, channel, previews);
 	let (unread, mention) = unread_of(state, channel);
 	let name = conversation_name(state, channel);
-	let icon = images.id_for(dm_icon_url(state, channel));
+	let icon = images.id_for(dm_icon_url(channel));
 	json!({
 		"id": channel.id.to_string(),
 		"name": name,
@@ -565,13 +566,54 @@ pub fn you_json(state: &State, images: &Registry) -> Option<Value> {
 	}))
 }
 
+/// Guilds in Discord's saved server/folder display order: each folder's `guild_ids`
+/// flattened in order (unknown guilds skipped), then any remaining joined guilds in READY
+/// order. Falls back to READY order when no folder layout is known.
+pub fn ordered_guilds(state: &State) -> Vec<&model::Guild> {
+	let Some(folders) = &state.guild_folders else {
+		return state.guilds.iter().collect();
+	};
+	let mut ordered = Vec::with_capacity(state.guilds.len());
+	let mut seen = std::collections::BTreeSet::new();
+	for folder in &folders.folders {
+		for id in &folder.guild_ids {
+			if !seen.insert(*id) {
+				continue;
+			}
+			if let Some(guild) = state.guild(*id) {
+				ordered.push(guild);
+			}
+		}
+	}
+	for guild in &state.guilds {
+		if seen.insert(guild.id) {
+			ordered.push(guild);
+		}
+	}
+	ordered
+}
+
+/// Whether a server has anyone connected to one of its voice channels (roster entries or the
+/// account's own active call in that guild).
+pub fn guild_voice_active(state: &State, guild: Id) -> bool {
+	state
+		.voice
+		.roster
+		.iter()
+		.any(|entry| entry.guild == guild)
+		|| state
+			.voice
+			.active
+			.as_ref()
+			.is_some_and(|call| call.guild == Some(guild))
+}
+
 pub fn dms_home_json(state: &State, images: &Registry, previews: &Previews) -> Value {
 	let you = you_json(state, images).unwrap_or_else(|| {
 		json!({"id": "0", "name": "", "display": "", "avatar": 0, "status": "offline", "unread": 0})
 	});
-	let servers: Vec<Value> = state
-		.guilds
-		.iter()
+	let servers: Vec<Value> = ordered_guilds(state)
+		.into_iter()
 		.map(|guild| {
 			let (unread, mention) = guild_unread(state, guild.id);
 			let icon = images.id_for(
@@ -587,6 +629,7 @@ pub fn dms_home_json(state: &State, images: &Registry, previews: &Previews) -> V
 				"color": 0,
 				"unread": unread,
 				"mention": mention,
+				"voice_active": guild_voice_active(state, guild.id),
 			})
 		})
 		.collect();
@@ -640,76 +683,112 @@ fn channel_type(channel: &Channel) -> &'static str {
 	}
 }
 
-/// Names of members connected to a guild voice channel.
-pub fn voice_members(state: &State, guild: Id, channel: Id) -> Vec<String> {
-	let mut names: Vec<String> = Vec::new();
+/// Connected members of a guild voice channel as `(display name, user)` pairs, in the same
+/// order as the display list (own user first when connected via the active call).
+fn voice_member_entries(state: &State, guild: Id, channel: Id) -> Vec<(String, Option<User>)> {
+	let mut entries: Vec<(String, Option<User>)> = Vec::new();
 	let own = state.user.as_ref().map(|user| user.id);
+	let mut push = |name: String, user: Option<User>| {
+		if !entries.iter().any(|(existing, _)| *existing == name) {
+			entries.push((name, user));
+		}
+	};
 	for entry in &state.voice.roster {
 		if entry.guild != guild || entry.channel != channel {
 			continue;
 		}
-		let name = entry
-			.member
-			.as_ref()
+		let member = entry.member.as_ref();
+		let name = member
 			.and_then(|member| member.nick.as_deref().filter(|nick| !nick.is_empty()))
 			.map(str::to_owned)
 			.or_else(|| {
-				entry
-					.member
-					.as_ref()
-					.map(|member| state.user_display_name(&member.user).to_owned())
+				member.map(|member| state.user_display_name(&member.user).to_owned())
 			})
 			.unwrap_or_else(|| format!("User {}", entry.participant.user.0));
-		if !names.contains(&name) {
-			names.push(name);
-		}
+		// The account's own global user record carries its authoritative avatar.
+		let user = if Some(entry.participant.user) == own {
+			state.user.clone()
+		} else {
+			member.map(|member| member.user.clone())
+		};
+		push(name, user);
 	}
 	if let Some(call) = &state.voice.active
 		&& call.guild == Some(guild)
 		&& call.channel == channel
 	{
 		for participant in &call.participants {
-			let name = if Some(participant.user) == own {
-				state
-					.user
+			let roster_member = state
+				.voice
+				.roster
+				.iter()
+				.find(|entry| {
+					entry.guild == guild && entry.participant.user == participant.user
+				})
+				.and_then(|entry| entry.member.as_ref());
+			let (name, user) = if Some(participant.user) == own {
+				let user = state.user.clone();
+				let name = user
 					.as_ref()
 					.map(|user| state.user_display_name(user).to_owned())
+					.unwrap_or_else(|| format!("User {}", participant.user.0));
+				(name, user)
+			} else if let Some(member) = roster_member {
+				let name = member
+					.nick
+					.clone()
+					.filter(|nick| !nick.is_empty())
+					.unwrap_or_else(|| state.user_display_name(&member.user).to_owned());
+				(name, Some(member.user.clone()))
 			} else {
-				None
-			}
-			.or_else(|| {
-				state
-					.voice
-					.roster
-					.iter()
-					.find(|entry| entry.guild == guild && entry.participant.user == participant.user)
-					.map(|entry| {
-						entry
-							.member
-							.as_ref()
-							.map(|member| {
-								member
-									.nick
-									.clone()
-									.filter(|nick| !nick.is_empty())
-									.unwrap_or_else(|| {
-										state
-											
-											.user_display_name(&member.user)
-											.to_owned()
-									})
-							})
-							.unwrap_or_else(|| format!("User {}", participant.user.0))
-					})
-			})
-			.unwrap_or_else(|| format!("User {}", participant.user.0));
-			if !names.contains(&name) {
-				names.push(name);
-			}
+				let user = state
+					.channel(channel)
+					.and_then(|channel| {
+						channel
+							.recipients
+							.iter()
+							.find(|user| user.id == participant.user)
+							.cloned()
+					});
+				let name = user
+					.as_ref()
+					.map(|user| state.user_display_name(user).to_owned())
+					.unwrap_or_else(|| format!("User {}", participant.user.0));
+				(name, user)
+			};
+			push(name, user);
 		}
 	}
-	names.truncate(64);
-	names
+	entries.truncate(64);
+	entries
+}
+
+/// Names of members connected to a guild voice channel.
+pub fn voice_members(state: &State, guild: Id, channel: Id) -> Vec<String> {
+	voice_member_entries(state, guild, channel)
+		.into_iter()
+		.map(|(name, _)| name)
+		.collect()
+}
+
+/// Connected members with their avatar image ids (0 when unknown), same order as
+/// [`voice_members`].
+pub fn voice_member_details(
+	state: &State,
+	guild: Id,
+	channel: Id,
+	images: &Registry,
+) -> Vec<(String, u32)> {
+	voice_member_entries(state, guild, channel)
+		.into_iter()
+		.map(|(name, user)| {
+			let avatar = user
+				.as_ref()
+				.map(|user| avatar_id(images, user))
+				.unwrap_or(0);
+			(name, avatar)
+		})
+		.collect()
 }
 
 pub fn guild_json(state: &State, guild_id: Id, images: &Registry) -> Option<Value> {
@@ -783,11 +862,16 @@ pub fn guild_json(state: &State, guild_id: Id, images: &Registry) -> Option<Valu
 			} else {
 				unread_of(state, channel)
 			};
-			let members = if kind == "voice" {
-				voice_members(state, guild_id, channel.id)
+			let details = if kind == "voice" {
+				voice_member_details(state, guild_id, channel.id, images)
 			} else {
 				Vec::new()
 			};
+			let members: Vec<&str> = details.iter().map(|(name, _)| name.as_str()).collect();
+			let member_details: Vec<Value> = details
+				.iter()
+				.map(|(name, avatar)| json!({"name": name, "avatar": avatar}))
+				.collect();
 			json!({
 				"id": channel.id.to_string(),
 				"name": channel.name,
@@ -795,6 +879,7 @@ pub fn guild_json(state: &State, guild_id: Id, images: &Registry) -> Option<Valu
 				"unread": unread,
 				"mention": mention,
 				"members": members,
+				"member_details": member_details,
 			})
 		})
 		.collect();
@@ -923,7 +1008,7 @@ pub fn channel_json(
 		guild.map(|guild| guild.name.clone()).unwrap_or_default()
 	};
 	let icon = if is_direct(channel) {
-		images.id_for(dm_icon_url(state, channel))
+		images.id_for(dm_icon_url(channel))
 	} else {
 		guild
 			.and_then(|guild| {
@@ -1015,6 +1100,10 @@ pub struct NotifySpec {
 	pub title: String,
 	pub text: String,
 	pub duration_ms: u32,
+	/// Conversation/channel the notification belongs to (used by the native Up-prompt).
+	pub channel: Id,
+	/// Sender/caller avatar image id (group icon or caller avatar for group calls), 0 if none.
+	pub avatar: u32,
 }
 
 /// Decide whether a new incoming message raises a game toast, following the spec:
@@ -1024,6 +1113,7 @@ pub fn notify_for_message(
 	state: &State,
 	message: &Message,
 	open_conversation: Option<Id>,
+	images: &Registry,
 ) -> Option<NotifySpec> {
 	if message.is_system() || message.ephemeral {
 		return None;
@@ -1055,6 +1145,8 @@ pub fn notify_for_message(
 			title,
 			text,
 			duration_ms: 4500,
+			channel: message.channel,
+			avatar: avatar_id(images, &message.author),
 		});
 	}
 	let mentioned = message.mentions.iter().any(|user| user.id == own) || message.mention_everyone;
@@ -1074,30 +1166,27 @@ pub fn notify_for_message(
 			title,
 			text: truncate_chars(&body, TOAST_MAX_CHARS),
 			duration_ms: 4500,
+			channel: message.channel,
+			avatar: avatar_id(images, &message.author),
 		});
 	}
 	None
 }
 
-/// Names in a DM/group call, caller first.
-fn call_names(state: &State, channel: &Channel) -> (String, Vec<String>) {
+/// Caller identity and names in a DM/group call, caller first.
+fn call_names(state: &State, channel: &Channel) -> (String, Option<User>, Vec<String>) {
 	let own = state.user.as_ref().map(|user| user.id);
 	let recipient_names = |user: &User| state.user_display_name(user).to_owned();
 	// Ringing users other than this account are the caller candidates.
 	let ringing = state.voice.ringing(channel.id);
-	let mut caller = channel
+	let caller_user = channel
 		.recipients
 		.iter()
 		.find(|user| Some(user.id) != own && ringing.contains(&user.id))
-		.map(recipient_names);
-	if caller.is_none() {
-		caller = channel
-			.recipients
-			.iter()
-			.find(|user| Some(user.id) != own)
-			.map(recipient_names);
-	}
-	let caller = caller.unwrap_or_else(|| conversation_name(state, channel));
+		.or_else(|| channel.recipients.iter().find(|user| Some(user.id) != own));
+	let caller = caller_user
+		.map(recipient_names)
+		.unwrap_or_else(|| conversation_name(state, channel));
 	let mut names = vec![caller.clone()];
 	// Other recipients, then connected participants, caller first.
 	for user in &channel.recipients {
@@ -1125,16 +1214,39 @@ fn call_names(state: &State, channel: &Channel) -> (String, Vec<String>) {
 			names.push(name);
 		}
 	}
-	(caller, names)
+	(caller, caller_user.cloned(), names)
+}
+
+/// Image id used to represent a DM/group call: group icon when the group has one, else the
+/// caller/peer avatar; 0 when none or for guild calls.
+pub(crate) fn call_avatar_id(state: &State, channel: &Channel, images: &Registry) -> u32 {
+	if channel.guild.is_some() {
+		return 0;
+	}
+	if channel.kind == 3
+		&& let Some(hash) = channel.icon.as_deref()
+		&& let Some(url) = images::group_icon_url(channel.id, hash)
+	{
+		return images.id_for(Some(url));
+	}
+	let (_, caller, _) = call_names(state, channel);
+	caller
+		.as_ref()
+		.map(|user| avatar_id(images, user))
+		.unwrap_or(0)
 }
 
 /// Toast for an incoming DM or group call. `None` for guild calls (never toasted).
-pub fn incoming_call_notify(state: &State, channel_id: Id) -> Option<NotifySpec> {
+pub fn incoming_call_notify(
+	state: &State,
+	channel_id: Id,
+	images: &Registry,
+) -> Option<NotifySpec> {
 	let channel = state.channel(channel_id)?;
 	if !is_direct(channel) {
 		return None;
 	}
-	let (caller, names) = call_names(state, channel);
+	let (caller, _caller_user, names) = call_names(state, channel);
 	let title = if channel.kind == 1 {
 		format!("{caller} is calling you")
 	} else {
@@ -1152,6 +1264,8 @@ pub fn incoming_call_notify(state: &State, channel_id: Id) -> Option<NotifySpec>
 		title,
 		text: String::new(),
 		duration_ms: 6000,
+		channel: channel_id,
+		avatar: call_avatar_id(state, channel, images),
 	})
 }
 
@@ -1306,8 +1420,9 @@ mod tests {
 	#[test]
 	fn fixture_call_object_matches_protocol_shape() {
 		use crate::voice::{call_json, call_json_from, idle_call_json};
+		let registry = registry();
 		let mut state = test_support::call_demo_state();
-		let call = call_json(&state, "AB12-CD34", false);
+		let call = call_json(&state, "AB12-CD34", false, &registry);
 		assert_eq!(call["state"], "connected");
 		assert_eq!(call["kind"], "dm");
 		assert_eq!(call["title"], "Robin (synthetic)");
@@ -1315,19 +1430,41 @@ mod tests {
 		assert!(call["started_at"].as_u64().unwrap() > 0);
 		assert_eq!(call["privacy_code"], "AB12-CD34");
 		assert_eq!(call["muted"], false);
-		let channel = call_json_from(&state, "", false, Some(1234));
+		let channel = call_json_from(&state, "", false, &registry, Some(1234));
 		assert_eq!(channel["started_at"], 1234);
 		// A ringing incoming call becomes ringing_in once no local call is active.
 		state.voice.active = None;
 		state.voice.incoming = Some(Id(22));
-		let incoming = call_json(&state, "", false);
+		let incoming = call_json(&state, "", false, &registry);
 		assert_eq!(incoming["state"], "ringing_in");
 		assert_eq!(incoming["kind"], "dm");
 		assert_eq!(incoming["title"], "Robin (synthetic)");
-		let notify = incoming_call_notify(&state, Id(22)).unwrap();
+		let notify = incoming_call_notify(&state, Id(22), &registry).unwrap();
 		assert_eq!(notify.kind, "call_dm");
 		assert!(notify.title.ends_with("is calling you"));
 		assert_eq!(notify.text, "");
+		assert_eq!(notify.channel, Id(22));
+		assert_eq!(notify.avatar, 0, "fixture peer has no avatar hash");
+		// With a peer avatar hash the call toast carries its image id.
+		let (jobs, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+		let images = Registry::new(jobs);
+		state
+			.channels
+			.iter_mut()
+			.find(|channel| channel.id == Id(22))
+			.unwrap()
+			.recipients[0]
+			.avatar = Some("callerhash".into());
+		let with_avatar = incoming_call_notify(&state, Id(22), &images).unwrap();
+		assert_ne!(with_avatar.avatar, 0);
+		assert_eq!(with_avatar.channel, Id(22));
+		let mut requested = Vec::new();
+		while let Ok(url) = job_rx.try_recv() {
+			requested.push(url);
+		}
+		assert!(requested
+			.iter()
+			.any(|url| url.contains("callerhash.png?size=64")));
 		let idle = idle_call_json(true);
 		assert_eq!(idle["state"], "idle");
 		assert_eq!(idle["kind"], "none");
@@ -1336,6 +1473,8 @@ mod tests {
 
 	#[test]
 	fn notification_rules_cover_dm_mention_attachment_own_and_open_suppression() {
+		let (jobs, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+		let registry = Registry::new(jobs);
 		let state = test_support::demo_state();
 		let own = state.user.as_ref().unwrap().id;
 
@@ -1347,22 +1486,26 @@ mod tests {
 			name: "You (synthetic)".into(),
 			..mention.author.clone()
 		}];
-		let spec = notify_for_message(&state, &mention, None).unwrap();
+		let mut mention_with_avatar = mention.clone();
+		mention_with_avatar.author.avatar = Some("mentionhash".into());
+		let spec = notify_for_message(&state, &mention_with_avatar, None, &registry).unwrap();
 		assert_eq!(spec.kind, "mention");
+		assert_eq!(spec.channel, Id(20));
+		assert_ne!(spec.avatar, 0, "mention notify carries the author avatar image id");
 		assert!(spec.title.contains("mentioned you in #getting-started: hey @you look at this"));
 		assert!(spec.title.chars().count() <= TOAST_MAX_CHARS);
 		assert!(spec.text.contains("mentioned you: hey @you look at this"));
 		// Suppressed when that channel is open.
-		assert!(notify_for_message(&state, &mention, Some(Id(20))).is_none());
+		assert!(notify_for_message(&state, &mention, Some(Id(20)), &registry).is_none());
 
 		// Ordinary server message: never notified.
 		let ordinary = test_support::message(503, Id(20));
-		assert!(notify_for_message(&state, &ordinary, None).is_none());
+		assert!(notify_for_message(&state, &ordinary, None, &registry).is_none());
 
 		// Own message (even id → author id 1): never notified.
 		let own_message = test_support::message(502, Id(22));
 		assert_eq!(own_message.author.id, own);
-		assert!(notify_for_message(&state, &own_message, None).is_none());
+		assert!(notify_for_message(&state, &own_message, None, &registry).is_none());
 
 		// Incoming DM with an attachment-only body shows the placeholder.
 		let mut dm = test_support::message(505, Id(22));
@@ -1380,18 +1523,31 @@ mod tests {
 			duration_ms: None,
 			waveform: Vec::new(),
 		}];
-		let spec = notify_for_message(&state, &dm, None).unwrap();
+		let mut dm_with_avatar = dm.clone();
+		dm_with_avatar.author.avatar = Some("senderhash".into());
+		let spec = notify_for_message(&state, &dm_with_avatar, None, &registry).unwrap();
 		assert_eq!(spec.kind, "dm");
 		assert_eq!(spec.title, "Robin (synthetic): [image]");
 		assert_eq!(spec.text, "[image]");
-		assert!(notify_for_message(&state, &dm, Some(Id(22))).is_none());
+		assert_eq!(spec.channel, Id(22));
+		assert_ne!(spec.avatar, 0, "dm notify carries the sender avatar image id");
+		let sender_url = format!(
+			"https://cdn.discordapp.com/avatars/{}/senderhash.png?size=64",
+			dm.author.id.0
+		);
+		let mut requested = Vec::new();
+		while let Ok(url) = job_rx.try_recv() {
+			requested.push(url);
+		}
+		assert!(requested.contains(&sender_url), "sender avatar must be registered: {requested:?}");
+		assert!(notify_for_message(&state, &dm, Some(Id(22)), &registry).is_none());
 
 		// Long previews are bounded well under the 200-char toast limit.
 		let mut long = dm.clone();
 		long.content = "word ".repeat(200);
 		long.attachments.clear();
 		long.mentions.clear();
-		let spec = notify_for_message(&state, &long, None).unwrap();
+		let spec = notify_for_message(&state, &long, None, &registry).unwrap();
 		assert!(spec.text.chars().count() <= TOAST_MAX_CHARS);
 		assert!(spec.title.chars().count() <= TOAST_MAX_CHARS);
 
@@ -1594,11 +1750,180 @@ mod tests {
 		assert_eq!(by_id("601")["type"], "text");
 		for row in rows {
 			let object = row.as_object().unwrap();
-			assert_eq!(object.len(), 6, "unexpected fields: {row}");
-			for key in ["id", "name", "type", "unread", "mention", "members"] {
+			assert_eq!(object.len(), 7, "unexpected fields: {row}");
+			for key in [
+				"id",
+				"name",
+				"type",
+				"unread",
+				"mention",
+				"members",
+				"member_details",
+			] {
 				assert!(object.contains_key(key), "missing {key}: {row}");
 			}
 			assert!(row["members"].is_array());
+			assert!(row["member_details"].is_array());
 		}
 	}
+
+	#[test]
+	fn server_rail_follows_guild_folders_order_with_fallback() {
+		use model::guild_folders::{Folder, Settings};
+		let mut state = test_support::demo_state();
+		let template = state.guilds[0].clone();
+		for (id, name) in [(11u64, "Alpha"), (12, "Beta"), (13, "Gamma")] {
+			let mut guild = template.clone();
+			guild.id = Id(id);
+			guild.name = name.into();
+			guild.icon = None;
+			state.guilds.push(guild);
+		}
+		state.invalidate_navigation();
+		let registry = registry();
+		let previews = Previews::new();
+		let ids = |state: &State| -> Vec<String> {
+			dms_home_json(state, &registry, &previews)["servers"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.map(|server| server["id"].as_str().unwrap().to_owned())
+				.collect()
+		};
+
+		// Fallback: READY guild order when no folder layout is known.
+		state.guild_folders = None;
+		assert_eq!(ids(&state), vec!["10", "11", "12", "13"]);
+		let fallback: Vec<Id> = ordered_guilds(&state).iter().map(|guild| guild.id).collect();
+		assert_eq!(fallback, vec![Id(10), Id(11), Id(12), Id(13)]);
+
+		// Folder order: each folder's guild_ids in order, unknown skipped, duplicates once,
+		// unfoldered single server folder in its place, remaining guilds appended in state order.
+		state.guild_folders = Some(Settings {
+			folders: vec![
+				Folder {
+					id: Some(1),
+					guild_ids: vec![Id(12), Id(999), Id(11), Id(12)],
+					name: None,
+					color: None,
+				},
+				Folder {
+					id: None,
+					guild_ids: vec![Id(13)],
+					name: None,
+					color: None,
+				},
+			],
+			version: 1,
+		});
+		assert_eq!(ids(&state), vec!["12", "11", "13", "10"]);
+
+		// Every guild listed: pure folder order, nothing appended.
+		state.guild_folders = Some(Settings {
+			folders: vec![Folder {
+				id: Some(1),
+				guild_ids: vec![Id(13), Id(10), Id(11), Id(12)],
+				name: Some("Friends".into()),
+				color: Some(0x5865f2),
+			}],
+			version: 2,
+		});
+		assert_eq!(ids(&state), vec!["13", "10", "11", "12"]);
+	}
+
+	#[test]
+	fn server_rail_voice_active_reflects_roster_and_active_guild_call() {
+		let registry = registry();
+		let previews = Previews::new();
+		let voice_active = |state: &State| -> bool {
+			dms_home_json(state, &registry, &previews)["servers"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.find(|server| server["id"] == "10")
+				.unwrap()["voice_active"]
+				.as_bool()
+				.unwrap()
+		};
+
+		// No roster entries and no active call: badge off.
+		let mut state = test_support::demo_state();
+		state.voice.roster.clear();
+		state.voice.active = None;
+		assert!(!guild_voice_active(&state, Id(10)));
+		assert!(!voice_active(&state));
+
+		// Roster entry in the guild alone turns the badge on.
+		let mut voice_state = test_support::voice_demo_state();
+		state.voice.roster = vec![voice_state.voice.roster[0].clone()];
+		assert!(guild_voice_active(&state, Id(10)));
+		assert!(voice_active(&state));
+		assert!(!guild_voice_active(&state, Id(11)));
+
+		// Active guild call alone turns the badge on as well.
+		state.voice.roster.clear();
+		state.voice.active = voice_state.voice.active.take();
+		assert!(guild_voice_active(&state, Id(10)));
+		assert!(voice_active(&state));
+	}
+
+	#[test]
+	fn voice_channel_member_details_carry_names_and_avatar_ids() {
+		let mut state = test_support::voice_demo_state();
+		state.user.as_mut().unwrap().avatar = Some("ownhash".into());
+		state.voice.roster[1]
+			.member
+			.as_mut()
+			.unwrap()
+			.user
+			.avatar = Some("robinhash".into());
+		let (jobs, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+		let images = Registry::new(jobs);
+		let guild = guild_json(&state, Id(10), &images).unwrap();
+		let rows = guild["channels"].as_array().unwrap();
+		let voice = rows.iter().find(|row| row["id"] == "25").unwrap();
+		assert_eq!(voice["type"], "voice");
+		let names: Vec<&str> = voice["members"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|name| name.as_str().unwrap())
+			.collect();
+		assert_eq!(
+			names,
+			vec![
+				"You (synthetic)",
+				"Robin with a rather long display name",
+				"Fern and the midnight orchestra"
+			]
+		);
+		let details = voice["member_details"].as_array().unwrap();
+		assert_eq!(details.len(), names.len());
+		let detail_names: Vec<&str> = details
+			.iter()
+			.map(|detail| detail["name"].as_str().unwrap())
+			.collect();
+		assert_eq!(detail_names, names);
+		let own_avatar = details[0]["avatar"].as_u64().unwrap();
+		let robin_avatar = details[1]["avatar"].as_u64().unwrap();
+		assert_ne!(own_avatar, 0, "own avatar comes from the account user");
+		assert_ne!(robin_avatar, 0, "roster member avatar is resolved");
+		assert_ne!(own_avatar, robin_avatar);
+		assert_eq!(details[2]["avatar"], 0, "member without avatar hash gets 0");
+		// The avatar URLs were registered with the image registry.
+		let mut requested = Vec::new();
+		while let Ok(url) = job_rx.try_recv() {
+			requested.push(url);
+		}
+		assert!(requested
+			.iter()
+			.any(|url| url == "https://cdn.discordapp.com/avatars/1/ownhash.png?size=64"));
+		assert!(requested
+			.iter()
+			.any(|url| url == "https://cdn.discordapp.com/avatars/2/robinhash.png?size=64"));
+		// Non-voice rows carry an empty member_details array.
+		let text = rows.iter().find(|row| row["type"] == "text").unwrap();
+		assert_eq!(text["member_details"], json!([]));
+	}
+
 }

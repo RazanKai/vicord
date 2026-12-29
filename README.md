@@ -9,12 +9,14 @@ your own Discord account and supports **text and voice only**: DMs, group DMs, s
 channels, 1-to-1 DM calls, group DM calls and server voice channels. There is **no video, screen
 sharing or camera**.
 
-Calls run **in the background** through the game's audio (headphones or speakers), never through
-the game's own phone-call screen. There is no hold-the-phone-to-your-ear animation; you keep
-playing while the call stays live, even if you close Vicord or put the phone away. All call
-controls (Answer, Decline, Mute, Hang up) live only inside the Vicord phone app, in the
-Discord-style call bar and incoming call card. Incoming DMs, @mentions and calls appear in the
-game's own bottom-right phone notification (incoming-call style for calls).
+Calls run **in the background** through the game's audio (headphones or speakers); you keep
+playing while a call stays live, even if you close Vicord or put the phone away. **Incoming
+1-to-1 and group calls ring on the game's own incoming-call UI and ringtone** (press **Up** to
+answer, or use Vicord's in-app card), and answer/decline/hang-up stay synced with Discord.
+**Outgoing calls and server voice channels** are controlled from the Discord-style call bar
+inside the Vicord phone app. Incoming DMs, @mentions and calls show in the game's bottom-right
+phone notification feed, with sender avatars; while a message notification is live and the phone
+is put away, pressing **Up** opens Vicord at that conversation.
 
 ## Install (ready-made package)
 
@@ -42,8 +44,9 @@ game itself stays network-isolated. The helper closes when Vicord unloads.
 
 ## What you need
 
-- GTA VI **1.0.2.1** running through **PengVIn for Linux** (native mod interface 1.7 or newer;
-  tested with 1.10). Other game versions or Windows PengVIn are not supported by this build.
+- GTA VI **1.0.2.1** running through **PengVIn for Linux** (native mod interface 1.9 or newer for
+  the calls interface; tested with 1.10). Other game versions or Windows PengVIn are not supported
+  by this build.
 - The Vicord package folder in PengVIn's mods folder, enabled before the game starts (steps above).
 - A personal Discord account and an internet connection on the PC. Vicord is a personal-use
   third-party client, **not** a bot; you sign in with your own account and accept that Discord
@@ -73,18 +76,20 @@ reconnects on its own; the game keeps running normally.
 
 Open the **Vicord** tile on the phone home screen. The screen shows the Discord-mobile layout:
 
-- **Home** — left server rail (Messages icon + squircle server icons with unread dots/badges), the
-  Messages list (Friends pill, then DMs/group DMs with circular avatars, status dots, previews,
+- **Home** — left server rail (Messages icon + squircle server icons in Discord's folder/server
+  order, with unread dots/badges and a green voice badge on servers with an active voice channel),
+  the Messages list (Friends pill, then DMs/group DMs with circular avatars, status dots, previews,
   times and unread badges) and the **You Bar** at the bottom (avatar, name, status dot, bell).
 - **Friends** — your friends list with presence and activity.
 - **Server (Guild)** — categories and channels in their real Discord order (categories in their
   saved order, each with its own channels in their saved order, uncategorised channels first), `#`
   text channels and speaker voice channels, with the people connected to each voice channel listed
-  under it.
+  under it with their avatars.
 - **Chat** — top bar with Back and Call buttons, grouped message rows (avatar, author, time,
-  bold/italic/underline/strikethrough/code, links, highlighted @mentions, reply reference, image/
-  file/video placeholders), typing indicator, unread divider, pill chat bar (`+`, input, keyboard,
-  emoji, send), and the **call bar** while a call/voice channel is active.
+  bold/italic/underline/strikethrough/code, links with long URLs wrapping across lines, highlighted
+  @mentions, reply reference, image/file/video placeholders), typing indicator, unread divider,
+  pill chat bar (`+`, input, keyboard, emoji, send), and the **call bar** while a call/voice
+  channel is active.
 - **Profile/settings** (from the You Bar) — your account name/avatar, connection state, and
   Reconnect / Sign in again / Sign out / Back.
 
@@ -123,9 +128,12 @@ a controller, or the real keyboard:
   with **UP** from the top of a screen (top channel/row, or via the chat's top bar as above);
   **LEFT/RIGHT** picks Mute or the red Hang up button, **ACCEPT** toggles mute / hangs up,
   DOWN/BACK leaves the call bar.
-- **Incoming call card**: shown inside Vicord for DM and group calls. **LEFT/RIGHT** picks
-  Decline/Answer, **ACCEPT** confirms; **FIRST (X on controller / phone FIRST key)** answers
-  immediately, **SECOND (Y on controller / phone SECOND key)** declines immediately.
+- **Incoming calls**: a DM or group call from Discord rings on the game's own incoming-call screen
+  and ringtone — press **Up** to answer, or decline/hang up with the game's call controls. The
+  same call also shows Vicord's in-app card: **LEFT/RIGHT** picks Decline/Answer, **ACCEPT**
+  confirms, **FIRST (X on controller / phone FIRST key)** answers immediately, **SECOND (Y on
+  controller / phone SECOND key)** declines immediately. Either side stays synced with Discord.
+  If the game calls interface is unavailable, Vicord falls back to an incoming-call notification.
 - **Sign-in screen**: UP/DOWN picks Open sign-in page / token field / Sign in with token / Cancel;
   typing enters a token when the token field is focused; ACCEPT opens the on-screen keyboard;
   Enter submits a non-empty token.
@@ -143,10 +151,17 @@ a controller, or the real keyboard:
   other side).
 - One voice connection at a time: starting or joining another leaves the previous one, like
   Discord.
+- **Incoming 1-to-1 and group calls** start the title's own incoming call (its ringtone, caller
+  picture/name and native answer/decline/hang-up). Answering or declining on the game's call
+  screen sends the matching action to Discord, and ending the call in Vicord or on the other side
+  ends the game call too.
+- **Outgoing calls and server voice channels** are started and controlled inside Vicord (Call
+  button in the chat, channel list for server voice, call bar for Mute and red Hang up). They
+  never open the game's call UI.
 - A call keeps running while you close Vicord, open another phone app or put the phone away;
-  reopening Vicord shows the call bar with the running timer. Answer/Decline/Mute/Hang up exist
-  only in Vicord — there is no game call screen or off-phone hang-up control, and the game's own
-  call/phone-line state is never touched.
+  reopening Vicord shows the call bar with the running timer. The phone is never closed or lowered
+  automatically on a call, the phone's put-away key is never injected and the game's phone-line
+  state is never touched.
 
 ### Notifications and sounds
 
@@ -154,21 +169,25 @@ While you play, Vicord shows notifications in **the game's own bottom-right phon
 pill** (the same native incoming-message style the title uses for phone texts) with a notification
 chime:
 
-- **DM / group DM message**: `Alex: are you on tonight?`
+- **DM / group DM message**: `Alex: are you on tonight?` — shows the sender's avatar; while the
+  notification is live and the phone is away, pressing **Up** (keyboard, D-pad or the game's
+  prompt) dismisses it and opens Vicord at that conversation
 - **Server @mention**: `Alex mentioned you in #general: @you …` (ordinary server messages do not
-  notify)
-- **Incoming 1-to-1 call**: `Alex is calling you` — shown in the game's incoming-call notification
-  style (green call badge)
-- **Incoming group call**: `Alex started a group call · Alex, Sam, Jo` (first three names, then
-  ` +N` if more) — same incoming-call notification style
+  notify) — same sender avatar and **Up**-to-open behaviour
+- **Incoming 1-to-1 call**: rings on the game's own incoming-call screen with its ringtone (native
+  answer/decline/hang-up synced with Discord); if the calls interface is unavailable it falls back
+  to an incoming-call notification `Alex is calling you` (green call badge) with the chime
+- **Incoming group call**: likewise rings on the game's own incoming-call screen; the fallback
+  notification reads `Alex started a group call · Alex, Sam, Jo` (first three names, then ` +N` if
+  more) in the incoming-call notification style
 
 A notification is suppressed for the conversation you currently have open on the phone (closing
 the phone or leaving that chat lets its notifications appear again). Only DM and @mention
-notifications (and the helper's unread count) set the tile unread dot; incoming-call notifications
-only show the notification and chime. **Server voice-channel activity never raises a notification
-or sound** — it only shows inside Vicord's channel list, the same way real Discord does not notify
-for server voice channels. Each message or call event raises at most one notification and one
-chime.
+notifications (and the helper's unread count) set the tile unread dot; incoming-call fallback
+notifications only show the notification and chime. **Server voice-channel activity never raises a
+notification or sound** — it only shows inside Vicord's channel list (connected members with
+avatars, plus the green voice badge on the server), the same way real Discord does not notify for
+server voice channels. Each message or call event raises at most one notification and one chime.
 
 The native feed is ported from VISE's verified GTA VI 1.0.2.1 implementation (MIT) using PengVIn's
 guarded memory/Win64-call APIs. Vicord's notification labels are served by joining PengVIn's
@@ -190,8 +209,12 @@ In **Pause → Settings → PengVIn → Mods → Vicord**:
 
 - **No game saves, Contacts or the built-in Messages app** are read or written. Vicord's own
   settings and login live only in `<mods folder>/.pengvin/data/vicord/`.
-- No game calling API, phone-line state or phone close/put-away key injection: Discord voice is
-  background audio through PengVIn's audio stream, not the game's call system.
+- **Incoming calls use PengVIn's calls interface** (`host->calls`, ABI 1.9) so the game shows its
+  own incoming-call UI and ringtone, kept in sync with Discord (answer/decline/hang-up on either
+  side). **Outgoing calls and server voice channels never use the game call UI** — they stay in
+  Vicord's call bar and background audio stream.
+- The phone's close/put-away key is never injected, the phone is never closed or lowered by
+  Vicord, and the game's phone-line state (`host->line`) is never touched.
 - No telemetry.
 - While Vicord is open, the title's leftover phone-home prompts (SELECT / REMINDERS / EXIT) at the
   bottom-right are hidden and restored when Vicord closes, using the same verified approach as
@@ -215,10 +238,11 @@ In **Pause → Settings → PengVIn → Mods → Vicord**:
 
 ## Package files
 
-- `mod.toml` — PengVIn native mod manifest (`abi = "1.7"`, `network = true`).
+- `mod.toml` — PengVIn native mod manifest (`abi = "1.9"`, `network = true`).
 - `libvicord.so` — native mod: phone tile, Discord-mobile UI, input, helper supervision, native
-  game notification feed (with simple toast fallback), notification chime, background audio stream
-  playback, prompt guard.
+  game notification feed (with simple toast fallback) and interactive **Up** prompt, title
+  incoming-call sync via `host->calls`, notification chime, background audio stream playback,
+  prompt guard.
 - `vicord-helper` — Rust helper (vendored Serein crates + Vicord bridge): Discord login, gateway,
   text, voice, images, login page and local data folder (`--data-dir`). Started only through
   PengVIn's network-enabled program runner; exits when its stdin closes.

@@ -62,7 +62,7 @@ All JSON commands/events are documented in `specs/vicord/protocol.md`.
 | --- | --- |
 | `src/main.rs` | Arg parsing, tokio runtime, stdin reader thread, image worker glue, `--selftest`. |
 | `src/protocol.rs` | Framing, serialised stdout writer (`Output`), JSON/PCM/image encoders. |
-| `src/controller.rs` | Owns `client_core::State` on a dedicated thread; handles mod commands; emits `status`, `login`, `dms_home`, `friends`, `guild`, `channel`, `message`, `messages_more`, `call`, `typing`, `notify`, `unread`, `error`, `toast`, `pong`. Reconnect/backoff and sign-out/auth-required policy live here. |
+| `src/controller.rs` | Owns `client_core::State` on a dedicated thread; handles mod commands; emits `status`, `login`, `dms_home`, `friends`, `guild`, `channel`, `message`, `messages_more`, `call`, `typing`, `notify`, `unread`, `error`, `toast`, `pong` (also loads `guild_folders` after READY and refreshes Home on folder/voice changes). Reconnect/backoff and sign-out/auth-required policy live here. |
 | `src/net.rs` | One authenticated session on the tokio runtime: `discord_api::DiscordApi` (serialised write worker + concurrent reads) and `discord_gateway::run_with_voice` (gateway + voice signaling). |
 | `src/viewmodel.rs` | Pure projection from `client_core::State` to protocol JSON: DM/group rows, friends, server channels with voice members, channel snapshots/messages (markdown raw text, custom emoji as `:name:`, reply author, mentions, `[image]`/`[video]`/`[file]` placeholders), unread/mention counts, notification/toast decisions. |
 | `src/session.rs` | PC sign-in flow: Serein `LoginApi` (email/password + TOTP/SMS/backup MFA), `RemoteAuth` QR loop (auto-refreshes expired codes), token entry; REST `/users/@me` validation (bots rejected); token saved only after gateway READY. |
@@ -121,8 +121,19 @@ token is).
 - Unread: `client_core::State` / `read_state` service counts plus locally observed activity;
   opening a conversation sends the normal Discord ack (`MarkRead`). `unread.total` sums unread
   counts for the phone tile dot.
+- Server rail: `dms_home.servers` follows Discord's saved server/folder layout from Serein's
+  `guild_folders` (loaded with `Command::GuildFolders` after READY; each folder's `guild_ids`
+  flattened in order, unknown ids skipped, remaining guilds appended in READY order; fallback is
+  READY order when no layout is known). Each server carries `voice_active` (true when the guild
+  voice roster has entries or the active call belongs to that guild), refreshed live while Home
+  is visible. Guild voice channel rows carry `member_details: [{name, avatar}]` alongside
+  `members` names (`avatar` is a 48×48 image id, 0 when unknown; own entry uses the account
+  avatar). The DM/group `call` object carries `avatar` (group icon or caller avatar; 0 for guild
+  calls/idle).
 - Notifications (one `notify` per event, texts trimmed to ≤ 200 chars; the full formatted toast
-  text is in `title`, which is what the mod shows, with the preview/detail in `text`):
+  text is in `title`, which is what the mod shows, with the preview/detail in `text`; every
+  notify also carries `channel` — the conversation id — and `avatar` — sender/caller image id or
+  0):
   - new DM / group DM message → `kind:"dm"`, title = `"Author: preview"`, text = preview
     (preview ≤ 120 chars);
   - server message that mentions the account (`@user` or `@everyone`) → `kind:"mention"`,

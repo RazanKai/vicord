@@ -1,8 +1,8 @@
 name = "Vicord"
-version = "0.1.0"
+version = "0.2.0"
 author = "nazar"
 description = "Discord in the in-game phone: DMs, servers, text and background voice calls."
 library = "libvicord.so"
-abi = "1.7"
+abi = "1.9"
 network = true
 enabled = false

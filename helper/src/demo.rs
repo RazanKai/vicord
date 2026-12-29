@@ -149,6 +149,7 @@ struct DemoCall {
 	guild: String,
 	channel: String,
 	participants: Vec<String>,
+	avatar: u32,
 	started_at: u64,
 	muted: bool,
 	privacy_code: String,
@@ -165,6 +166,7 @@ impl DemoCall {
 			guild: String::new(),
 			channel: String::new(),
 			participants: Vec::new(),
+			avatar: 0,
 			started_at: 0,
 			muted,
 			privacy_code: String::new(),
@@ -181,6 +183,7 @@ impl DemoCall {
 			"guild": self.guild,
 			"channel": self.channel,
 			"participants": self.participants,
+			"avatar": self.avatar,
 			"started_at": self.started_at,
 			"muted": self.muted,
 			"privacy_code": self.privacy_code,
@@ -527,13 +530,23 @@ impl Demo {
 		self.output.send_json(&value);
 	}
 
-	fn emit_notify(&self, kind: &str, title: &str, text: &str, duration_ms: u32) {
+	fn emit_notify(
+		&self,
+		kind: &str,
+		title: &str,
+		text: &str,
+		duration_ms: u32,
+		channel: &str,
+		avatar: u32,
+	) {
 		self.output.send_json(&json!({
 			"t": "notify",
 			"kind": kind,
 			"title": crate::viewmodel::truncate_chars(title, 200),
 			"text": crate::viewmodel::truncate_chars(text, 200),
 			"duration_ms": duration_ms,
+			"channel": channel,
+			"avatar": avatar,
 		}));
 	}
 
@@ -578,6 +591,10 @@ impl Demo {
 			.map(|guild| {
 				let unread: u32 = guild.channels.iter().map(|channel| channel.unread).sum();
 				let mention = guild.channels.iter().any(|channel| channel.mention);
+				let voice_active = guild.channels.iter().any(|channel| {
+					channel.kind == "voice"
+						&& (!channel.members.is_empty() || self.guild_call_here(channel.id))
+				});
 				json!({
 					"id": guild.id,
 					"name": guild.name,
@@ -585,6 +602,7 @@ impl Demo {
 					"color": 0,
 					"unread": unread,
 					"mention": mention,
+					"voice_active": voice_active,
 				})
 			})
 			.collect();
@@ -641,6 +659,21 @@ impl Demo {
 				if channel.kind == "voice" && self.guild_call_here(channel.id) {
 					members.push(OWN_NAME.to_owned());
 				}
+				let member_details: Vec<Value> = if channel.kind == "voice" {
+					members
+						.iter()
+						.map(|name| {
+							let avatar = USERS
+								.iter()
+								.find(|user| user.name == name)
+								.map(|user| user.image)
+								.unwrap_or(0);
+							json!({"name": name, "avatar": avatar})
+						})
+						.collect()
+				} else {
+					Vec::new()
+				};
 				json!({
 					"id": channel.id,
 					"name": channel.name,
@@ -648,6 +681,7 @@ impl Demo {
 					"unread": channel.unread,
 					"mention": channel.mention,
 					"members": members,
+					"member_details": member_details,
 				})
 			})
 			.collect();
@@ -1037,6 +1071,7 @@ impl Demo {
 			guild: String::new(),
 			channel: String::new(),
 			participants: names,
+			avatar: dm.icon,
 			started_at: 0,
 			muted: self.call.muted,
 			privacy_code: String::new(),
@@ -1100,6 +1135,7 @@ impl Demo {
 			guild: demo_guild.name.to_owned(),
 			channel: demo_channel.name.to_owned(),
 			participants,
+			avatar: 0,
 			started_at: 0,
 			muted: self.call.muted,
 			privacy_code: "DEMO-1234".into(),
@@ -1207,6 +1243,7 @@ impl Demo {
 			guild: String::new(),
 			channel: String::new(),
 			participants: names.clone(),
+			avatar: dm.icon,
 			started_at: 0,
 			muted: self.call.muted,
 			privacy_code: String::new(),
@@ -1223,9 +1260,18 @@ impl Demo {
 				&format!("{caller} started a group call · {shown}"),
 				"",
 				6000,
+				dm.id,
+				dm.icon,
 			);
 		} else {
-			self.emit_notify("call_dm", &format!("{caller} is calling you"), "", 6000);
+			self.emit_notify(
+				"call_dm",
+				&format!("{caller} is calling you"),
+				"",
+				6000,
+				dm.id,
+				dm.icon,
+			);
 		}
 		self.emit_channel_for_call();
 	}
@@ -1311,6 +1357,8 @@ impl Demo {
 						&format!("{}: {}", message.author, message.text),
 						&message.text,
 						4500,
+						&channel,
+						message.image,
 					);
 					self.emit_unread();
 					if matches!(self.view, View::Dms) {
@@ -1402,7 +1450,14 @@ impl Demo {
 			}));
 		} else {
 			dm.unread = dm.unread.saturating_add(1);
-			self.emit_notify("dm", &format!("Sam: {}", message.text), &message.text, 4500);
+			self.emit_notify(
+				"dm",
+				&format!("Sam: {}", message.text),
+				&message.text,
+				4500,
+				DM_SAM,
+				IMG_SAM,
+			);
 			self.emit_unread();
 			if matches!(self.view, View::Dms) {
 				self.emit_dms_home();
@@ -1450,6 +1505,8 @@ impl Demo {
 				&format!("Mia mentioned you in #general: {}", message.text),
 				&format!("Mia mentioned you: {}", message.text),
 				4500,
+				CH_GENERAL,
+				IMG_MIA,
 			);
 			self.emit_unread();
 			match &self.view {
@@ -1560,6 +1617,16 @@ mod tests {
 		let lounge = channels.iter().find(|c| c["id"] == CH_LOUNGE).unwrap();
 		assert_eq!(lounge["type"], "voice");
 		assert_eq!(lounge["members"], json!(["Alex", "Sam"]));
+		assert_eq!(
+			lounge["member_details"],
+			json!([
+				{"name": "Alex", "avatar": IMG_ALEX},
+				{"name": "Sam", "avatar": IMG_SAM}
+			])
+		);
+		for server in home["servers"].as_array().unwrap() {
+			assert_eq!(server["voice_active"], true);
+		}
 
 		let events = h.send(json!({"t": "open", "view": "channel", "id": DM_ALEX}));
 		let channel = events.iter().find(|e| e["t"] == "channel").unwrap();
@@ -1615,6 +1682,8 @@ mod tests {
 			.unwrap();
 		assert!(notify["title"].as_str().unwrap().starts_with("Sam: "));
 		assert!(notify["title"].as_str().unwrap().contains("online tonight"));
+		assert_eq!(notify["channel"], DM_SAM);
+		assert_eq!(notify["avatar"], IMG_SAM);
 		assert!(events.iter().any(|e| e["t"] == "unread" && e["total"].as_u64().unwrap() > 3));
 	}
 
@@ -1627,14 +1696,21 @@ mod tests {
 		assert_eq!(call["state"], "ringing_in");
 		assert_eq!(call["kind"], "dm");
 		assert_eq!(call["title"], "Alex");
+		assert_eq!(call["avatar"], IMG_ALEX);
 		let notify = events.iter().find(|e| e["t"] == "notify").unwrap();
 		assert_eq!(notify["kind"], "call_dm");
 		assert_eq!(notify["title"], "Alex is calling you");
+		assert_eq!(notify["channel"], DM_ALEX);
+		assert_eq!(notify["avatar"], IMG_ALEX);
 
 		let events = h.send(json!({"t": "demo_incoming", "kind": "group"}));
+		let call = events.iter().find(|e| e["t"] == "call").unwrap();
+		assert_eq!(call["avatar"], IMG_GROUP);
 		let notify = events.iter().find(|e| e["t"] == "notify").unwrap();
 		assert_eq!(notify["kind"], "call_group");
 		assert_eq!(notify["title"], "Alex started a group call · Alex, Sam, Jo +1");
+		assert_eq!(notify["channel"], DM_GROUP);
+		assert_eq!(notify["avatar"], IMG_GROUP);
 
 		// Answer → connecting → connected, then PCM frames flow.
 		let events = h.send(json!({"t": "call_answer"}));
@@ -1667,6 +1743,7 @@ mod tests {
 		assert_eq!(call["kind"], "dm");
 		assert_eq!(call["title"], "Alex");
 		assert_eq!(call["subtitle"], "Voice call");
+		assert_eq!(call["avatar"], IMG_ALEX);
 		assert!(!events.iter().any(|e| e["t"] == "notify"));
 		h.demo.pending_call.as_mut().unwrap().at = Instant::now() - Duration::from_millis(1);
 		h.demo.tick();
@@ -1684,6 +1761,7 @@ mod tests {
 		assert_eq!(call["kind"], "guild");
 		assert_eq!(call["title"], "#Lounge");
 		assert_eq!(call["subtitle"], "Neon Riders");
+		assert_eq!(call["avatar"], 0);
 		assert_eq!(call["channel"], "Lounge");
 		assert_eq!(call["guild"], "Neon Riders");
 		assert!(call["participants"].as_array().unwrap().contains(&json!("Alex")));

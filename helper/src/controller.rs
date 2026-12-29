@@ -298,6 +298,8 @@ impl Controller {
 			"title": viewmodel::truncate_chars(&spec.title, viewmodel::TOAST_MAX_CHARS),
 			"text": viewmodel::truncate_chars(&spec.text, viewmodel::TOAST_MAX_CHARS),
 			"duration_ms": spec.duration_ms,
+			"channel": spec.channel.to_string(),
+			"avatar": spec.avatar,
 		}));
 	}
 
@@ -337,6 +339,7 @@ impl Controller {
 			&self.state,
 			self.privacy_code(),
 			self.muted_pref,
+			&self.images,
 			started_at,
 		)
 	}
@@ -348,6 +351,10 @@ impl Controller {
 			let mut event = value;
 			event["t"] = json!("call");
 			self.output.send_json(&event);
+			// The server rail's voice_active badge depends on the active call.
+			if matches!(self.view, View::Dms) && self.conn == ConnState::Online {
+				self.emit_dms_home();
+			}
 		}
 	}
 
@@ -624,10 +631,16 @@ impl Controller {
 		let mut resumed = false;
 		let mut read_state = false;
 		let mut channels_changed = false;
+		let mut folders_changed = false;
+		let mut voice_event_seen = false;
 		let mut patch_channel: Option<Id> = None;
 
 		match &event {
-			Event::Voice(voice_event) => self.observe_voice_event(voice_event),
+			Event::Voice(voice_event) => {
+				voice_event_seen = true;
+				self.observe_voice_event(voice_event);
+			}
+			Event::GuildFolders(_) => folders_changed = true,
 			Event::Message(message) => incoming_message = Some(message.clone()),
 			Event::SendResult {
 				result: Ok(message), ..
@@ -684,6 +697,9 @@ impl Controller {
 				_ => {}
 			}
 		}
+		if folders_changed && matches!(self.view, View::Dms) {
+			self.emit_dms_home();
+		}
 
 		if let Some(message) = incoming_message {
 			self.observe_message(message);
@@ -737,6 +753,10 @@ impl Controller {
 
 		self.after_voice_state();
 		self.emit_call_if_changed(false);
+		if voice_event_seen && matches!(self.view, View::Dms) && self.conn == ConnState::Online {
+			// Server rail voice badges follow roster and call changes while Home is visible.
+			self.emit_dms_home();
+		}
 		self.emit_unread_if_changed(false);
 		self.emit_typing_if_changed();
 	}
@@ -751,9 +771,12 @@ impl Controller {
 		if !author.is_empty() {
 			self.known_names.insert(message.author.id, author);
 		}
-		if let Some(spec) =
-			viewmodel::notify_for_message(&self.state, &message, self.open_conversation())
-		{
+		if let Some(spec) = viewmodel::notify_for_message(
+			&self.state,
+			&message,
+			self.open_conversation(),
+			&self.images,
+		) {
 			self.send_notify(spec);
 		}
 		// Only a conversation that is actually open on the phone gets live message events and
@@ -805,6 +828,12 @@ impl Controller {
 		self.emit_unread_if_changed(true);
 		self.emit_call_if_changed(false);
 		self.request_missing_previews();
+		// Discord's saved server/folder order arrives as an ordinary read command.
+		if let Some(command) = self.state.load_guild_folders()
+			&& let Some(net) = &self.net
+		{
+			net.send_command(command);
+		}
 
 		match self.view.clone() {
 			View::Dms => self.emit_dms_home(),
@@ -988,7 +1017,7 @@ impl Controller {
 		if incoming != self.last_incoming {
 			self.last_incoming = incoming;
 			if let Some(channel) = incoming
-				&& let Some(spec) = viewmodel::incoming_call_notify(&self.state, channel)
+				&& let Some(spec) = viewmodel::incoming_call_notify(&self.state, channel, &self.images)
 			{
 				self.send_notify(spec);
 			}
@@ -1992,6 +2021,8 @@ mod tests {
 
 	#[test]
 	fn notification_and_mark_read_policy_follows_open_channel_only() {
+		let (jobs, _job_rx) = tokio::sync::mpsc::unbounded_channel();
+		let images = Registry::new(jobs);
 		let state = test_support::demo_state();
 		let dm = test_support::message(501, Id(22));
 		let mention = mention_from_other(&state);
@@ -2003,10 +2034,10 @@ mod tests {
 		assert!(should_auto_mark_read(&open, Some(Id(22)), Id(22)));
 		assert!(should_auto_mark_read(&open, Some(Id(99)), Id(22)) == false);
 		assert!(
-			viewmodel::notify_for_message(&state, &dm, suppressed_conversation(&open)).is_none()
+			viewmodel::notify_for_message(&state, &dm, suppressed_conversation(&open), &images).is_none()
 		);
 		assert!(
-			viewmodel::notify_for_message(&state, &mention, suppressed_conversation(&open)).is_some()
+			viewmodel::notify_for_message(&state, &mention, suppressed_conversation(&open), &images).is_some()
 		);
 
 		// App closed (phone away): same channel id is no longer open → notify, no mark-read.
@@ -2014,15 +2045,15 @@ mod tests {
 		assert_eq!(closed, View::Closed);
 		assert_eq!(suppressed_conversation(&closed), None);
 		assert!(!should_auto_mark_read(&closed, Some(Id(22)), Id(22)));
-		let spec = viewmodel::notify_for_message(&state, &dm, suppressed_conversation(&closed))
+		let spec = viewmodel::notify_for_message(&state, &dm, suppressed_conversation(&closed), &images)
 			.expect("closed app must notify for DMs");
 		assert_eq!(spec.kind, "dm");
 		let spec =
-			viewmodel::notify_for_message(&state, &mention, suppressed_conversation(&closed))
+			viewmodel::notify_for_message(&state, &mention, suppressed_conversation(&closed), &images)
 				.expect("closed app must notify for mentions");
 		assert_eq!(spec.kind, "mention");
 		assert!(
-			viewmodel::notify_for_message(&state, &ordinary, suppressed_conversation(&closed))
+			viewmodel::notify_for_message(&state, &ordinary, suppressed_conversation(&closed), &images)
 				.is_none(),
 			"ordinary server messages never notify"
 		);
@@ -2031,23 +2062,23 @@ mod tests {
 		let open_other = View::Channel(Id(20));
 		assert!(should_auto_mark_read(&open_other, Some(22).map(Id), Id(22)) == false);
 		assert!(
-			viewmodel::notify_for_message(&state, &dm, suppressed_conversation(&open_other)).is_some()
+			viewmodel::notify_for_message(&state, &dm, suppressed_conversation(&open_other), &images).is_some()
 		);
 		for view in [View::Dms, View::Friends, View::Guild(Id(10))] {
 			assert_eq!(suppressed_conversation(&view), None);
 			assert!(!should_auto_mark_read(&view, Some(Id(22)), Id(22)));
-			let spec = viewmodel::notify_for_message(&state, &dm, suppressed_conversation(&view))
+			let spec = viewmodel::notify_for_message(&state, &dm, suppressed_conversation(&view), &images)
 				.expect("dm must notify outside the open conversation");
 			assert_eq!(spec.kind, "dm");
 		}
 		// Mention while viewing that exact server channel is suppressed; another channel notifies.
 		let open_general = View::Channel(Id(20));
 		assert!(
-			viewmodel::notify_for_message(&state, &mention, suppressed_conversation(&open_general))
+			viewmodel::notify_for_message(&state, &mention, suppressed_conversation(&open_general), &images)
 				.is_none()
 		);
 		assert!(
-			viewmodel::notify_for_message(&state, &mention, suppressed_conversation(&open)).is_some()
+			viewmodel::notify_for_message(&state, &mention, suppressed_conversation(&open), &images).is_some()
 		);
 	}
 
@@ -2200,6 +2231,103 @@ mod tests {
 			classify_terminal(false, true, Failure::Expired),
 			TerminalOutcome::AuthRequired
 		);
+	}
+
+	#[test]
+	fn ready_loads_guild_folders_and_event_reorders_server_rail() {
+		let (mut controller, rx, _runtime) = test_controller();
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		state.auth = AuthState::Authenticated;
+		state.gateway_connected = true;
+		let template = state.guilds[0].clone();
+		for (id, name) in [(11u64, "Alpha"), (12, "Beta")] {
+			let mut guild = template.clone();
+			guild.id = Id(id);
+			guild.name = name.into();
+			guild.icon = None;
+			state.guilds.push(guild);
+		}
+		state.invalidate_navigation();
+		// READY wiring: load_guild_folders yields the read command and marks it pending.
+		let command = state.load_guild_folders();
+		assert!(matches!(command, Some(CoreCommand::GuildFolders(None))));
+		assert!(state.folders_pending);
+		controller.state = state;
+		controller.conn = ConnState::Online;
+		controller.active_connection = Some(4);
+		controller.view = View::Dms;
+		let _ = drain_json(&rx);
+		let settings = model::guild_folders::Settings {
+			folders: vec![model::guild_folders::Folder {
+				id: Some(1),
+				guild_ids: vec![Id(12), Id(11)],
+				name: None,
+				color: None,
+			}],
+			version: 1,
+		};
+		let generation = controller.state.generation;
+		controller.handle(AppMsg::Net(NetMsg::Event {
+			connection: 4,
+			generation,
+			event: Event::GuildFolders(Ok(settings)),
+		}));
+		assert!(controller.state.guild_folders.is_some());
+		let events = drain_json(&rx);
+		let home = events
+			.iter()
+			.rev()
+			.find(|event| event["t"] == "dms_home")
+			.expect("GuildFolders event must re-emit dms_home on Home");
+		let ids: Vec<&str> = home["servers"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|server| server["id"].as_str().unwrap())
+			.collect();
+		assert_eq!(ids, vec!["12", "11", "10"]);
+		assert!(home["servers"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|server| server["voice_active"] == false));
+	}
+
+	#[test]
+	fn voice_updates_refresh_home_voice_badge() {
+		let (mut controller, rx, _runtime) = test_controller();
+		let mut state = test_support::voice_demo_state();
+		state.demo = false;
+		state.auth = AuthState::Authenticated;
+		state.gateway_connected = true;
+		controller.state = state;
+		controller.conn = ConnState::Online;
+		controller.active_connection = Some(5);
+		controller.view = View::Dms;
+		let _ = drain_json(&rx);
+		let generation = controller.state.generation;
+		controller.handle(AppMsg::Net(NetMsg::Event {
+			connection: 5,
+			generation,
+			event: Event::Voice(client_core::voice::Event::Snapshot {
+				partial: true,
+				guild: Some(Id(10)),
+				participants: vec![],
+			}),
+		}));
+		let events = drain_json(&rx);
+		let home = events
+			.iter()
+			.find(|event| event["t"] == "dms_home")
+			.expect("voice roster update must re-emit dms_home on Home");
+		let server = home["servers"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|server| server["id"] == "10")
+			.unwrap();
+		assert_eq!(server["voice_active"], true);
 	}
 
 	#[test]

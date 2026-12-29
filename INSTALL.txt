@@ -7,7 +7,8 @@ WHAT IS IN THIS FOLDER
 - INSTALL.txt           this file
 
 WHAT YOU NEED
-- GTA VI 1.0.2.1 with PengVIn for Linux (native mod interface 1.7 or newer; tested with 1.10).
+- GTA VI 1.0.2.1 with PengVIn for Linux (native mod interface 1.9 or newer for the calls
+  interface; tested with 1.10).
 - A Discord account of your own (Vicord signs in as your personal account; it is a personal-use
   third-party client, not a bot).
 - Your PC connected to the internet (the game itself stays offline-isolated; PengVIn's
@@ -49,14 +50,22 @@ USING VICORD IN GAME
 - Calls and server voice channels run in the background while you keep playing. Sound comes
   through the game audio (headphones or speakers), your PC microphone sends your voice.
   Microphone noise suppression (RNNoise) is on; echo cancellation is not included, so headphones
-  are recommended. There is no hold-to-your-ear call animation or game call screen.
-- All call controls (Answer, Decline, Mute, Hang up) live only inside the Vicord phone app.
-  Closing Vicord or putting the phone away keeps the call connected.
-- Incoming DMs, @mentions, 1-to-1 calls ("Alex is calling you") and group calls
-  ("Alex started a group call · Alex, Sam, Jo") appear in the game's own bottom-right phone
-  notification pill (incoming-call style for calls) with a short chime. Server voice-channel
-  activity never shows a notification. If notifications ever appear as the small corner toast
-  instead, check .../PengVIn/mods/.pengvin/logs/vicord.log for "game notify" lines and tell me.
+  are recommended.
+- Incoming 1-to-1 and group calls ring on the game's own incoming-call screen and ringtone: press
+  Up to answer, or decline/hang up with the game's call controls. The same call also shows
+  Vicord's in-app Answer/Decline card; actions on either side stay synced with Discord. If the
+  game's calls interface is unavailable, Vicord falls back to an incoming-call phone notification
+  ("Alex is calling you" / "Alex started a group call · Alex, Sam, Jo").
+- Outgoing DM/group calls and server voice channels are started and controlled inside Vicord (the
+  Call button in a chat, the voice channel in a server's channel list, and the Discord-style call
+  bar with Mute and red Hang up). Closing Vicord or putting the phone away keeps the call
+  connected, and the phone is never lowered automatically.
+- New DMs, @mentions and calls appear in the game's own bottom-right phone notification feed with
+  a short chime; message notifications show the sender's avatar, and while one is live with the
+  phone put away, pressing Up opens Vicord at that conversation. Server voice-channel activity
+  never shows a notification (it only shows the connected members and a green voice badge in
+  Vicord). If notifications ever appear as the small corner toast instead, check
+  .../PengVIn/mods/.pengvin/logs/vicord.log for "game notify" lines and tell me.
 - Settings buttons Reconnect, Sign out and Sign in again are in
   Pause -> Settings -> PengVIn -> Mods -> Vicord.
 

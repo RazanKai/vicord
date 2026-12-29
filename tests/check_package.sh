@@ -52,7 +52,7 @@ check_exec "$PKG/libvicord.so"
 check_exec "$PKG/vicord-helper"
 check_contains "$PKG/mod.toml" 'library = "libvicord.so"' "mod.toml library"
 check_contains "$PKG/mod.toml" 'network = true' "mod.toml network"
-check_contains "$PKG/mod.toml" 'abi = ' "mod.toml abi"
+check_contains "$PKG/mod.toml" 'abi = "1.9"' "mod.toml abi 1.9 (title calls interface)"
 check_contains "$PKG/mod.toml" 'name = "Vicord"' "mod.toml name"
 check_contains "$PKG/README.md" 'Vicord' "README title"
 

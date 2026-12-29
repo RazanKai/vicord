@@ -63,8 +63,10 @@ fn main() {
         ];
     }
 
+    let images = images::Registry;
+
     // 3 names: exact wording without any "+N" overflow suffix.
-    let spec = viewmodel::incoming_call_notify(&state, gid).expect("group call notify");
+    let spec = viewmodel::incoming_call_notify(&state, gid, &images).expect("group call notify");
     assert_eq!(spec.kind, "call_group");
     assert_eq!(
         spec.title, "Alex started a group call · Alex, Sam, Jo",
@@ -72,6 +74,8 @@ fn main() {
     );
     assert_eq!(spec.text, "");
     assert_eq!(spec.duration_ms, 6000);
+    assert_eq!(spec.channel, gid);
+    assert_eq!(spec.avatar, 0, "stub registry has no avatar images");
 
     // 4 names: first 3 names then " +1".
     state
@@ -81,7 +85,8 @@ fn main() {
         .unwrap()
         .recipients
         .push(mk_user(&base, 1004, "Mia"));
-    let spec4 = viewmodel::incoming_call_notify(&state, gid).expect("group call notify 4");
+    let spec4 =
+        viewmodel::incoming_call_notify(&state, gid, &images).expect("group call notify 4");
     assert_eq!(
         spec4.title, "Alex started a group call · Alex, Sam, Jo +1",
         "4-name group call title"
@@ -95,7 +100,8 @@ fn main() {
         .unwrap()
         .recipients
         .push(mk_user(&base, 1005, "Riley"));
-    let spec5 = viewmodel::incoming_call_notify(&state, gid).expect("group call notify 5");
+    let spec5 =
+        viewmodel::incoming_call_notify(&state, gid, &images).expect("group call notify 5");
     assert_eq!(
         spec5.title, "Alex started a group call · Alex, Sam, Jo +2",
         "5-name group call title"
@@ -109,9 +115,10 @@ fn main() {
         .find(|c| c.id == dm_id)
         .expect("DM fixture")
         .recipients = vec![mk_user(&base, 1001, "Alex")];
-    let dm = viewmodel::incoming_call_notify(&state, dm_id).expect("DM call notify");
+    let dm = viewmodel::incoming_call_notify(&state, dm_id, &images).expect("DM call notify");
     assert_eq!(dm.kind, "call_dm");
     assert_eq!(dm.title, "Alex is calling you");
+    assert_eq!(dm.channel, dm_id);
 
     println!("group_toast_rule: 3/4/5-name group call wording + DM wording exact");
 }

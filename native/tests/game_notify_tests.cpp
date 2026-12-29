@@ -43,6 +43,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -95,6 +96,21 @@ struct FakeHost {
     uintptr_t tls_block = 0;
     std::function<bool(uintptr_t, const uint64_t*, size_t, uint64_t*, uint32_t*)> call_stub;
     int call_total = 0;
+
+    bool include_memory_ext = true;
+    bool run_guarded_ok = true;
+    int run_guarded_calls = 0;
+
+    bool include_natives = true;
+    bool natives_on_script_thread = true;
+    uint64_t fail_native_hash = 0;
+    bool prompt_register_returns_zero = false;
+    uint64_t next_prompt_handle = 0x77AA;
+    struct NativeCall {
+        uint64_t hash;
+        std::vector<uint64_t> args;
+    };
+    std::vector<NativeCall> native_calls;
 
     void add_region(uintptr_t base, size_t size) { regions.push_back({base, size}); }
 
@@ -192,6 +208,42 @@ uint32_t f_detours_set_enabled(uintptr_t ctx, uint64_t handle, bool enabled) {
     return PENGVIN_HOOK_OK;
 }
 
+bool f_run_guarded(uintptr_t, pengvin_guarded_fn func, uintptr_t arg, uint32_t* out_signal,
+                   uintptr_t* out_addr) {
+    FakeHost* f = g_fake_host;
+    if (!f || !func || !f->run_guarded_ok) {
+        if (out_signal) *out_signal = 11;
+        if (out_addr) *out_addr = 0;
+        return false;
+    }
+    ++f->run_guarded_calls;
+    func(arg);
+    return true;
+}
+
+bool f_natives_invoke(uint64_t hash, const uint64_t* args, size_t argc, uint64_t* results,
+                      size_t result_cap) {
+    FakeHost* f = g_fake_host;
+    if (!f || !f->include_natives) return false;
+    FakeHost::NativeCall rec;
+    rec.hash = hash;
+    if (args && argc != 0) rec.args.assign(args, args + argc);
+    f->native_calls.push_back(rec);
+    if (f->fail_native_hash != 0 && f->fail_native_hash == hash) return false;
+    if (results && result_cap > 0) {
+        const size_t n = result_cap < 4 ? result_cap : 4;
+        for (size_t i = 0; i < n; ++i) results[i] = 0;
+        if (hash == 0xA5AE6BE6FB06821Bull && !f->prompt_register_returns_zero) {
+            results[0] = f->next_prompt_handle++;
+        }
+    }
+    return true;
+}
+
+bool f_natives_on_script_thread() {
+    return g_fake_host ? g_fake_host->natives_on_script_thread : false;
+}
+
 void f_log(uintptr_t ctx, pengvin_log_level_t level, pengvin_utf8_t msg) {
     FakeHost* f = reinterpret_cast<FakeHost*>(ctx);
     if (!f) return;
@@ -223,6 +275,14 @@ pengvin_host_api_t make_host(FakeHost& f) {
         host.detours.install = &f_detours_install;
         host.detours.remove = &f_detours_remove;
         host.detours.set_enabled = &f_detours_set_enabled;
+    }
+    if (f.include_memory_ext) {
+        host.memory_ext.ctx = reinterpret_cast<uintptr_t>(&f);
+        host.memory_ext.run_guarded = &f_run_guarded;
+    }
+    if (f.include_natives) {
+        host.natives.invoke = &f_natives_invoke;
+        host.natives.on_script_thread = &f_natives_on_script_thread;
     }
     return host;
 }
@@ -311,7 +371,8 @@ struct FakeBackend : game_notify::FeedBackend {
 // ---------------------------------------------------------------------------
 
 uint8_t* mmap_anon(size_t size) {
-    void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
 }
 
@@ -332,6 +393,19 @@ const Pat kPats[] = {
     {0xAEB590u, "56 48 83 EC 20 85 D2 89 CE 0F 44 D1 4C 89 C1 E8"},
     {0x1540FD0u, "56 48 83 EC 30 85 C9 0F 84 8D 00 00 00 89 CE"},
     {0x1A1B1D8u, "8B 05 6A 97 40 08 4C 8B 35 6B 97 40 08"},
+    // Picture registration symbols (VISE picture_symbols + hud.allocate).
+    {0x34BEB0u, "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 68"},
+    {0x1D5A370u, "56 48 83 EC 20 48 89 CE E8"},
+    {0x1D5A370u + 0x2Eu, "48 89 46 20 89 46 28 48 89 46 30 89 46 38"},
+    {0x5C061F0u,
+     "56 57 53 48 83 EC 30 48 89 CF 89 54 24 24 4C 89 C6 48 83 C1 20 31 DB 0F B7 47 28"},
+    {0x5C061F0u + 0x2Bu, "48 83 C7 30 4C 8D 44 24 28 89 DA 48 89 F9 49 89 30"},
+    {0x1D5A3E0u, "41 57 41 56 56 57 55 53 48 83 EC 28 48 89 CF 48 8B 09"},
+    {0x1D5A310u, "44 8B 91 98 00 00 00 49 89 D0 48 89 D0 31 D2"},
+    {0x503F4F0u, "41 56 56 57 53 48 83 EC 28 89 D6 89 CF E8"},
+    {0x25EFAF0u, "41 56 56 57 53 48 83 EC 28 48 8B 01 48 89 CF"},
+    {0x4FB0380u, "56 48 83 EC 20 66 B8 FF FF 66 F0 0F C1 41 46"},
+    {0x4F97130u, "BA 10 00 00 00 E9"},
 };
 
 void write_pattern(uint8_t* image, uint32_t rva, const char* pattern) {
@@ -371,6 +445,53 @@ constexpr uint32_t kRvaNotifyRemoved = 0x5E526E0u;
 constexpr uint32_t kRvaNew = 0x7CD470u;
 constexpr uint32_t kRvaArrayStore = 0x3DFDBB0u;
 constexpr uint32_t kRvaNewArray = 0xAEB590u;
+
+constexpr uint32_t kRvaPictureStore = 0xAB42E88u;
+constexpr uint32_t kRvaPictureStoreVtable = 0x61CF7C0u;
+constexpr uint32_t kRvaHudAllocate = 0x4F97130u;
+constexpr uint32_t kRvaPictureMakeDictionary = 0x1D5A370u;
+constexpr uint32_t kRvaPictureAddTexture = 0x5C061F0u;
+constexpr uint32_t kRvaPictureRegisterDictionary = 0x1D5A3E0u;
+constexpr uint32_t kRvaPictureKeyExists = 0x1D5A310u;
+constexpr uint32_t kRvaPictureSlotHolders = 0x503F4F0u;
+constexpr uint32_t kRvaPictureRemoveSlot = 0x25EFAF0u;
+constexpr uint32_t kRvaPictureReleaseTexture = 0x4FB0380u;
+constexpr uint32_t kRvaFakeDictDtor = 0x600000u;
+constexpr uint32_t kRvaPictureCreateTexture = 0x34BEB0u;
+
+constexpr uint64_t kPromptRegisterBegin = 0xA5AE6BE6FB06821Bull;
+constexpr uint64_t kPromptSetType = 0x6406DC4E0B5A3BAFull;
+constexpr uint64_t kPromptSetControlAction = 0x6B5F7DA74ACAD48Bull;
+constexpr uint64_t kPromptSetStandardMode = 0x66888BE43399A986ull;
+constexpr uint64_t kPromptSetAttribute = 0x1D1E7FC0A9F1892Aull;
+constexpr uint64_t kPromptEndRegistration = 0x5DD527460855D969ull;
+constexpr uint64_t kPromptDelete = 0xB2EC30A6FF121772ull;
+constexpr uint64_t kPromptActionPhone = 0x4CF871D0ull;
+
+struct CreateTextureRec {
+    int calls = 0;
+    uint64_t a0 = 0;
+    uint8_t desc[16] = {};
+    uint32_t a2 = 0;
+    uint32_t a3 = 0;
+    uint8_t source[40] = {};
+    uint32_t a5 = 0;
+    uint8_t a6 = 0;
+    uint8_t extra[0x30] = {};
+    uint64_t a8 = 0;
+    void* a9 = nullptr;
+};
+CreateTextureRec g_create_tex;
+bool g_create_texture_fail = false;
+bool g_create_texture_null_result = false;
+
+struct FakeGame;
+FakeGame* g_active_game = nullptr;
+
+extern "C" VICORD_MS_ABI void* fake_create_texture_impl(uint64_t a0, const void* a1, uint32_t a2,
+                                                        uint32_t a3, const void* a4, uint32_t a5,
+                                                        uint8_t a6, void* a7, uint64_t a8,
+                                                        void* a9);
 
 constexpr uint32_t kProviderName = 0x82EA56E5u;
 constexpr uint32_t kProviderClassHash = 0x16978FA7u;
@@ -425,9 +546,49 @@ struct FakeGame {
     std::vector<uint64_t> appended_calls;
     std::vector<std::pair<uint64_t, uint32_t>> removed_calls;
 
+    // Picture registration simulation.
+    bool allocate_returns_null = false;
+    bool add_texture_result = true;
+    bool register_dictionary_fails = false;
+    std::unordered_set<uint64_t> existing_picture_keys;
+    uint32_t slot_holders_result = 1;
+    uint32_t next_picture_slot = 7;
+    uint64_t dict_vtable = 0;
+    int allocate_calls = 0;
+    int make_dict_calls = 0;
+    int add_texture_calls = 0;
+    int register_dict_calls = 0;
+    int key_exists_calls = 0;
+    int release_texture_calls = 0;
+    int slot_holders_calls = 0;
+    int remove_slot_calls = 0;
+    int dict_dtor_calls = 0;
+    uint64_t last_alloc_size = 0;
+    uint64_t last_key_exists_store = 0;
+    uint64_t last_key_exists_key = 0;
+    uint64_t last_add_dict = 0;
+    uint64_t last_add_hash = 0;
+    uint64_t last_add_texture = 0;
+    uint64_t last_reg_store_ptr = 0;
+    uint64_t last_reg_slot_ptr = 0;
+    uint64_t last_reg_store_initial = 0;
+    uint64_t last_reg_slot_initial = 0;
+    uint64_t last_reg_key = 0;
+    uint64_t last_reg_dict = 0;
+    uint32_t last_reg_slot_written = 0;
+    uint64_t last_release_texture = 0;
+    uint64_t last_slot_holders_store = 0;
+    uint32_t last_slot_holders_slot = 0;
+    uint64_t last_remove_store_ptr = 0;
+    uint64_t last_remove_store_value = 0;
+    uint32_t last_remove_slot = 0;
+    uint64_t last_dtor_dict = 0;
+    int last_dtor_arg = 0;
+
     bool ok() const { return image && heap && cards; }
 
     void destroy() {
+        if (g_active_game == this) g_active_game = nullptr;
         if (image && image != MAP_FAILED) munmap(image, image_size);
         if (heap && heap != MAP_FAILED) munmap(heap, heap_size);
         if (cards && cards != MAP_FAILED) munmap(cards, cards_size);
@@ -479,11 +640,25 @@ struct FakeGame {
         fh.have_last_detour_desc = false;
         fh.last_detour_desc = pengvin_detour_desc_t{};
         fh.fake_original = 0;
+        fh.include_memory_ext = true;
+        fh.run_guarded_ok = true;
+        fh.run_guarded_calls = 0;
+        fh.include_natives = true;
+        fh.natives_on_script_thread = true;
+        fh.fail_native_hash = 0;
+        fh.prompt_register_returns_zero = false;
+        fh.next_prompt_handle = 0x77AA;
+        fh.native_calls.clear();
+
+        g_create_tex = CreateTextureRec{};
+        g_create_texture_fail = false;
+        g_create_texture_null_result = false;
 
         image = mmap_anon(image_size);
         heap = mmap_anon(heap_size);
         cards = mmap_anon(cards_size);
         if (!ok()) return false;
+        g_active_game = this;
         fh.add_region(reinterpret_cast<uintptr_t>(image), image_size);
         fh.add_region(reinterpret_cast<uintptr_t>(heap), heap_size);
         fh.add_region(reinterpret_cast<uintptr_t>(cards), cards_size);
@@ -492,6 +667,25 @@ struct FakeGame {
         const uint64_t heap_base = reinterpret_cast<uintptr_t>(heap);
 
         for (const auto& pat : kPats) write_pattern(image, pat.rva, pat.pattern);
+        // CText-like trampoline after CText::Get's 16-byte-equivalent prologue at create_texture.
+        {
+            uint8_t* at = image + kRvaPictureCreateTexture + 16u;
+            static const uint8_t code_prefix[] = {
+                0x48, 0x81, 0xC4, 0x68, 0x00, 0x00, 0x00,  // add rsp, 0x68
+                0x5B, 0x5D, 0x5F, 0x5E,                    // pop rbx/rbp/rdi/rsi
+                0x41, 0x5C, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F,  // pop r12-r15
+                0x48, 0xB8,                                // movabs rax, imm64
+            };
+            std::memcpy(at, code_prefix, sizeof(code_prefix));
+            const uintptr_t target = reinterpret_cast<uintptr_t>(&fake_create_texture_impl);
+            std::memcpy(at + sizeof(code_prefix), &target, sizeof(target));
+            at[sizeof(code_prefix) + 8] = 0xFF;
+            at[sizeof(code_prefix) + 9] = 0xE0;  // jmp rax
+        }
+        host->wr<uint64_t>(image_base + kRvaPictureStore,
+                           image_base + kRvaPictureStoreVtable);
+        dict_vtable = bump(0x10u);
+        host->wr<uint64_t>(dict_vtable, image_base + kRvaFakeDictDtor);
 
         program = heap_base;
         provider_class = program + 0x3A0260u;
@@ -617,6 +811,84 @@ struct FakeGame {
                     *out_rax = (resolved_object_ok && args[0] == provider_handle) ? provider : 0;
                 return true;
             }
+            case kRvaHudAllocate: {
+                ++allocate_calls;
+                last_alloc_size = args[0];
+                if (allocate_returns_null) {
+                    if (out_rax) *out_rax = 0;
+                    return true;
+                }
+                const uint64_t dict = bump(static_cast<size_t>(args[0] < 0x40u ? 0x40u : args[0]));
+                std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(dict)), 0,
+                            static_cast<size_t>(args[0] < 0x40u ? 0x40u : args[0]));
+                if (out_rax) *out_rax = dict;
+                return true;
+            }
+            case kRvaPictureMakeDictionary: {
+                ++make_dict_calls;
+                const uint64_t dict = args[0];
+                host->wr<uint64_t>(dict, dict_vtable);
+                host->wr<uint32_t>(dict + 0x18u, 1u);
+                return true;
+            }
+            case kRvaFakeDictDtor: {
+                ++dict_dtor_calls;
+                last_dtor_dict = args[0];
+                last_dtor_arg = static_cast<int>(args[1]);
+                return true;
+            }
+            case kRvaPictureAddTexture: {
+                ++add_texture_calls;
+                last_add_dict = args[0];
+                last_add_hash = args[1];
+                last_add_texture = args[2];
+                if (out_rax) *out_rax = add_texture_result ? 1u : 0u;
+                return true;
+            }
+            case kRvaPictureRegisterDictionary: {
+                ++register_dict_calls;
+                last_reg_store_ptr = args[0];
+                last_reg_slot_ptr = args[1];
+                last_reg_store_initial = host->rd<uint64_t>(static_cast<uintptr_t>(args[0]));
+                last_reg_slot_initial = host->rd<uint32_t>(static_cast<uintptr_t>(args[1]));
+                last_reg_key = args[2];
+                last_reg_dict = args[3];
+                if (!register_dictionary_fails) {
+                    const uint32_t slot = next_picture_slot++;
+                    host->wr<uint32_t>(static_cast<uintptr_t>(args[1]), slot);
+                    last_reg_slot_written = slot;
+                    existing_picture_keys.insert(args[2]);
+                }
+                return true;
+            }
+            case kRvaPictureKeyExists: {
+                ++key_exists_calls;
+                last_key_exists_store = args[0];
+                last_key_exists_key = args[1];
+                if (out_rax)
+                    *out_rax = existing_picture_keys.count(args[1]) != 0u ? 1u : 0u;
+                return true;
+            }
+            case kRvaPictureSlotHolders: {
+                ++slot_holders_calls;
+                last_slot_holders_store = args[0];
+                last_slot_holders_slot = static_cast<uint32_t>(args[1]);
+                if (out_rax) *out_rax = slot_holders_result;
+                return true;
+            }
+            case kRvaPictureRemoveSlot: {
+                ++remove_slot_calls;
+                last_remove_store_ptr = args[0];
+                last_remove_store_value =
+                    host->rd<uint64_t>(static_cast<uintptr_t>(args[0]));
+                last_remove_slot = static_cast<uint32_t>(args[1]);
+                return true;
+            }
+            case kRvaPictureReleaseTexture: {
+                ++release_texture_calls;
+                last_release_texture = args[0];
+                return true;
+            }
             default:
                 ++unknown_calls;
                 if (out_signal) *out_signal = 3;
@@ -632,6 +904,25 @@ struct FakeGame {
         return host->rd<uint64_t>(list_storage() + 0x28u + static_cast<uint64_t>(index) * 8u);
     }
 };
+
+extern "C" VICORD_MS_ABI void* fake_create_texture_impl(uint64_t a0, const void* a1, uint32_t a2,
+                                                        uint32_t a3, const void* a4, uint32_t a5,
+                                                        uint8_t a6, void* a7, uint64_t a8,
+                                                        void* a9) {
+    ++g_create_tex.calls;
+    g_create_tex.a0 = a0;
+    if (a1) std::memcpy(g_create_tex.desc, a1, 16);
+    g_create_tex.a2 = a2;
+    g_create_tex.a3 = a3;
+    if (a4) std::memcpy(g_create_tex.source, a4, 40);
+    g_create_tex.a5 = a5;
+    g_create_tex.a6 = a6;
+    if (a7) std::memcpy(g_create_tex.extra, a7, 0x30);
+    g_create_tex.a8 = a8;
+    g_create_tex.a9 = a9;
+    if (g_create_texture_fail || g_create_texture_null_result || !g_active_game) return nullptr;
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(g_active_game->bump(0x80u)));
+}
 
 std::string entry_text(uint32_t hash) {
     const char* text = game_notify::lookup_text(hash);
@@ -798,8 +1089,8 @@ void test_ctext_detour_install_paths() {
         CHECK(game_notify_init(&host));
         CHECK(!game_notify_available());  // armed; detour not installed before first tick
         CHECK(fake.detour_install_calls == 0);
-        CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000));
-        game_notify_tick();
+        CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000, std::string(), 0u));
+        game_notify_tick(false);
         CHECK(game_notify_available());
         CHECK(fake.detour_install_calls == 1);
         CHECK(fake.have_last_detour_desc);
@@ -823,8 +1114,8 @@ void test_ctext_detour_install_paths() {
 
         // Our text hashes resolve through the detour; foreign hashes reach the chain original.
         set_clock_for_tests(&fake_clock);
-        CHECK(game_notify_push(kKindSms, "Alex", "hi there", 4000));
-        game_notify_tick();
+        CHECK(game_notify_push(kKindSms, "Alex", "hi there", 4000, std::string(), 0u));
+        game_notify_tick(false);
         CHECK(game.list_count() == 1);
         const uint8_t* alex = vicord_ctext_get(nullptr, kTextHashFirst, 0u);
         CHECK(alex != nullptr);
@@ -847,7 +1138,7 @@ void test_ctext_detour_install_paths() {
         CHECK(fake.detour_last_disable_handle == 0x4242u);
         CHECK(fake.detour_last_disable_enabled == false);
         CHECK(fake.detour_remove_calls == 0);
-        CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000));
+        CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000, std::string(), 0u));
         game_notify_shutdown();  // idempotent: no second disable
         CHECK(fake.detour_disable_calls == 1);
         g_fake_host = nullptr;
@@ -872,15 +1163,15 @@ void test_ctext_detour_install_paths() {
         g_now = 710000;
         CHECK(game_notify_init(&host));
         set_clock_for_tests(&fake_clock);
-        game_notify_tick();
+        game_notify_tick(false);
         CHECK(!game_notify_available());
         CHECK(fake.detour_install_calls == 1);
         CHECK(fake.warnings == 1);
         CHECK(fake.logs.find("unavailable") != std::string::npos);
         CHECK(fake.logs.find("falling back") != std::string::npos);
-        CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000));
+        CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000, std::string(), 0u));
         const int lines = fake.log_lines;
-        game_notify_tick();
+        game_notify_tick(false);
         CHECK(fake.log_lines == lines);
         CHECK(fake.detour_install_calls == 1);
         game_notify_shutdown();
@@ -906,12 +1197,12 @@ void test_ctext_detour_install_paths() {
         g_now = 720000;
         CHECK(game_notify_init(&host));
         set_clock_for_tests(&fake_clock);
-        game_notify_tick();
+        game_notify_tick(false);
         CHECK(!game_notify_available());
         CHECK(fake.warnings == 1);
         CHECK(fake.logs.find("detour chains") != std::string::npos);
         CHECK(fake.logs.find("falling back") != std::string::npos);
-        CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000));
+        CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000, std::string(), 0u));
         game_notify_shutdown();
         g_fake_host = nullptr;
         set_clock_for_tests(nullptr);
@@ -1209,8 +1500,8 @@ void test_global_init_failure_paths() {
     // Null host.
     CHECK(!game_notify_init(nullptr));
     CHECK(!game_notify_available());
-    CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000));
-    game_notify_tick();
+    CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000, std::string(), 0u));
+    game_notify_tick(false);
     game_notify_shutdown();
 
     // Host without call_win64 (entry_smoke's minimal fake host): safe failure.
@@ -1225,8 +1516,8 @@ void test_global_init_failure_paths() {
         g_fake_host = &fake;
         CHECK(!game_notify_init(&host));
         CHECK(!game_notify_available());
-        CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000));
-        game_notify_tick();
+        CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000, std::string(), 0u));
+        game_notify_tick(false);
         game_notify_shutdown();
         g_fake_host = nullptr;
     }
@@ -1243,14 +1534,14 @@ void test_global_init_failure_paths() {
         g_fake_host = &fake;
         CHECK(game_notify_init(&host));
         CHECK(!game_notify_available());
-        game_notify_tick();
+        game_notify_tick(false);
         CHECK(!game_notify_available());
         CHECK(fake.warnings == 1);
         CHECK(fake.logs.find("unavailable") != std::string::npos);
         CHECK(fake.detour_install_calls == 0);
-        CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000));
+        CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000, std::string(), 0u));
         const int lines = fake.log_lines;
-        game_notify_tick();
+        game_notify_tick(false);
         CHECK(fake.log_lines == lines);
         game_notify_shutdown();
         g_fake_host = nullptr;
@@ -1274,21 +1565,21 @@ void test_fake_game_sms_and_call_flow() {
 
     CHECK(game_notify_init(&host));
     game_notify::set_clock_for_tests(&fake_clock);
-    game_notify_tick();
+    game_notify_tick(false);
     CHECK(game_notify_available());
     CHECK(fake.warnings == 0);
     CHECK(fake.logs.empty());
 
     // Empty body after cleaning is refused (caller falls back to toast).
-    CHECK(!game_notify_push(kKindSms, "Alex", "   ", 4000));
+    CHECK(!game_notify_push(kKindSms, "Alex", "   ", 4000, std::string(), 0u));
     CHECK(game.list_count() == 0);
 
     // Sanitizing + 255-byte UTF-8-safe clamp, verified through the stored text hashes.
     {
         std::string long_body;
         for (int i = 0; i < 100; ++i) long_body += "\xE2\x9C\x93";  // 3-byte check marks = 300 bytes
-        CHECK(game_notify_push(kKindSms, "  Alex \n", long_body, 4000));
-        game_notify_tick();
+        CHECK(game_notify_push(kKindSms, "  Alex \n", long_body, 4000, std::string(), 0u));
+        game_notify_tick(false);
         CHECK(game.list_count() == 1);
         const uint64_t storage = game.list_storage();
         const uint64_t outer = fake.rd<uint64_t>(storage + 0x28u);
@@ -1306,12 +1597,12 @@ void test_fake_game_sms_and_call_flow() {
         CHECK(btext.size() % 3u == 0u);
         for (const unsigned char c : btext) CHECK(c < 0x80u || c == 0xE2 || c == 0x9C || c == 0x93);
         g_now += 4000;
-        game_notify_tick();
+        game_notify_tick(false);
         CHECK(game.list_count() == 0);
         game_notify_shutdown();
         game_notify::set_clock_for_tests(nullptr);
         game_notify_init(&host);
-        game_notify_tick();
+        game_notify_tick(false);
         CHECK(game_notify_available());
     }
 
@@ -1333,13 +1624,13 @@ void test_fake_game_sms_and_call_flow() {
     g_now = 200000;
     CHECK(game_notify_init(&host2));
     game_notify::set_clock_for_tests(&fake_clock);
-    game_notify_tick();
+    game_notify_tick(false);
     CHECK(game_notify_available());
 
     // --- SMS (DM/mention) row: Message_Incoming + BodyText, no badge ---------------------
-    CHECK(game_notify_push(kKindSms, "Alex", "are you on tonight?", 4500));
+    CHECK(game_notify_push(kKindSms, "Alex", "are you on tonight?", 4500, std::string(), 0u));
     CHECK(g2.list_count() == 0);  // queued, not yet published
-    game_notify_tick();
+    game_notify_tick(false);
     CHECK(g2.list_count() == 1);
     CHECK(g2.new_array_calls == 2);  // first append grows the list (0->8) + inner 1-slot array
     CHECK(g2.lock_calls == g2.unlock_calls);
@@ -1417,11 +1708,11 @@ void test_fake_game_sms_and_call_flow() {
 
     // Expiry removes the row exactly at 4500 ms.
     g_now += 4499;
-    game_notify_tick();
+    game_notify_tick(false);
     CHECK(g2.list_count() == 1);
     CHECK(g2.removed_calls.empty());
     g_now += 1;
-    game_notify_tick();
+    game_notify_tick(false);
     CHECK(g2.list_count() == 0);
     CHECK(g2.removed_calls.size() == 1);
     CHECK(g2.removed_calls[0].first == g2.provider + 0x28u);
@@ -1435,8 +1726,8 @@ void test_fake_game_sms_and_call_flow() {
 
     // --- Call row: CondensedMessage + NOTIFICATION_PHONE_ACCEPT badge --------------------
     const uint32_t new_arrays_before = static_cast<uint32_t>(g2.new_array_calls);
-    CHECK(game_notify_push(kKindCall, "Alex is calling you", "Incoming voice call", 6000));
-    game_notify_tick();
+    CHECK(game_notify_push(kKindCall, "Alex is calling you", "Incoming voice call", 6000, std::string(), 0u));
+    game_notify_tick(false);
     CHECK(g2.list_count() == 1);
     CHECK(static_cast<uint32_t>(g2.new_array_calls) == new_arrays_before + 1u);
 
@@ -1472,8 +1763,8 @@ void test_fake_game_sms_and_call_flow() {
     CHECK(entry_text(kTextHashFirst + 3u) == "Incoming voice call");
 
     // Second call while the first is live goes into slot 1 (list already has room 8).
-    CHECK(game_notify_push(kKindCall, "Sam is calling you", "Incoming voice call", 6000));
-    game_notify_tick();
+    CHECK(game_notify_push(kKindCall, "Sam is calling you", "Incoming voice call", 6000, std::string(), 0u));
+    game_notify_tick(false);
     CHECK(g2.list_count() == 2);
     CHECK(static_cast<uint32_t>(g2.new_array_calls) == new_arrays_before + 2u);
     CHECK(g2.element(1) != 0);
@@ -1481,14 +1772,14 @@ void test_fake_game_sms_and_call_flow() {
     CHECK(fake2.rd<uint32_t>(g2.element(1) + 0x10u) == kCondensedMessage);
 
     // Duplicate while live does not append another row.
-    CHECK(game_notify_push(kKindCall, "Sam is calling you", "Incoming voice call", 6000));
-    game_notify_tick();
+    CHECK(game_notify_push(kKindCall, "Sam is calling you", "Incoming voice call", 6000, std::string(), 0u));
+    game_notify_tick(false);
     CHECK(g2.list_count() == 2);
 
     // Both expire together; both rows are removed.
     const size_t removed_before = g2.removed_calls.size();
     g_now += 6000;
-    game_notify_tick();
+    game_notify_tick(false);
     CHECK(g2.list_count() == 0);
     CHECK(g2.removed_calls.size() == removed_before + 2u);
     CHECK(fake2.rd<uint8_t>(g2.provider + 0x22u) == 0);
@@ -1496,20 +1787,20 @@ void test_fake_game_sms_and_call_flow() {
     CHECK(game_notify_available());
 
     // --- Shutdown removes a live row and disarms the hook -------------------------------
-    CHECK(game_notify_push(kKindSms, "", "hello", 4000));
-    game_notify_tick();
+    CHECK(game_notify_push(kKindSms, "", "hello", 4000, std::string(), 0u));
+    game_notify_tick(false);
     CHECK(g2.list_count() == 1);
     CHECK(entry_text(kTextHashFirst + 5u) == "Phone");  // empty header default
     game_notify_shutdown();
     CHECK(g2.list_count() == 0);
     CHECK(!game_notify_available());
-    CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000));
+    CHECK(!game_notify_push(kKindSms, "Alex", "hi", 4000, std::string(), 0u));
     CHECK(fake2.detour_disable_calls == 1);
     CHECK(fake2.detour_last_disable_handle == 0x4242u);
     CHECK(fake2.detour_last_disable_enabled == false);
     game_notify_shutdown();  // idempotent
     CHECK(fake2.detour_disable_calls == 1);
-    game_notify_tick();
+    game_notify_tick(false);
     CHECK(g2.list_count() == 0);
 
     g_fake_host = nullptr;
@@ -1534,14 +1825,14 @@ void test_fake_game_thread_zero() {
     g_now = 600000;
     CHECK(game_notify_init(&host));
     game_notify::set_clock_for_tests(&fake_clock);
-    game_notify_tick();
+    game_notify_tick(false);
     CHECK(game_notify_available());
-    CHECK(game_notify_push(kKindSms, "Alex", "hello", 2000));
-    game_notify_tick();
+    CHECK(game_notify_push(kKindSms, "Alex", "hello", 2000, std::string(), 0u));
+    game_notify_tick(false);
     CHECK(game.list_count() == 1);  // owner check skipped when thread id is 0
     CHECK(game.new_calls > 0);
     g_now += 2000;
-    game_notify_tick();
+    game_notify_tick(false);
     CHECK(game.list_count() == 0);
     game_notify_shutdown();
     g_fake_host = nullptr;
@@ -1568,24 +1859,24 @@ void test_fake_game_provider_missing_and_fault() {
         g_now = 300000;
         CHECK(game_notify_init(&host));
         game_notify::set_clock_for_tests(&fake_clock);
-        game_notify_tick();
+        game_notify_tick(false);
         CHECK(game_notify_available());
         CHECK(fake.warnings == 0);
 
-        CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000));
-        game_notify_tick();
+        CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000, std::string(), 0u));
+        game_notify_tick(false);
         CHECK(game.new_calls == 0);
         CHECK(game.list_count() == 0);
         CHECK(game_notify_available());  // still retrying while the item is live
 
         g_now += 4000;
-        game_notify_tick();
+        game_notify_tick(false);
         CHECK(!game_notify_available());
         CHECK(fake.warnings == 1);
         CHECK(fake.logs.find("falling back") != std::string::npos);
-        CHECK(!game_notify_push(kKindSms, "Alex", "hello", 4000));
+        CHECK(!game_notify_push(kKindSms, "Alex", "hello", 4000, std::string(), 0u));
         const int lines = fake.log_lines;
-        game_notify_tick();
+        game_notify_tick(false);
         CHECK(fake.log_lines == lines);
         game_notify_shutdown();
         g_fake_host = nullptr;
@@ -1609,15 +1900,15 @@ void test_fake_game_provider_missing_and_fault() {
         g_now = 400000;
         CHECK(game_notify_init(&host));
         game_notify::set_clock_for_tests(&fake_clock);
-        game_notify_tick();
+        game_notify_tick(false);
         CHECK(game_notify_available());
-        CHECK(game_notify_push(kKindCall, "Alex is calling you", "Incoming voice call", 6000));
-        game_notify_tick();
+        CHECK(game_notify_push(kKindCall, "Alex is calling you", "Incoming voice call", 6000, std::string(), 0u));
+        game_notify_tick(false);
         CHECK(!game_notify_available());
         CHECK(fake.warnings == 1);
         CHECK(fake.logs.find("faulted") != std::string::npos);
         CHECK(fake.logs.find("falling back") != std::string::npos);
-        CHECK(!game_notify_push(kKindCall, "Alex is calling you", "Incoming voice call", 6000));
+        CHECK(!game_notify_push(kKindCall, "Alex is calling you", "Incoming voice call", 6000, std::string(), 0u));
         game_notify_shutdown();
         CHECK(game.list_count() == 0);
         g_fake_host = nullptr;
@@ -1641,18 +1932,835 @@ void test_fake_game_provider_missing_and_fault() {
         g_now = 500000;
         CHECK(game_notify_init(&host));
         game_notify::set_clock_for_tests(&fake_clock);
-        game_notify_tick();
+        game_notify_tick(false);
         CHECK(game_notify_available());
-        CHECK(!game_notify_push(kKindSms, "Alex", "   ", 4000));
-        CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000));
-        game_notify_tick();
+        CHECK(!game_notify_push(kKindSms, "Alex", "   ", 4000, std::string(), 0u));
+        CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000, std::string(), 0u));
+        game_notify_tick(false);
         CHECK(game.new_calls == 0);
         g_now += 4000;
-        game_notify_tick();
+        game_notify_tick(false);
         CHECK(!game_notify_available());
         game_notify_shutdown();
         g_fake_host = nullptr;
         game_notify::set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+}
+
+uint64_t feed_msg(const FakeGame& game, const FakeHost& fake, uint32_t index) {
+    const uint64_t outer = game.element(index);
+    if (outer == 0) return 0;
+    return fake.rd<uint64_t>(outer + 8u);
+}
+
+uint64_t feed_picture(const FakeGame& game, const FakeHost& fake, uint32_t index) {
+    const uint64_t msg = feed_msg(game, fake, index);
+    return msg ? fake.rd<uint64_t>(msg + 0x38u) : 0;
+}
+
+uint32_t joaat_ref(std::string_view text) {
+    uint32_t hash = 0u;
+    for (const char ch : text) {
+        unsigned char byte = static_cast<unsigned char>(ch);
+        if (byte >= 'A' && byte <= 'Z') byte = static_cast<unsigned char>(byte - 'A' + 'a');
+        hash += static_cast<uint32_t>(byte);
+        hash += (hash << 10u);
+        hash ^= (hash >> 6u);
+    }
+    hash += (hash << 3u);
+    hash ^= (hash >> 11u);
+    hash += (hash << 15u);
+    return hash;
+}
+
+std::vector<uint8_t> make_rgba(uint16_t width, uint16_t height, uint8_t seed = 1) {
+    std::vector<uint8_t> out(static_cast<size_t>(width) * height * 4u);
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i] = static_cast<uint8_t>(seed + i * 7u);
+    }
+    return out;
+}
+
+void check_prompt_create(const FakeHost& fake, size_t start, uint64_t handle) {
+    CHECK(fake.native_calls.size() == start + 7);
+    if (fake.native_calls.size() < start + 7) return;
+    CHECK(fake.native_calls[start].hash == kPromptRegisterBegin);
+    CHECK(fake.native_calls[start].args.empty());
+    CHECK(fake.native_calls[start + 1].hash == kPromptSetType);
+    CHECK(fake.native_calls[start + 1].args == (std::vector<uint64_t>{handle, 7u}));
+    CHECK(fake.native_calls[start + 2].hash == kPromptSetType);
+    CHECK(fake.native_calls[start + 2].args == (std::vector<uint64_t>{handle, 17u}));
+    CHECK(fake.native_calls[start + 3].hash == kPromptSetControlAction);
+    CHECK(fake.native_calls[start + 3].args ==
+          (std::vector<uint64_t>{handle, kPromptActionPhone}));
+    CHECK(fake.native_calls[start + 4].hash == kPromptSetStandardMode);
+    CHECK(fake.native_calls[start + 4].args == (std::vector<uint64_t>{handle, 0u}));
+    CHECK(fake.native_calls[start + 5].hash == kPromptSetAttribute);
+    CHECK(fake.native_calls[start + 5].args == (std::vector<uint64_t>{handle, 68u, 1u}));
+    CHECK(fake.native_calls[start + 6].hash == kPromptEndRegistration);
+    CHECK(fake.native_calls[start + 6].args == (std::vector<uint64_t>{handle}));
+}
+
+void test_message_activation_and_prompt() {
+    using namespace game_notify;
+
+    // --- Basic publish, prompt create, take (deferred removal), pending take ----
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 800000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        CHECK(fake.native_calls.empty());
+        CHECK(!game_notify_has_message());
+        std::string channel;
+        CHECK(!game_notify_take_message(channel));
+
+        // Calls with a channel do not count as message notifications or show the prompt.
+        CHECK(game_notify_push(kKindCall, "Alex is calling you", "Incoming voice call", 6000,
+                               "call-chan", 0u));
+        CHECK(!game_notify_has_message());
+        CHECK(!game_notify_take_message(channel));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(fake.native_calls.empty());
+        g_now += 6000;
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
+        CHECK(fake.native_calls.empty());
+
+        g_now = 900000;
+        CHECK(game_notify_push(kKindSms, "Alex", "hello there", 4500, "chan-1", 0u));
+        CHECK(game_notify_has_message());
+        CHECK(fake.native_calls.empty());  // pending: prompt only for published messages
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(game_notify_available());
+        check_prompt_create(fake, 0, 0x77AA);
+
+        // take_message: no game call from the non-script thread; removal deferred to tick.
+        const size_t removed_before_take = game.removed_calls.size();
+        CHECK(game_notify_take_message(channel));
+        CHECK(channel == "chan-1");
+        CHECK(!game_notify_has_message());
+        CHECK(game.list_count() == 1);
+        CHECK(game.removed_calls.size() == removed_before_take);
+        CHECK(fake.native_calls.size() == 7);
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
+        CHECK(game.removed_calls.size() == removed_before_take + 1);
+        CHECK(fake.native_calls.size() == 8);
+        CHECK(fake.native_calls[7].hash == kPromptDelete);
+        CHECK(fake.native_calls[7].args == (std::vector<uint64_t>{0x77AA}));
+        CHECK(!game_notify_take_message(channel));
+
+        // Pending take: dropped before it is ever published.
+        CHECK(game_notify_push(kKindSms, "Sam", "pending", 4500, "chan-pending", 0u));
+        CHECK(game_notify_has_message());
+        CHECK(game_notify_take_message(channel));
+        CHECK(channel == "chan-pending");
+        CHECK(!game_notify_has_message());
+        const size_t calls_before = fake.native_calls.size();
+        const size_t removed_before_pending = game.removed_calls.size();
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
+        CHECK(game.removed_calls.size() == removed_before_pending);
+        CHECK(fake.native_calls.size() == calls_before);
+
+        // Newest by uid; prompt stays while another message is live.
+        g_now = 1000000;
+        CHECK(game_notify_push(kKindSms, "A", "msg A", 4000, "chA", 0u));
+        CHECK(game_notify_push(kKindSms, "B", "msg B", 4000, "chB", 0u));
+        const size_t before_create = fake.native_calls.size();
+        game_notify_tick(false);
+        CHECK(game.list_count() == 2);
+        check_prompt_create(fake, before_create, 0x77AB);
+        const size_t after_create = fake.native_calls.size();
+        CHECK(game_notify_take_message(channel));
+        CHECK(channel == "chB");
+        CHECK(game_notify_has_message());
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(fake.native_calls.size() == after_create);
+        CHECK(game_notify_take_message(channel));
+        CHECK(channel == "chA");
+        CHECK(!game_notify_has_message());
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
+        CHECK(fake.native_calls.size() == after_create + 1);
+        CHECK(fake.native_calls.back().hash == kPromptDelete);
+        CHECK(fake.native_calls.back().args == (std::vector<uint64_t>{0x77AB}));
+
+        // phone_up: no prompt while the phone is up; recreates when it goes away.
+        g_now = 1100000;
+        const size_t phone_base = fake.native_calls.size();
+        CHECK(game_notify_push(kKindSms, "C", "msg C", 4000, "chC", 0u));
+        game_notify_tick(true);
+        CHECK(game.list_count() == 1);
+        CHECK(fake.native_calls.size() == phone_base);
+        game_notify_tick(false);
+        CHECK(fake.native_calls.size() == phone_base + 7);
+        const uint64_t handle3 = fake.next_prompt_handle - 1u;
+        check_prompt_create(fake, phone_base, handle3);
+        const size_t calls_with_prompt = fake.native_calls.size();
+        game_notify_tick(true);
+        CHECK(fake.native_calls.size() == calls_with_prompt + 1);
+        CHECK(fake.native_calls.back().hash == kPromptDelete);
+        CHECK(fake.native_calls.back().args == (std::vector<uint64_t>{handle3}));
+        const size_t calls_after_delete = fake.native_calls.size();
+        game_notify_tick(false);
+        CHECK(fake.native_calls.size() == calls_after_delete + 7);
+        const uint64_t handle4 = fake.next_prompt_handle - 1u;
+        check_prompt_create(fake, calls_after_delete, handle4);
+        CHECK(game_notify_available());
+
+        // Shutdown deletes the prompt first and removes the feed row.
+        const size_t calls_before_shutdown = fake.native_calls.size();
+        game_notify_shutdown();
+        CHECK(fake.native_calls.size() == calls_before_shutdown + 1);
+        CHECK(fake.native_calls.back().hash == kPromptDelete);
+        CHECK(fake.native_calls.back().args == (std::vector<uint64_t>{handle4}));
+        CHECK(game.list_count() == 0);
+        CHECK(!game_notify_available());
+        CHECK(!game_notify_has_message());
+        CHECK(!game_notify_push(kKindSms, "C", "msg C", 4000, "chC", 0u));
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- Prompt native failure (set_attribute) -> delete + warn once + disable ----
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        fake.fail_native_hash = kPromptSetAttribute;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 900000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        CHECK(game_notify_push(kKindSms, "Alex", "hi", 4000, "chanX", 0u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(fake.warnings == 1);
+        CHECK(fake.logs.find("prompt") != std::string::npos);
+        CHECK(fake.native_calls.size() == 7);
+        CHECK(fake.native_calls[5].hash == kPromptSetAttribute);
+        CHECK(fake.native_calls[6].hash == kPromptDelete);
+        CHECK(fake.native_calls[6].args == (std::vector<uint64_t>{0x77AA}));
+        const size_t after = fake.native_calls.size();
+        game_notify_tick(false);
+        CHECK(fake.native_calls.size() == after);  // never retried
+        CHECK(game_notify_has_message());
+        std::string ch;
+        CHECK(game_notify_take_message(ch));
+        CHECK(ch == "chanX");
+        game_notify_tick(false);
+        CHECK(game.list_count() == 0);
+        CHECK(fake.native_calls.size() == after);  // prompt was never live; no delete call
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- register_begin returns handle 0 -> warn once, stop retrying ---------------
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        fake.prompt_register_returns_zero = true;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 910000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        CHECK(game_notify_push(kKindSms, "Alex", "hi", 4000, "zero", 0u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(fake.warnings == 1);
+        CHECK(fake.native_calls.size() == 1);
+        CHECK(fake.native_calls[0].hash == kPromptRegisterBegin);
+        game_notify_tick(false);
+        CHECK(fake.native_calls.size() == 1);
+        CHECK(fake.warnings == 1);
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- prompt delete failure -> warn once, prompt disabled (no recreate) ----------
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        fake.fail_native_hash = kPromptDelete;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 915000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        CHECK(game_notify_push(kKindSms, "Alex", "hi", 4000, "dfail", 0u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        check_prompt_create(fake, 0, 0x77AA);
+        CHECK(fake.warnings == 0);
+        game_notify_tick(true);
+        CHECK(game.list_count() == 1);
+        CHECK(fake.native_calls.size() == 8);
+        CHECK(fake.native_calls[7].hash == kPromptDelete);
+        CHECK(fake.warnings == 1);
+        CHECK(fake.logs.find("prompt") != std::string::npos);
+        game_notify_tick(false);
+        CHECK(fake.native_calls.size() == 8);  // prompt disabled: not recreated
+        CHECK(game.list_count() == 1);
+        game_notify_shutdown();
+        CHECK(game.list_count() == 0);
+        CHECK(fake.native_calls.size() == 8);
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- on_script_thread false and missing natives: never invoke, warn once --------
+    for (const bool have_natives : {true, false}) {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        if (have_natives) {
+            fake.natives_on_script_thread = false;
+        } else {
+            fake.include_natives = false;
+        }
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 920000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        CHECK(game_notify_push(kKindSms, "Alex", "hi", 4000, "quiet", 0u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(fake.native_calls.empty());
+        CHECK(fake.warnings == 1);
+        CHECK(fake.logs.find("prompt") != std::string::npos);
+        game_notify_tick(false);
+        CHECK(fake.warnings == 1);
+        CHECK(fake.native_calls.empty());
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+}
+
+void test_avatar_picture_registration() {
+    using namespace game_notify;
+    CHECK(joaat_ref("on_off") == 0x471B54F1u);
+
+    reset_global();
+    reset_text_pool_for_tests();
+    FakeHost fake;
+    FakeGame game;
+    CHECK(game.setup(fake));
+    if (!game.ok()) return;
+    const uint64_t image_base = reinterpret_cast<uintptr_t>(game.image);
+    pengvin_host_api_t host = make_host(fake);
+    host.title_base = reinterpret_cast<uintptr_t>(game.image);
+    host.title_image_size = static_cast<uint32_t>(game.image_size);
+    g_fake_host = &fake;
+    g_now = 1200000;
+    CHECK(game_notify_init(&host));
+    set_clock_for_tests(&fake_clock);
+    game_notify_tick(false);
+    CHECK(game_notify_available());
+
+    const int lock_before_picture = game.lock_calls;
+    const std::vector<uint8_t> img = make_rgba(2, 2);
+    game_notify_set_image(0, 2, 2, img);
+    game_notify_set_image(5, 0, 2, std::vector<uint8_t>());
+    game_notify_set_image(5, 2, 2, std::vector<uint8_t>(15, 1));
+    game_notify_set_image(42, 2, 2, img);
+
+    CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000, std::string(), 42u));
+    game_notify_tick(false);
+    CHECK(game_notify_available());
+    const uint64_t expected_key = picture_key_for_name("vicord_av_42");
+    const uint32_t expected_texture_hash = joaat_ref("vicord_av_42");
+
+    CHECK(game.key_exists_calls == 1);
+    CHECK(game.last_key_exists_store == image_base + kRvaPictureStore);
+    CHECK(game.last_key_exists_key == expected_key);
+    CHECK(fake.run_guarded_calls == 1);
+    CHECK(g_create_tex.calls == 1);
+    CHECK(g_create_tex.a0 == 0u);
+    const uint8_t expected_desc[16] = {2, 0, 2, 0, 1, 0, 1, 0x1C,
+                                       0xFF, 0, 1, 0, 0, 0, 0, 0};
+    CHECK(std::memcmp(g_create_tex.desc, expected_desc, 16) == 0);
+    CHECK(g_create_tex.a2 == 0u);
+    CHECK(g_create_tex.a3 == 2u);
+    const void* source_pixels = nullptr;
+    uint64_t source_size = 0;
+    std::memcpy(&source_pixels, g_create_tex.source, 8);
+    std::memcpy(&source_size, g_create_tex.source + 8, 8);
+    CHECK(source_pixels != nullptr);
+    CHECK(source_size == 16u);
+    CHECK(source_pixels != nullptr && std::memcmp(source_pixels, img.data(), 16) == 0);
+    for (int i = 16; i < 40; ++i) CHECK(g_create_tex.source[i] == 0);
+    CHECK(g_create_tex.a5 == 8u);
+    CHECK(g_create_tex.a6 == 0u);
+    for (int i = 0; i < 0x30; ++i) CHECK(g_create_tex.extra[i] == 0);
+    CHECK(g_create_tex.a8 == 0u);
+    CHECK(g_create_tex.a9 == nullptr);
+
+    CHECK(game.allocate_calls == 1);
+    CHECK(game.last_alloc_size == 0x40u);
+    CHECK(game.make_dict_calls == 1);
+    CHECK(game.add_texture_calls == 1);
+    CHECK(game.last_add_hash == expected_texture_hash);
+    CHECK(game.last_add_texture != 0u);
+    CHECK(game.last_add_dict != 0u);
+    CHECK(game.register_dict_calls == 1);
+    CHECK(game.last_reg_store_ptr != 0u);
+    CHECK(game.last_reg_slot_ptr != 0u);
+    CHECK(game.last_reg_store_initial == image_base + kRvaPictureStore);
+    CHECK(game.last_reg_slot_initial == 0x3FFFFFu);
+    CHECK(game.last_reg_key == expected_key);
+    CHECK(game.last_reg_dict == game.last_add_dict);
+    CHECK(game.last_reg_slot_written == 7u);
+    CHECK(game.release_texture_calls == 0);
+    CHECK(fake.warnings == 0);
+
+    CHECK(game.list_count() == 1);
+    CHECK(feed_picture(game, fake, 0) == expected_key);
+    CHECK(game.lock_calls == game.unlock_calls);
+    CHECK(game.lock_calls > lock_before_picture);
+
+    // Second notification with the same avatar id reuses the cached picture key.
+    CHECK(game_notify_push(kKindSms, "Alex", "second", 4000, std::string(), 42u));
+    game_notify_tick(false);
+    CHECK(game.list_count() == 2);
+    CHECK(feed_picture(game, fake, 1) == expected_key);
+    CHECK(g_create_tex.calls == 1);
+    CHECK(game.key_exists_calls == 1);
+    CHECK(game.allocate_calls == 1);
+    CHECK(game.register_dict_calls == 1);
+    CHECK(fake.run_guarded_calls == 1);
+
+    // Unknown avatar image -> stock picture, no game calls.
+    CHECK(game_notify_push(kKindSms, "Alex", "unknown", 4000, std::string(), 77u));
+    game_notify_tick(false);
+    CHECK(game.list_count() == 3);
+    CHECK(feed_picture(game, fake, 2) == kDefaultPictureKey);
+    CHECK(g_create_tex.calls == 1);
+    CHECK(game.key_exists_calls == 1);
+    CHECK(fake.warnings == 0);
+
+    // Avatar 0 -> stock picture.
+    CHECK(game_notify_push(kKindSms, "Alex", "no avatar", 4000, std::string(), 0u));
+    game_notify_tick(false);
+    CHECK(game.list_count() == 4);
+    CHECK(feed_picture(game, fake, 3) == kDefaultPictureKey);
+    CHECK(g_create_tex.calls == 1);
+
+    // key_exists true: reuse the existing game picture without creating anything.
+    game_notify_set_image(55, 2, 2, img);
+    const uint64_t key55 = picture_key_for_name("vicord_av_55");
+    game.existing_picture_keys.insert(key55);
+    CHECK(game_notify_push(kKindSms, "Sam", "already there", 4000, std::string(), 55u));
+    game_notify_tick(false);
+    CHECK(game.list_count() == 5);
+    CHECK(feed_picture(game, fake, 4) == key55);
+    CHECK(game.key_exists_calls == 2);
+    CHECK(g_create_tex.calls == 1);
+    CHECK(game.allocate_calls == 1);
+    CHECK(game.register_dict_calls == 1);
+    CHECK(fake.warnings == 0);
+
+    // Shutdown releases the inserted picture (slot_holders/remove_slot/dict dtor).
+    game_notify_shutdown();
+    CHECK(game.list_count() == 0);
+    CHECK(game.slot_holders_calls == 1);
+    CHECK(game.last_slot_holders_store == image_base + kRvaPictureStore);
+    CHECK(game.last_slot_holders_slot == 7u);
+    CHECK(game.dict_dtor_calls == 1);
+    CHECK(game.last_dtor_dict == game.last_reg_dict);
+    CHECK(game.last_dtor_arg == 1);
+    CHECK(game.remove_slot_calls == 1);
+    CHECK(game.last_remove_store_value == image_base + kRvaPictureStore);
+    CHECK(game.last_remove_slot == 7u);
+    CHECK(game.lock_calls == game.unlock_calls);
+
+    g_fake_host = nullptr;
+    set_clock_for_tests(nullptr);
+    game.destroy();
+}
+
+void test_avatar_picture_fallbacks_and_lru() {
+    using namespace game_notify;
+    const std::vector<uint8_t> img = make_rgba(2, 2);
+
+    // --- Store vtable mismatch: warn once, fall back to stock picture ----------------
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        const uint64_t image_base = reinterpret_cast<uintptr_t>(game.image);
+        fake.wr<uint64_t>(image_base + kRvaPictureStore, 0ull);
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 1300000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        game_notify_set_image(10, 2, 2, img);
+        CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000, std::string(), 10u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == kDefaultPictureKey);
+        CHECK(fake.warnings == 1);
+        CHECK(fake.logs.find("picture") != std::string::npos);
+        CHECK(g_create_tex.calls == 0);
+        CHECK(game.key_exists_calls == 0);
+        game_notify_set_image(11, 2, 2, make_rgba(2, 2, 2));
+        CHECK(game_notify_push(kKindSms, "Alex", "hello2", 4000, std::string(), 11u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 2);
+        CHECK(feed_picture(game, fake, 1) == kDefaultPictureKey);
+        CHECK(fake.warnings == 1);
+        CHECK(g_create_tex.calls == 0);
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- Missing picture symbol prologue: fall back to stock picture ----------------
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        std::memset(game.image + kRvaPictureKeyExists, 0, 4);
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 1310000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        game_notify_set_image(12, 2, 2, img);
+        CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000, std::string(), 12u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == kDefaultPictureKey);
+        CHECK(fake.warnings == 1);
+        CHECK(fake.logs.find("picture") != std::string::npos);
+        CHECK(g_create_tex.calls == 0);
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- Missing memory_ext.run_guarded: fall back to stock picture ------------------
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        fake.include_memory_ext = false;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 1320000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        game_notify_set_image(13, 2, 2, img);
+        CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000, std::string(), 13u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == kDefaultPictureKey);
+        CHECK(fake.warnings == 1);
+        CHECK(fake.logs.find("picture") != std::string::npos);
+        CHECK(g_create_tex.calls == 0);
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- create_texture returns null: warn once, no retry for that image -------------
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        g_create_texture_null_result = true;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 1330000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        game_notify_set_image(20, 2, 2, img);
+        CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000, std::string(), 20u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == kDefaultPictureKey);
+        CHECK(fake.warnings == 1);
+        CHECK(g_create_tex.calls == 1);
+        CHECK(game.allocate_calls == 0);
+        CHECK(game.release_texture_calls == 0);
+        CHECK(game_notify_push(kKindSms, "Alex", "hello2", 4000, std::string(), 20u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 2);
+        CHECK(feed_picture(game, fake, 1) == kDefaultPictureKey);
+        CHECK(g_create_tex.calls == 1);  // failed image is not retried
+        CHECK(fake.warnings == 1);
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- allocate returns null: release texture, fall back ---------------------------
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        game.allocate_returns_null = true;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 1340000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        game_notify_set_image(21, 2, 2, img);
+        CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000, std::string(), 21u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == kDefaultPictureKey);
+        CHECK(fake.warnings == 1);
+        CHECK(g_create_tex.calls == 1);
+        CHECK(game.allocate_calls == 1);
+        CHECK(game.release_texture_calls == 1);
+        CHECK(game.last_release_texture != 0);
+        CHECK(game.add_texture_calls == 0);
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- add_texture refuses: drop dictionary + release texture ----------------------
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        game.add_texture_result = false;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 1350000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        game_notify_set_image(22, 2, 2, img);
+        CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000, std::string(), 22u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == kDefaultPictureKey);
+        CHECK(fake.warnings == 1);
+        CHECK(g_create_tex.calls == 1);
+        CHECK(game.allocate_calls == 1);
+        CHECK(game.make_dict_calls == 1);
+        CHECK(game.add_texture_calls == 1);
+        CHECK(game.dict_dtor_calls == 1);
+        CHECK(game.last_dtor_dict == game.last_add_dict);
+        CHECK(game.release_texture_calls == 1);
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- register_dictionary refuses (slot unchanged): drop dictionary ---------------
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        game.register_dictionary_fails = true;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 1360000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        game_notify_set_image(23, 2, 2, img);
+        CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000, std::string(), 23u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == kDefaultPictureKey);
+        CHECK(fake.warnings == 1);
+        CHECK(game.register_dict_calls == 1);
+        CHECK(game.last_reg_slot_written == 0u);
+        CHECK(game.dict_dtor_calls == 1);
+        CHECK(game.last_dtor_dict == game.last_reg_dict);
+        CHECK(game.release_texture_calls == 0);
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- LRU (32 images) and 4MB budget eviction, oversized inputs rejected ----------
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 1370000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+
+        const auto small = make_rgba(2, 2, 3);
+        for (uint32_t id = 1000; id <= 1032; ++id) {
+            game_notify_set_image(id, 2, 2, small);
+        }
+        CHECK(game_notify_push(kKindSms, "A", "evicted", 4000, std::string(), 1000u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == kDefaultPictureKey);
+        CHECK(g_create_tex.calls == 0);
+
+        CHECK(game_notify_push(kKindSms, "A", "kept", 4000, std::string(), 1032u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 2);
+        CHECK(feed_picture(game, fake, 1) == picture_key_for_name("vicord_av_1032"));
+        CHECK(g_create_tex.calls == 1);
+
+        const std::vector<uint8_t> big(1024u * 1024u * 4u, 7);
+        game_notify_set_image(2000, 1024, 1024, big);
+        game_notify_set_image(2001, 2, 2, small);
+        CHECK(game_notify_push(kKindSms, "B", "big evicted", 4000, std::string(), 2000u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 3);
+        CHECK(feed_picture(game, fake, 2) == kDefaultPictureKey);
+        CHECK(g_create_tex.calls == 1);
+        CHECK(game_notify_push(kKindSms, "C", "small kept", 4000, std::string(), 2001u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 4);
+        CHECK(feed_picture(game, fake, 3) == picture_key_for_name("vicord_av_2001"));
+        CHECK(g_create_tex.calls == 2);
+
+        const std::vector<uint8_t> huge(2048u * 2048u * 4u, 9);
+        game_notify_set_image(2002, 2048, 2048, huge);
+        game_notify_set_image(2003, 2, 2, std::vector<uint8_t>(15, 1));
+        game_notify_set_image(2004, 5000, 1, std::vector<uint8_t>(5000u * 4u, 1));
+        CHECK(game_notify_push(kKindSms, "D", "oversize", 4000, std::string(), 2002u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 5);
+        CHECK(feed_picture(game, fake, 4) == kDefaultPictureKey);
+        CHECK(game_notify_push(kKindSms, "E", "badsize", 4000, std::string(), 2003u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 6);
+        CHECK(feed_picture(game, fake, 5) == kDefaultPictureKey);
+        CHECK(game_notify_push(kKindSms, "F", "wide", 4000, std::string(), 2004u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 7);
+        CHECK(feed_picture(game, fake, 6) == kDefaultPictureKey);
+        CHECK(g_create_tex.calls == 2);
+        CHECK(fake.warnings == 0);
+
+        game_notify_shutdown();
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
         game.destroy();
     }
 }
@@ -1675,6 +2783,9 @@ int main() {
     test_fake_game_sms_and_call_flow();
     test_fake_game_thread_zero();
     test_fake_game_provider_missing_and_fault();
+    test_message_activation_and_prompt();
+    test_avatar_picture_registration();
+    test_avatar_picture_fallbacks_and_lru();
 
     std::printf("game_notify_tests: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

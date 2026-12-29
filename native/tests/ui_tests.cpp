@@ -31,8 +31,23 @@
 
 using namespace vicord;
 
+// Test-only helper defined in ui.cpp: wraps text through the real markdown-lite layout.
+namespace vicord {
+namespace ui_test {
+bool wrap_for_test(const std::string& mod_dir, const std::string& text, float max_w,
+                   std::vector<std::vector<std::string>>& rows, std::vector<float>& widths);
+}
+}  // namespace vicord
+
 static int g_failed = 0;
 static int g_checks = 0;
+
+static int count_substr(const std::vector<std::string>& sent, const std::string& needle) {
+    int n = 0;
+    for (const auto& s : sent)
+        if (s.find(needle) != std::string::npos) ++n;
+    return n;
+}
 
 #define CHECK(cond)                                                                        \
     do {                                                                                   \
@@ -814,6 +829,229 @@ static void test_chat_leave_and_app_lifecycle(const std::string& mod_dir) {
     }
 }
 
+static void test_long_word_and_url_wrapping(const std::string& mod_dir) {
+    const float kMaxW = 426.0f;  // chat text column width (CHAT_TEXT_W)
+    auto concat_rows = [](const std::vector<std::vector<std::string>>& rows) {
+        std::string s;
+        for (const auto& r : rows)
+            for (const auto& it : r) s += it;
+        return s;
+    };
+
+    // A long URL token wraps into >= 2 lines; concatenating row item texts in order reproduces
+    // the URL exactly (no prefix accumulation / duplication) and each line fits the column.
+    std::string url = "https://example.com/" + std::string(64, 'a');
+    std::vector<std::vector<std::string>> rows;
+    std::vector<float> widths;
+    CHECK(vicord::ui_test::wrap_for_test(mod_dir, url, kMaxW, rows, widths));
+    CHECK(rows.size() >= 2);
+    CHECK(concat_rows(rows) == url);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        CHECK(!rows[i].empty());
+        CHECK(widths[i] <= kMaxW + 0.75f);
+        CHECK(widths[i] > 100.0f);  // lines are reasonably full, not tiny growing prefixes
+    }
+    if (rows.size() >= 2) CHECK(rows[1].front() != rows[0].front());
+
+    // A 70-char unbroken word behaves the same.
+    std::string word(70, 'W');
+    CHECK(vicord::ui_test::wrap_for_test(mod_dir, word, kMaxW, rows, widths));
+    CHECK(rows.size() >= 2);
+    CHECK(concat_rows(rows) == word);
+    for (size_t i = 0; i < rows.size(); ++i) CHECK(widths[i] <= kMaxW + 0.75f);
+
+    // Mixed words + long URL + following word: text before/after stays intact, the URL appears
+    // once and every line fits.
+    std::string url2 = "https://example.com/" + std::string(52, 'z') + "/clip.mp4";
+    std::string mixed = "look at this " + url2 + " right now";
+    CHECK(vicord::ui_test::wrap_for_test(mod_dir, mixed, kMaxW, rows, widths));
+    CHECK(rows.size() >= 2);
+    for (size_t i = 0; i < rows.size(); ++i) CHECK(widths[i] <= kMaxW + 0.75f);
+    std::string all = concat_rows(rows);
+    CHECK(all.compare(0, 12, "look at this") == 0);
+    CHECK(all.find(url2) != std::string::npos);
+    CHECK(all.find(url2, all.find(url2) + 1) == std::string::npos);  // exactly once
+    CHECK(count_substr({all}, "https://") == 1);
+    CHECK(all.size() >= 9 && all.compare(all.size() - 9, 9, "right now") == 0);
+    CHECK(rows.front().front().find("look") != std::string::npos);
+
+    // Short text stays on one line.
+    CHECK(vicord::ui_test::wrap_for_test(mod_dir, "hello world", kMaxW, rows, widths));
+    CHECK(rows.size() == 1);
+    CHECK(concat_rows(rows) == "hello world");
+}
+
+static void test_voice_member_avatars_and_badge(const std::string& mod_dir) {
+    // member_details with avatar image ids: parsed and requested via image_need once; avatar 0
+    // and name-only members fall back without requesting an image.
+    Rig r;
+    CHECK(r.init(mod_dir));
+    status_online(r);
+    r.ev(kDmsHome2);
+    r.press(PRESS_LEFT);
+    r.press(PRESS_DOWN);
+    r.press(PRESS_ACCEPT);
+    r.ev(R"({"t":"guild","id":"g1","name":"Vice City","icon":0,"color":0,"channels":[
+      {"id":"ch1","name":"general","type":"text","unread":0,"mention":0,"members":[]},
+      {"id":"ch2","name":"Lobby","type":"voice","unread":0,"mention":0,"members":["Alex","Sam"],
+       "member_details":[{"name":"Alex","avatar":555},{"name":"Sam","avatar":0}]},
+      {"id":"ch3","name":"Legacy","type":"voice","unread":0,"mention":0,"members":["Old"]}
+    ]})");
+    r.clear();
+    r.render();
+    CHECK(count_substr(r.sent, "{\"t\":\"image_need\",\"id\":555}") == 1);
+    CHECK(count_substr(r.sent, "\"id\":0}") == 0);
+    std::vector<uint8_t> img(4 * 4 * 4, 200);
+    r.ui.apply_image(555, 4, 4, img);
+    r.clear();
+    r.render();
+    CHECK(r.count("image_need") == 0);  // cached now, no further requests
+
+    // Server rail voice badge: voice_active=true draws a green badge with a white speaker
+    // glyph at the server icon's top-right; voice_active=false does not.
+    Rig b;
+    CHECK(b.init(mod_dir));
+    status_online(b);
+    b.ev(R"({"t":"dms_home","you":{"id":"1","name":"n","display":"N","avatar":0,"status":"online","unread":0},
+      "servers":[{"id":"g1","name":"Voice","icon":0,"color":0,"unread":0,"mention":0,"voice_active":true},
+                 {"id":"g2","name":"Quiet","icon":0,"color":0,"unread":0,"mention":0,"voice_active":false}],
+      "items":[]})");
+    b.render();
+    auto px = [&](int x, int y, int& r_, int& g_, int& bl_) {
+        const uint8_t* p = b.ui.pixels() + (static_cast<size_t>(y) * SCREEN_W + x) * 4;
+        r_ = p[0];
+        g_ = p[1];
+        bl_ = p[2];
+    };
+    int green = 0, white = 0, white2 = 0;
+    for (int y = 86; y < 112; ++y) {
+        for (int x = 52; x < 76; ++x) {
+            int rr, gg, bb;
+            px(x, y, rr, gg, bb);
+            if (gg > 110 && rr < 110 && bb < 140) ++green;
+            if (rr > 210 && gg > 210 && bb > 210) ++white;
+        }
+    }
+    for (int y = 153; y < 179; ++y) {
+        for (int x = 52; x < 76; ++x) {
+            int rr, gg, bb;
+            px(x, y, rr, gg, bb);
+            if (rr > 210 && gg > 210 && bb > 210) ++white2;
+        }
+    }
+    CHECK(green > 40);
+    CHECK(white > 4);
+    CHECK(white2 == 0);
+}
+
+static void test_open_conversation_public_api(const std::string& mod_dir) {
+    // From Home while online: open_conversation sends open channel + mark_read, focuses the
+    // composer with an empty draft, and a channel event populates the screen.
+    Rig r;
+    CHECK(r.init(mod_dir));
+    status_online(r);
+    r.ev(kDmsHome2);
+    r.clear();
+    r.ui.open_conversation("c42");
+    CHECK(r.last("open") == "{\"t\":\"open\",\"view\":\"channel\",\"id\":\"c42\"}");
+    CHECK(r.last("mark_read") == "{\"t\":\"mark_read\",\"channel\":\"c42\"}");
+    CHECK(r.ui.dirty());
+    CHECK(r.ui.wants_text());
+    r.ui.on_text("hi there");
+    r.render();
+    r.ev(R"({"t":"channel","kind":"text","id":"c42","title":"#secret","subtitle":"Vice City","icon":0,"color":0,"voice_members":[],"can_call":false,"has_more":false,"unread":2,"typing":[],"messages":[{"id":"s1","author":"Alex","author_id":"u1","avatar":0,"color":0,"time":"Today at 5:00 PM","text":"**fresh** channel message","own":false,"system":false,"mentions":[],"reply":"","attachment":"","edited":false}]})");
+    r.render();
+    r.clear();
+    r.ui.on_edit_key(0x0D, 0, 0, T0 + 1000);
+    CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"c42\",\"text\":\"hi there\"}");
+    // BACK returns to Messages (opened from Home) and sends open dms.
+    r.clear();
+    r.press(PRESS_BACK);
+    CHECK(r.last("open") == "{\"t\":\"open\",\"view\":\"dms\"}");
+
+    // Draft is cleared when opening via the public API.
+    r.clear();
+    r.ui.open_conversation("c1");
+    CHECK(r.last("open") == "{\"t\":\"open\",\"view\":\"channel\",\"id\":\"c1\"}");
+    r.ui.on_text("stale draft");
+    r.press(PRESS_BACK);
+    CHECK(r.last("open") == "{\"t\":\"open\",\"view\":\"dms\"}");
+    r.clear();
+    r.ui.open_conversation("c1");
+    r.clear();
+    r.press(PRESS_ACCEPT);  // ACCEPT on input: empty draft opens the keyboard, sends nothing
+    CHECK(r.count("send") == 0);
+    r.press(PRESS_SECOND);  // close OSK
+    // on_closed + on_opened still re-sends open channel for the chat on screen.
+    r.clear();
+    r.ui.on_closed(1 /* away */, T0 + 2000);
+    CHECK(r.count("app_closed") == 1);
+    r.clear();
+    r.ui.on_opened(T0 + 3000);
+    CHECK(r.last("open") == "{\"t\":\"open\",\"view\":\"channel\",\"id\":\"c1\"}");
+    CHECK(r.last("mark_read") == "{\"t\":\"mark_read\",\"channel\":\"c1\"}");
+    CHECK(r.ui.wants_text());
+
+    // Called from a closed state (app_open false after on_closed): switches + sends, and the
+    // following on_opened re-sends the open channel.
+    {
+        Rig c;
+        CHECK(c.init(mod_dir));
+        status_online(c);
+        c.ev(kDmsHome2);
+        c.ui.on_closed(1 /* away */, T0 + 5000);
+        CHECK(!c.ui.app_open());
+        c.clear();
+        c.ui.open_conversation("c77");
+        CHECK(c.last("open") == "{\"t\":\"open\",\"view\":\"channel\",\"id\":\"c77\"}");
+        CHECK(c.last("mark_read") == "{\"t\":\"mark_read\",\"channel\":\"c77\"}");
+        CHECK(c.ui.wants_text());
+        c.clear();
+        c.ui.on_opened(T0 + 6000);
+        CHECK(c.ui.app_open());
+        CHECK(c.last("open") == "{\"t\":\"open\",\"view\":\"channel\",\"id\":\"c77\"}");
+        CHECK(c.last("mark_read") == "{\"t\":\"mark_read\",\"channel\":\"c77\"}");
+        c.ev(R"({"t":"channel","kind":"dm","id":"c77","title":"Nova","subtitle":"online","icon":0,"color":0,"voice_members":[],"can_call":true,"has_more":false,"unread":0,"typing":[],"messages":[]})");
+        c.render();
+        c.ui.on_text("hey nova");
+        c.ui.on_edit_key(0x0D, 0, 0, T0 + 6100);
+        CHECK(c.last("send") == "{\"t\":\"send\",\"channel\":\"c77\",\"text\":\"hey nova\"}");
+    }
+
+    // Not online: screen/id still switch (dirty, no commands); the next online status resyncs.
+    {
+        Rig o;
+        CHECK(o.init(mod_dir));
+        o.clear();
+        o.ui.open_conversation("c99");
+        CHECK(o.sent.empty());
+        CHECK(o.ui.dirty());
+        CHECK(o.ui.wants_text());
+        o.clear();
+        status_online(o, false);
+        CHECK(o.last("open") == "{\"t\":\"open\",\"view\":\"channel\",\"id\":\"c99\"}");
+        CHECK(o.last("mark_read") == "{\"t\":\"mark_read\",\"channel\":\"c99\"}");
+    }
+
+    // Opened from a server channel list: BACK returns to that guild view (open guild id).
+    {
+        Rig g;
+        CHECK(g.init(mod_dir));
+        status_online(g);
+        g.ev(kDmsHome2);
+        g.press(PRESS_LEFT);
+        g.press(PRESS_DOWN);
+        g.press(PRESS_ACCEPT);
+        g.ev(kGuildG1);
+        g.clear();
+        g.ui.open_conversation("ch7");
+        CHECK(g.last("open") == "{\"t\":\"open\",\"view\":\"channel\",\"id\":\"ch7\"}");
+        g.clear();
+        g.press(PRESS_BACK);
+        CHECK(g.last("open") == "{\"t\":\"open\",\"view\":\"guild\",\"id\":\"g1\"}");
+    }
+}
+
 static void test_image_cache_and_image_need(const std::string& mod_dir) {
     // LRU by count.
     {
@@ -892,6 +1130,9 @@ int main(int argc, char** argv) {
     test_mark_read_history_and_messages(mod_dir);
     test_profile_status_flash_and_misc(mod_dir);
     test_chat_leave_and_app_lifecycle(mod_dir);
+    test_long_word_and_url_wrapping(mod_dir);
+    test_voice_member_avatars_and_badge(mod_dir);
+    test_open_conversation_public_api(mod_dir);
     test_image_cache_and_image_need(mod_dir);
 
     if (g_failed) {

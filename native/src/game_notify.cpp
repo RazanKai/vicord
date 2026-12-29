@@ -31,8 +31,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // Constants shared by the module
@@ -109,6 +113,17 @@ std::atomic<bool> g_detour_warned{false};
 std::atomic<bool> g_verify_warned{false};
 std::atomic<bool> g_fault_warned{false};
 std::atomic<bool> g_pool_warned{false};
+std::atomic<bool> g_picture_warned{false};
+
+// The avatar picture key handed to GameFeedBackend::append for the notification being
+// published (FeedBackend::append's public signature is hashes-only).
+std::atomic<uint64_t> g_append_picture_key{0};
+
+// Native contextual Up prompt state (title script thread; shutdown may read/clear).
+std::atomic<bool> g_prompt_created{false};
+std::atomic<uint32_t> g_prompt_handle{0};
+std::atomic<bool> g_prompt_disabled{false};
+std::atomic<bool> g_prompt_warned{false};
 
 uint64_t steady_now_ms() noexcept {
     using namespace std::chrono;
@@ -232,6 +247,699 @@ std::size_t parse_pattern(const char* pattern, uint8_t* bytes, uint8_t* mask,
         }
     }
     return n;
+}
+
+// --- Picture registration (VISE PictureInsert port) -------------------------
+
+constexpr uint32_t kPictureStoreRva = 0xAB42E88u;
+constexpr uint32_t kPictureStoreVtableRva = 0x61CF7C0u;
+constexpr uint32_t kPictureCreateTextureRva = 0x34BEB0u;
+constexpr uint32_t kHudAllocateRva = 0x4F97130u;
+constexpr uint32_t kPictureMakeDictionaryRva = 0x1D5A370u;
+constexpr uint32_t kPictureAddTextureRva = 0x5C061F0u;
+constexpr uint32_t kPictureRegisterDictionaryRva = 0x1D5A3E0u;
+constexpr uint32_t kPictureKeyExistsRva = 0x1D5A310u;
+constexpr uint32_t kPictureSlotHoldersRva = 0x503F4F0u;
+constexpr uint32_t kPictureRemoveSlotRva = 0x25EFAF0u;
+constexpr uint32_t kPictureReleaseTextureRva = 0x4FB0380u;
+
+constexpr std::size_t kMaxStoredImages = 32;
+constexpr std::size_t kMaxImageStoreBytes = 4u * 1024u * 1024u;
+constexpr std::size_t kMaxRegisteredPictures = 64;
+
+const SymbolSpec kPictureSymbols[] = {
+    {"picture.create_texture", kPictureCreateTextureRva,
+     "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 68"},
+    {"picture.make_dictionary", kPictureMakeDictionaryRva, "56 48 83 EC 20 48 89 CE E8"},
+    {"picture.dictionary_arrays", kPictureMakeDictionaryRva + 0x2Eu,
+     "48 89 46 20 89 46 28 48 89 46 30 89 46 38"},
+    {"picture.add_texture", kPictureAddTextureRva,
+     "56 57 53 48 83 EC 30 48 89 CF 89 54 24 24 4C 89 C6 48 83 C1 20 31 DB 0F B7 47 28"},
+    {"picture.texture_array", kPictureAddTextureRva + 0x2Bu,
+     "48 83 C7 30 4C 8D 44 24 28 89 DA 48 89 F9 49 89 30"},
+    {"picture.register_dictionary", kPictureRegisterDictionaryRva,
+     "41 57 41 56 56 57 55 53 48 83 EC 28 48 89 CF 48 8B 09"},
+    {"picture.key_exists", kPictureKeyExistsRva,
+     "44 8B 91 98 00 00 00 49 89 D0 48 89 D0 31 D2"},
+    {"picture.slot_holders", kPictureSlotHoldersRva,
+     "41 56 56 57 53 48 83 EC 28 89 D6 89 CF E8"},
+    {"picture.remove_slot", kPictureRemoveSlotRva,
+     "41 56 56 57 53 48 83 EC 28 48 8B 01 48 89 CF"},
+    {"picture.release_texture", kPictureReleaseTextureRva,
+     "56 48 83 EC 20 66 B8 FF FF 66 F0 0F C1 41 46"},
+    {"hud.allocate", kHudAllocateRva, "BA 10 00 00 00 E9"},
+};
+
+// ASCII case-folded JOAAT32, identical to VISE's joaat().
+uint32_t joaat_hash(std::string_view text) noexcept {
+    uint32_t hash = 0u;
+    for (const char ch : text) {
+        unsigned char byte = static_cast<unsigned char>(ch);
+        if (byte >= 'A' && byte <= 'Z') byte = static_cast<unsigned char>(byte - 'A' + 'a');
+        hash += static_cast<uint32_t>(byte);
+        hash += (hash << 10u);
+        hash ^= (hash >> 6u);
+    }
+    hash += (hash << 3u);
+    hash ^= (hash >> 11u);
+    hash += (hash << 15u);
+    return hash;
+}
+
+// The game's texture description / source, copied byte-for-byte from VISE.
+struct TextureDescBytes {
+    uint16_t width = 0u;
+    uint16_t height = 0u;
+    uint16_t mips = 1u;
+    uint8_t unk6 = 1u;
+    uint8_t format = 0x1Cu;  // DXGI_FORMAT_R8G8B8A8_UNORM
+    uint8_t unk8 = 0xFFu;
+    uint8_t unk9 = 0u;
+    uint8_t unk10 = 1u;
+    uint8_t unk11 = 0u;
+    uint8_t flags12 = 0u;
+    uint8_t flags13 = 0u;  // bit 1 set: kept to a few formats (not RGBA8)
+    uint8_t reserved14[2]{};
+};
+static_assert(sizeof(TextureDescBytes) == 16u, "the game reads 14 bytes of a texture description");
+static_assert(offsetof(TextureDescBytes, flags13) == 0xDu, "the game's flags byte sits at +0xD");
+
+struct TextureSourceBytes {
+    const void* pixels = nullptr;
+    uint64_t size = 0u;
+    uint64_t reserved[3]{};
+};
+static_assert(sizeof(TextureSourceBytes) == 40u, "TextureSourceBytes layout");
+
+using CreateTextureFn = void* (VICORD_MS_ABI*)(uint64_t, const void*, uint32_t, uint32_t,
+                                               const void*, uint32_t, uint8_t, void*, uint64_t,
+                                               void*);
+
+struct CreateTextureCall {
+    CreateTextureFn fn = nullptr;
+    uint64_t a0 = 0;
+    const void* a1 = nullptr;
+    uint32_t a2 = 0;
+    uint32_t a3 = 0;
+    const void* a4 = nullptr;
+    uint32_t a5 = 0;
+    uint8_t a6 = 0;
+    void* a7 = nullptr;
+    uint64_t a8 = 0;
+    void* a9 = nullptr;
+    void* result = nullptr;
+};
+
+void* VICORD_MS_ABI create_texture_win64(CreateTextureCall* c) noexcept {
+    return c->fn(c->a0, c->a1, c->a2, c->a3, c->a4, c->a5, c->a6, c->a7, c->a8, c->a9);
+}
+
+void create_texture_guarded_thunk(uintptr_t arg) {
+    auto* c = reinterpret_cast<CreateTextureCall*>(arg);
+    c->result = create_texture_win64(c);
+}
+
+struct ImageData {
+    uint32_t id = 0;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    std::vector<uint8_t> rgba;
+    uint64_t last_used = 0;
+};
+
+class ImageStore {
+public:
+    void clear() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        images_.clear();
+        bytes_ = 0;
+        clock_ = 0;
+    }
+
+    void set(uint32_t image_id, uint16_t width, uint16_t height,
+             const std::vector<uint8_t>& rgba) {
+        if (image_id == 0u || width == 0u || height == 0u || width > 4096u || height > 4096u)
+            return;
+        const std::size_t expected = static_cast<std::size_t>(width) * height * 4u;
+        if (rgba.size() != expected || expected > kMaxImageStoreBytes) return;
+        try {
+            auto data = std::make_shared<ImageData>();
+            data->id = image_id;
+            data->width = width;
+            data->height = height;
+            data->rgba = rgba;
+            std::lock_guard<std::mutex> lock(mu_);
+            for (std::size_t i = 0; i < images_.size(); ++i) {
+                if (images_[i]->id == image_id) {
+                    bytes_ -= images_[i]->rgba.size();
+                    images_.erase(images_.begin() + static_cast<std::ptrdiff_t>(i));
+                    break;
+                }
+            }
+            while (!images_.empty() &&
+                   (images_.size() >= kMaxStoredImages ||
+                    bytes_ + expected > kMaxImageStoreBytes)) {
+                std::size_t oldest = 0;
+                for (std::size_t i = 1; i < images_.size(); ++i) {
+                    if (images_[i]->last_used < images_[oldest]->last_used) oldest = i;
+                }
+                bytes_ -= images_[oldest]->rgba.size();
+                images_.erase(images_.begin() + static_cast<std::ptrdiff_t>(oldest));
+            }
+            data->last_used = ++clock_;
+            images_.push_back(data);
+            bytes_ += expected;
+        } catch (...) {
+        }
+    }
+
+    std::shared_ptr<const ImageData> get(uint32_t image_id) {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto& image : images_) {
+            if (image->id == image_id) {
+                image->last_used = ++clock_;
+                return image;
+            }
+        }
+        return nullptr;
+    }
+
+private:
+    std::mutex mu_;
+    std::vector<std::shared_ptr<ImageData>> images_;
+    std::size_t bytes_ = 0;
+    uint64_t clock_ = 0;
+};
+
+class PictureRegistry {
+public:
+    void reset() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        entries_.clear();
+        failed_.clear();
+        host_ = nullptr;
+        image_base_ = 0;
+        image_size_ = 0;
+        verified_ = false;
+        disabled_ = false;
+        create_texture_fn_ = nullptr;
+        allocate_fn_ = 0;
+        make_dictionary_fn_ = 0;
+        add_texture_fn_ = 0;
+        register_dictionary_fn_ = 0;
+        key_exists_fn_ = 0;
+        slot_holders_fn_ = 0;
+        remove_slot_fn_ = 0;
+        release_texture_fn_ = 0;
+        lock_fn_ = 0;
+        unlock_fn_ = 0;
+        lock_obj_ = 0;
+    }
+
+    // Title script thread: resolves/registers the game picture for an avatar image id.
+    bool resolve(uint32_t image_id, const pengvin_host_api_t* host, ImageStore& images,
+                 uint64_t& out_key) {
+        out_key = 0;
+        if (image_id == 0u) return false;
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = entries_.find(image_id);
+        if (it != entries_.end()) {
+            if (it->second.key != 0u) {
+                out_key = it->second.key;
+                return true;
+            }
+            return false;
+        }
+        if (disabled_ || failed_.count(image_id) != 0u) return false;
+
+        const auto image = images.get(image_id);
+        if (!image || image->rgba.empty()) return false;
+        if (!verify_locked(host)) return false;
+
+        if (entries_.size() + failed_.size() >= kMaxRegisteredPictures) {
+            failed_.insert(image_id);
+            report_locked(host_, "the picture cache is full");
+            return false;
+        }
+        std::string name;
+        try {
+            name = "vicord_av_" + std::to_string(image_id);
+        } catch (...) {
+            return false;
+        }
+        const uint64_t key = picture_key_for_name(name);
+        if (key == 0u) {
+            failed_.insert(image_id);
+            return false;
+        }
+        Entry entry{};
+        entry.image_id = image_id;
+        entry.key = key;
+        entry.texture_hash = joaat_hash(name);
+        // The scripts' UI lock protects the picture store exchange, like VISE's
+        // insert_txd_pixels.
+        if (!take_hud_lock_locked(true)) {
+            failed_.insert(image_id);
+            return false;
+        }
+        const bool inserted = insert_locked(host_, name, key, entry.texture_hash, *image, entry);
+        const bool unlocked = take_hud_lock_locked(false);
+        if (!inserted || !unlocked) {
+            failed_.insert(image_id);
+            return false;
+        }
+        entries_[image_id] = entry;
+        out_key = key;
+        return true;
+    }
+
+    // Best-effort release of inserted pictures on shutdown.
+    void release_all() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!host_ || !verified_ || !host_->memory.read || !host_->memory.write ||
+            !host_->memory.call_win64)
+            return;
+        uint64_t vtable = 0;
+        if (!rd(image_base_ + kPictureStoreRva, vtable) ||
+            vtable != image_base_ + kPictureStoreVtableRva) {
+            entries_.clear();
+            failed_.clear();
+            return;
+        }
+        const uint64_t lock_args[1] = {lock_obj_};
+        if (!raw_call(lock_fn_, lock_args, 1)) {
+            entries_.clear();
+            failed_.clear();
+            return;
+        }
+        for (auto& kv : entries_) {
+            Entry& entry = kv.second;
+            if (!entry.inserted || entry.texture == 0u || entry.dictionary == 0u) continue;
+            uint64_t holders = 0;
+            const uint64_t holder_args[2] = {image_base_ + kPictureStoreRva, entry.slot};
+            if (!raw_call(slot_holders_fn_, holder_args, 2, &holders)) continue;
+            if ((holders & 0xFFFFFFFFu) > 1u) continue;
+            uint16_t texture_holders = 0;
+            if (!rd(entry.texture + 0x46u, texture_holders) || texture_holders > 1u) continue;
+            drop_dictionary_ref_locked(entry.dictionary);
+            alignas(8) void* store_slot =
+                reinterpret_cast<void*>(static_cast<uintptr_t>(image_base_ + kPictureStoreRva));
+            const uint64_t remove_args[2] = {
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&store_slot)), entry.slot};
+            uint64_t rax = 0;
+            (void)raw_call(remove_slot_fn_, remove_args, 2, &rax);
+            entry.inserted = false;
+        }
+        (void)raw_call(unlock_fn_, lock_args, 1);
+        entries_.clear();
+        failed_.clear();
+    }
+
+private:
+    struct Entry {
+        uint32_t image_id = 0;
+        uint64_t key = 0;
+        uint32_t texture_hash = 0;
+        uint64_t texture = 0;
+        uint64_t dictionary = 0;
+        uint32_t slot = 0;
+        bool inserted = false;
+    };
+
+    template <typename T>
+    bool rd(uint64_t addr, T& value) const noexcept {
+        if (!host_ || !host_->memory.read || addr < 0x10000ull) return false;
+        return host_->memory.read(static_cast<uintptr_t>(addr),
+                                  reinterpret_cast<uint8_t*>(&value), sizeof(T));
+    }
+
+    template <typename T>
+    bool wr(uint64_t addr, T value) const noexcept {
+        if (!host_ || !host_->memory.write || addr < 0x10000ull) return false;
+        return host_->memory.write(static_cast<uintptr_t>(addr),
+                                   reinterpret_cast<const uint8_t*>(&value), sizeof(T));
+    }
+
+    bool raw_call(uint64_t fn, const uint64_t* args, std::size_t count,
+                  uint64_t* out_rax = nullptr) noexcept {
+        if (!host_ || !host_->memory.call_win64 || !fn) return false;
+        uint64_t rax = 0;
+        uint32_t signal = 0;
+        if (!host_->memory.call_win64(static_cast<uintptr_t>(fn), args, count, &rax, &signal))
+            return false;
+        if (out_rax) *out_rax = rax;
+        return true;
+    }
+
+    bool call_locked(uint64_t fn, const uint64_t* args, std::size_t count,
+                     uint64_t* out_rax = nullptr) noexcept {
+        if (raw_call(fn, args, count, out_rax)) return true;
+        fail_locked("a guarded picture call faulted");
+        return false;
+    }
+
+    void report_locked(const pengvin_host_api_t* host, const char* reason) noexcept {
+        try {
+            log_once(g_picture_warned, host, PENGVIN_LOG_WARN,
+                     std::string("native notification picture unavailable: ") +
+                         (reason ? reason : "picture registration failed") +
+                         "; using the default picture");
+        } catch (...) {
+        }
+    }
+
+    void fail_locked(const char* reason) noexcept {
+        disabled_ = true;
+        report_locked(host_, reason);
+    }
+
+    bool take_hud_lock_locked(bool take) noexcept {
+        const uint64_t fn = take ? lock_fn_ : unlock_fn_;
+        if (!fn || !lock_obj_) {
+            fail_locked("picture lock symbols are unavailable");
+            return false;
+        }
+        const uint64_t args[1] = {lock_obj_};
+        return call_locked(fn, args, 1);
+    }
+
+    bool verify_locked(const pengvin_host_api_t* host) {
+        if (verified_) return true;
+        if (disabled_) return false;
+        if (!host || !host->memory.read || !host->memory.write || !host->memory.call_win64) {
+            host_ = host;
+            fail_locked("host memory API is missing");
+            return false;
+        }
+        if (!host->memory_ext.run_guarded) {
+            host_ = host;
+            fail_locked("host has no guarded caller (memory_ext.run_guarded)");
+            return false;
+        }
+        if (!host->title_base || !host->title_image_size) {
+            host_ = host;
+            fail_locked("title image is unknown");
+            return false;
+        }
+        host_ = host;
+        image_base_ = static_cast<uint64_t>(host->title_base);
+        image_size_ = host->title_image_size;
+        for (const auto& spec : kPictureSymbols) {
+            uint8_t bytes[32] = {};
+            uint8_t mask[32] = {};
+            const std::size_t n = parse_pattern(spec.pattern, bytes, mask, sizeof(bytes));
+            if (n == 0 || static_cast<uint64_t>(spec.rva) + n > image_size_) {
+                fail_locked("game build mismatch in picture symbols");
+                return false;
+            }
+            uint8_t actual[32] = {};
+            if (!host->memory.read(static_cast<uintptr_t>(image_base_ + spec.rva), actual, n)) {
+                fail_locked("cannot read the picture symbols");
+                return false;
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                if (mask[i] && actual[i] != bytes[i]) {
+                    fail_locked("game build mismatch in picture symbols");
+                    return false;
+                }
+            }
+        }
+        uint64_t vtable = 0;
+        if (!rd(image_base_ + kPictureStoreRva, vtable)) {
+            fail_locked("cannot read the picture store");
+            return false;
+        }
+        if (vtable != image_base_ + kPictureStoreVtableRva) {
+            fail_locked("picture store vtable mismatch");
+            return false;
+        }
+        uint64_t create_addr = image_base_ + kPictureCreateTextureRva;
+        static_assert(sizeof(create_texture_fn_) == sizeof(create_addr), "function pointer size");
+        std::memcpy(&create_texture_fn_, &create_addr, sizeof(create_texture_fn_));
+        allocate_fn_ = image_base_ + kHudAllocateRva;
+        make_dictionary_fn_ = image_base_ + kPictureMakeDictionaryRva;
+        add_texture_fn_ = image_base_ + kPictureAddTextureRva;
+        register_dictionary_fn_ = image_base_ + kPictureRegisterDictionaryRva;
+        key_exists_fn_ = image_base_ + kPictureKeyExistsRva;
+        slot_holders_fn_ = image_base_ + kPictureSlotHoldersRva;
+        remove_slot_fn_ = image_base_ + kPictureRemoveSlotRva;
+        release_texture_fn_ = image_base_ + kPictureReleaseTextureRva;
+        lock_fn_ = image_base_ + kHudLockRva;
+        unlock_fn_ = image_base_ + kHudUnlockRva;
+        lock_obj_ = image_base_ + kHudLockObjectRva;
+        verified_ = true;
+        return true;
+    }
+
+    void release_texture_locked(uint64_t texture) noexcept {
+        if (texture == 0u) return;
+        const uint64_t args[1] = {texture};
+        (void)raw_call(release_texture_fn_, args, 1);
+    }
+
+    void drop_dictionary_ref_locked(uint64_t dictionary) noexcept {
+        if (!dictionary) return;
+        uint32_t count = 0;
+        if (!rd(dictionary + 0x18u, count) || count == 0u) return;
+        if (count > 1u) {
+            (void)wr(dictionary + 0x18u, count - 1u);
+            return;
+        }
+        uint64_t vtable = 0, dtor = 0;
+        if (!rd(dictionary, vtable) || !vtable || !rd(vtable, dtor) || !dtor) return;
+        const uint64_t args[2] = {dictionary, 1u};
+        uint64_t rax = 0;
+        (void)raw_call(dtor, args, 2, &rax);
+    }
+
+    bool insert_locked(const pengvin_host_api_t* host, const std::string& name, uint64_t key,
+                       uint32_t texture_hash, const ImageData& image, Entry& entry) {
+        (void)name;
+        uint64_t vtable = 0;
+        if (!rd(image_base_ + kPictureStoreRva, vtable) ||
+            vtable != image_base_ + kPictureStoreVtableRva) {
+            fail_locked("picture store vtable mismatch");
+            return false;
+        }
+        uint64_t rax = 0;
+        const uint64_t exists_args[2] = {image_base_ + kPictureStoreRva, key};
+        if (!call_locked(key_exists_fn_, exists_args, 2, &rax)) return false;
+        if ((rax & 0xFFu) != 0u) {
+            entry.key = key;
+            entry.inserted = false;
+            return true;
+        }
+
+        TextureDescBytes desc{};
+        desc.width = image.width;
+        desc.height = image.height;
+        TextureSourceBytes source{};
+        source.pixels = image.rgba.data();
+        source.size = static_cast<uint64_t>(image.rgba.size());
+        std::array<uint8_t, 0x30> extra{};
+
+        CreateTextureCall tex{};
+        tex.fn = create_texture_fn_;
+        tex.a0 = 0u;
+        tex.a1 = &desc;
+        tex.a2 = 0u;
+        tex.a3 = 2u;
+        tex.a4 = &source;
+        tex.a5 = 8u;
+        tex.a6 = 0u;
+        tex.a7 = extra.data();
+        tex.a8 = 0u;
+        tex.a9 = nullptr;
+        uint32_t signal = 0;
+        uintptr_t fault_addr = 0;
+        if (!host->memory_ext.run_guarded(host->memory_ext.ctx, &create_texture_guarded_thunk,
+                                          reinterpret_cast<uintptr_t>(&tex), &signal,
+                                          &fault_addr)) {
+            fail_locked("the game faulted while making a picture texture");
+            return false;
+        }
+        if (!tex.result) {
+            report_locked(host, "the game made no texture");
+            return false;
+        }
+        const uint64_t texture = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tex.result));
+
+        const uint64_t alloc_args[1] = {0x40u};
+        uint64_t dictionary = 0;
+        if (!call_locked(allocate_fn_, alloc_args, 1, &dictionary)) {
+            release_texture_locked(texture);
+            return false;
+        }
+        if (!dictionary) {
+            report_locked(host, "the game had no memory for a picture dictionary");
+            release_texture_locked(texture);
+            return false;
+        }
+        const uint64_t md_args[1] = {dictionary};
+        if (!call_locked(make_dictionary_fn_, md_args, 1)) {
+            release_texture_locked(texture);
+            return false;
+        }
+        const uint64_t add_args[3] = {dictionary, texture_hash, texture};
+        rax = 0;
+        if (!call_locked(add_texture_fn_, add_args, 3, &rax) || (rax & 0xFFu) == 0u) {
+            drop_dictionary_ref_locked(dictionary);
+            release_texture_locked(texture);
+            report_locked(host, "the game refused the picture texture");
+            return false;
+        }
+
+        alignas(8) void* store_slot =
+            reinterpret_cast<void*>(static_cast<uintptr_t>(image_base_ + kPictureStoreRva));
+        alignas(8) uint32_t slot = 0x3FFFFFu;
+        const uint64_t register_args[4] = {
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&store_slot)),
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&slot)), key, dictionary};
+        if (!call_locked(register_dictionary_fn_, register_args, 4)) {
+            drop_dictionary_ref_locked(dictionary);
+            return false;
+        }
+        if (slot == 0x3FFFFFu) {
+            drop_dictionary_ref_locked(dictionary);
+            report_locked(host, "the picture store had no place for the picture");
+            return false;
+        }
+        entry.texture = texture;
+        entry.dictionary = dictionary;
+        entry.slot = slot;
+        entry.inserted = true;
+        return true;
+    }
+
+    std::mutex mu_;
+    const pengvin_host_api_t* host_ = nullptr;
+    uint64_t image_base_ = 0;
+    uint32_t image_size_ = 0;
+    bool verified_ = false;
+    bool disabled_ = false;
+    std::unordered_map<uint32_t, Entry> entries_;
+    std::unordered_set<uint32_t> failed_;
+    CreateTextureFn create_texture_fn_ = nullptr;
+    uint64_t allocate_fn_ = 0;
+    uint64_t make_dictionary_fn_ = 0;
+    uint64_t add_texture_fn_ = 0;
+    uint64_t register_dictionary_fn_ = 0;
+    uint64_t key_exists_fn_ = 0;
+    uint64_t slot_holders_fn_ = 0;
+    uint64_t remove_slot_fn_ = 0;
+    uint64_t release_texture_fn_ = 0;
+    uint64_t lock_fn_ = 0;
+    uint64_t unlock_fn_ = 0;
+    uint64_t lock_obj_ = 0;
+};
+
+// --- Native contextual prompt (VISE prompt_create_impl port) ----------------
+
+constexpr uint64_t kPromptRegisterBegin = 0xA5AE6BE6FB06821Bull;
+constexpr uint64_t kPromptSetType = 0x6406DC4E0B5A3BAFull;
+constexpr uint64_t kPromptSetControlAction = 0x6B5F7DA74ACAD48Bull;
+constexpr uint64_t kPromptSetStandardMode = 0x66888BE43399A986ull;
+constexpr uint64_t kPromptSetAttribute = 0x1D1E7FC0A9F1892Aull;
+constexpr uint64_t kPromptEndRegistration = 0x5DD527460855D969ull;
+constexpr uint64_t kPromptDelete = 0xB2EC30A6FF121772ull;
+constexpr uint64_t kPromptControlActionPhone = 0x4CF871D0ull;  // INPUT_PHONE
+
+bool natives_usable(const pengvin_host_api_t* host) noexcept {
+    return host && host->natives.invoke && host->natives.on_script_thread &&
+           host->natives.on_script_thread();
+}
+
+bool prompt_call(const pengvin_host_api_t* host, uint64_t hash, const uint64_t* args,
+                 std::size_t argc) noexcept {
+    if (!host || !host->natives.invoke) return false;
+    uint64_t results[4] = {};
+    return host->natives.invoke(hash, args, argc, results, 4u);
+}
+
+void prompt_unavailable(const pengvin_host_api_t* host, const char* reason) noexcept {
+    g_prompt_disabled.store(true, std::memory_order_release);
+    try {
+        log_once(g_prompt_warned, host, PENGVIN_LOG_WARN,
+                 std::string("native contextual Up prompt unavailable: ") +
+                     (reason ? reason : "native call failed") +
+                     "; Up key handling still works without it");
+    } catch (...) {
+    }
+}
+
+bool create_contextual_prompt(const pengvin_host_api_t* host) {
+    if (!natives_usable(host)) {
+        prompt_unavailable(host, "game natives are unavailable or not on the script thread");
+        return false;
+    }
+    uint64_t results[4] = {};
+    if (!host->natives.invoke(kPromptRegisterBegin, nullptr, 0u, results, 4u)) {
+        prompt_unavailable(host, "prompt register begin failed");
+        return false;
+    }
+    const uint32_t handle = static_cast<uint32_t>(results[0] & 0xFFFFFFFFull);
+    if (handle == 0u) {
+        prompt_unavailable(host, "prompt register begin returned no handle");
+        return false;
+    }
+    const uint64_t h = static_cast<uint64_t>(handle);
+    auto fail = [&](const char* why) -> bool {
+        const uint64_t del_args[1] = {h};
+        (void)prompt_call(host, kPromptDelete, del_args, 1u);
+        prompt_unavailable(host, why);
+        return false;
+    };
+    const uint64_t type7[2] = {h, 7u};
+    if (!prompt_call(host, kPromptSetType, type7, 2u)) return fail("prompt set type 7 failed");
+    const uint64_t type17[2] = {h, 17u};
+    if (!prompt_call(host, kPromptSetType, type17, 2u)) return fail("prompt set type 17 failed");
+    const uint64_t action[2] = {h, kPromptControlActionPhone};
+    if (!prompt_call(host, kPromptSetControlAction, action, 2u))
+        return fail("prompt set control action failed");
+    const uint64_t mode[2] = {h, 0u};
+    if (!prompt_call(host, kPromptSetStandardMode, mode, 2u))
+        return fail("prompt set standard mode failed");
+    const uint64_t attr[3] = {h, 68u, 1u};
+    if (!prompt_call(host, kPromptSetAttribute, attr, 3u))
+        return fail("prompt set attribute failed");
+    const uint64_t end[1] = {h};
+    if (!prompt_call(host, kPromptEndRegistration, end, 1u))
+        return fail("prompt end registration failed");
+    g_prompt_handle.store(handle, std::memory_order_release);
+    g_prompt_created.store(true, std::memory_order_release);
+    return true;
+}
+
+void delete_contextual_prompt(const pengvin_host_api_t* host) noexcept {
+    const bool created = g_prompt_created.exchange(false, std::memory_order_acq_rel);
+    const uint32_t handle = g_prompt_handle.exchange(0u, std::memory_order_acq_rel);
+    if (!created || handle == 0u) return;
+    if (!natives_usable(host)) return;
+    const uint64_t args[1] = {static_cast<uint64_t>(handle)};
+    if (!prompt_call(host, kPromptDelete, args, 1u)) {
+        g_prompt_disabled.store(true, std::memory_order_release);
+        if (!g_prompt_warned.exchange(true, std::memory_order_acq_rel)) {
+            log_line(host, PENGVIN_LOG_WARN,
+                     "native contextual Up prompt delete failed; continuing without prompt");
+        }
+    }
+}
+
+void update_contextual_prompt(const pengvin_host_api_t* host, bool phone_up,
+                              bool message_visible) noexcept {
+    const bool wanted = message_visible && !phone_up;
+    try {
+        if (wanted) {
+            if (!g_prompt_created.load(std::memory_order_acquire) &&
+                !g_prompt_disabled.load(std::memory_order_acquire)) {
+                (void)create_contextual_prompt(host);
+            }
+        } else if (g_prompt_created.load(std::memory_order_acquire)) {
+            delete_contextual_prompt(host);
+        }
+    } catch (...) {
+        prompt_unavailable(host, "prompt update threw");
+    }
 }
 
 // --- Real game feed backend (VISE NotificationList port) --------------------
@@ -377,7 +1085,8 @@ public:
             return false;
         }
         const uint32_t index = rows_.count;
-        if (!build(index, uid, kind, header_hash, body_hash)) {
+        const uint64_t picture_key = g_append_picture_key.load(std::memory_order_acquire);
+        if (!build(index, uid, kind, header_hash, body_hash, picture_key)) {
             if (refresh() && rows_.count == index && index < rows_.room) {
                 (void)store_item(rows_.storage, index, 0ull);
                 (void)w<uint32_t>(rows_.storage + kArrayLengthOff, index);
@@ -710,7 +1419,7 @@ private:
     }
 
     bool build(uint32_t index, uint32_t uid, int kind, uint32_t header_hash,
-               uint32_t body_hash) {
+               uint32_t body_hash, uint64_t picture_key) {
         const uint64_t wrap = rows_.wrapper_class;
         const uint64_t msg_class = program_ + kProgramMsgClassOff;
         const uint64_t body_class = program_ + kProgramBodyClassOff;
@@ -787,7 +1496,7 @@ private:
                w<uint32_t>(row + 0x14u, header_hash) &&
                w<uint8_t>(row + 0x20u, static_cast<uint8_t>(call ? 0 : 1)) &&
                w<uint64_t>(row + 0x30u, badge) &&
-               w<uint64_t>(row + 0x38u, kDefaultPictureKey) &&
+               w<uint64_t>(row + 0x38u, picture_key ? picture_key : kDefaultPictureKey) &&
                w<uint8_t>(row + 0x48u, static_cast<uint8_t>(sms ? 1 : 0)) &&
                w<uint64_t>(row + 0x50u, 0ull) &&
                w<uint32_t>(row + 0x68u, 0u);
@@ -842,8 +1551,317 @@ private:
     uint64_t list_class_ = 0;
 };
 
-Engine g_engine;
+// --- Runtime queue (items carry channel + avatar for activation/pictures) ----
+
+struct RuntimeItem {
+    uint32_t uid = 0;
+    uint32_t header_hash = 0;
+    uint32_t body_hash = 0;
+    uint32_t avatar_image_id = 0;
+    uint64_t expires_ms = 0;
+    uint64_t picture_key = 0;
+    uint8_t kind = 0;
+    bool published = false;
+    bool picture_resolved = false;
+    std::string channel;
+};
+
+struct PendingRemoval {
+    uint32_t uid = 0;
+    uint32_t header_hash = 0;
+};
+
+class Runtime {
+public:
+    using ClockFn = uint64_t (*)();
+    static constexpr std::size_t kMaxItems = kMaxNotifications;
+    static constexpr std::size_t kMaxRemovals = 64;
+
+    void configure(FeedBackend* backend, ClockFn clock, uint32_t uid_first = kUidFirst) {
+        std::lock_guard<std::mutex> lock(mu_);
+        backend_ = backend;
+        clock_ = clock;
+        next_uid_ = uid_first ? uid_first : kUidFirst;
+        for (auto& item : items_) item = RuntimeItem{};
+        removal_count_ = 0;
+        available_ = false;
+        stopped_ = false;
+    }
+
+    void set_clock(ClockFn fn) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        clock_ = fn;
+    }
+
+    void set_available(bool value) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        available_ = value;
+    }
+
+    bool available() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return available_;
+    }
+
+    bool stopped() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return stopped_;
+    }
+
+    bool has_work() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (removal_count_ != 0) return true;
+        for (const auto& item : items_) {
+            if (item.uid != 0) return true;
+        }
+        return false;
+    }
+
+    bool has_message() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (const auto& item : items_) {
+            if (item.uid != 0 && item.kind == kKindSms && !item.channel.empty()) return true;
+        }
+        return false;
+    }
+
+    bool has_visible_message() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        const uint64_t now = now_ms();
+        for (const auto& item : items_) {
+            if (item.uid != 0 && item.kind == kKindSms && !item.channel.empty() &&
+                item.published && now < item.expires_ms)
+                return true;
+        }
+        return false;
+    }
+
+    bool take_message(std::string& channel_out) {
+        try {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (stopped_) return false;
+            int best = -1;
+            uint32_t best_uid = 0;
+            for (std::size_t i = 0; i < kMaxItems; ++i) {
+                const auto& item = items_[i];
+                if (item.uid == 0 || item.kind != kKindSms || item.channel.empty()) continue;
+                if (best < 0 || item.uid > best_uid) {
+                    best = static_cast<int>(i);
+                    best_uid = item.uid;
+                }
+            }
+            if (best < 0) return false;
+            channel_out = items_[best].channel;
+            if (items_[best].published) {
+                if (removal_count_ >= kMaxRemovals) {
+                    for (std::size_t i = 1; i < removal_count_; ++i)
+                        removals_[i - 1] = removals_[i];
+                    --removal_count_;
+                }
+                removals_[removal_count_++] = {items_[best].uid, items_[best].header_hash};
+            }
+            items_[best] = RuntimeItem{};
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool enqueue(int kind, uint32_t header_hash, uint32_t body_hash, uint32_t duration_ms,
+                 const std::string& channel, uint32_t avatar_image_id) {
+        if (kind != kKindSms && kind != kKindCall) return false;
+        if (header_hash == 0u || body_hash == 0u) return false;
+        if (duration_ms == 0u) duration_ms = 4000u;
+        if (duration_ms < 1000u) duration_ms = 1000u;
+        if (duration_ms > 30000u) duration_ms = 30000u;
+        try {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (stopped_ || !available_ || !backend_) return false;
+            const uint64_t expires = now_ms() + static_cast<uint64_t>(duration_ms);
+            std::string channel_copy =
+                channel.size() > 128u ? channel.substr(0, 128u) : channel;
+            for (auto& item : items_) {
+                if (item.uid == 0) continue;
+                if (item.kind == static_cast<uint8_t>(kind) &&
+                    item.header_hash == header_hash && item.body_hash == body_hash &&
+                    item.channel == channel_copy && item.avatar_image_id == avatar_image_id) {
+                    if (expires > item.expires_ms) item.expires_ms = expires;
+                    return true;
+                }
+            }
+            for (auto& item : items_) {
+                if (item.uid != 0) continue;
+                item = RuntimeItem{};
+                item.uid = next_uid_++;
+                if (next_uid_ == 0u) next_uid_ = kUidFirst;
+                item.header_hash = header_hash;
+                item.body_hash = body_hash;
+                item.expires_ms = expires;
+                item.kind = static_cast<uint8_t>(kind);
+                item.channel = std::move(channel_copy);
+                item.avatar_image_id = avatar_image_id;
+                return true;
+            }
+            return false;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void prepare_pictures(const pengvin_host_api_t* host, PictureRegistry& pictures,
+                          ImageStore& images) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stopped_) return;
+        for (auto& item : items_) {
+            if (item.uid == 0 || item.avatar_image_id == 0 || item.picture_resolved) continue;
+            uint64_t key = 0;
+            if (pictures.resolve(item.avatar_image_id, host, images, key)) {
+                item.picture_key = key;
+            } else {
+                item.picture_key = 0;  // build() falls back to the stock picture key
+            }
+            item.picture_resolved = true;
+        }
+    }
+
+    void tick() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stopped_ || !backend_) return;
+        backend_->begin_tick();
+        const uint64_t now = now_ms();
+
+        if (backend_->faulted()) {
+            removal_count_ = 0;
+        } else {
+            for (std::size_t i = 0; i < removal_count_;) {
+                const PendingRemoval removal = removals_[i];
+                bool drop = false;
+                if (backend_->refresh()) {
+                    if (backend_->remove(removal.uid, removal.header_hash)) {
+                        drop = true;
+                    } else if (!backend_->faulted() &&
+                               !backend_->provider_bound_any_thread()) {
+                        drop = true;
+                    }
+                } else if (!backend_->faulted() && !backend_->provider_bound_any_thread()) {
+                    drop = true;
+                }
+                if (backend_->faulted()) {
+                    removal_count_ = 0;
+                    break;
+                }
+                if (drop) {
+                    drop_removal_locked(i);
+                    continue;
+                }
+                ++i;
+            }
+        }
+
+        g_append_picture_key.store(0u, std::memory_order_release);
+        for (auto& item : items_) {
+            if (item.uid == 0) continue;
+            const bool retiring = now >= item.expires_ms;
+            if (retiring && !item.published) {
+                backend_->on_unpublished_expiry();
+                item = RuntimeItem{};
+                continue;
+            }
+            if ((retiring || !item.published) && backend_->refresh()) {
+                if (retiring) {
+                    if (backend_->remove(item.uid, item.header_hash)) item = RuntimeItem{};
+                } else if (!item.published) {
+                    g_append_picture_key.store(item.picture_key, std::memory_order_release);
+                    if (backend_->append(item.uid, item.kind, item.header_hash, item.body_hash)) {
+                        item.published = true;
+                    } else {
+                        item = RuntimeItem{};
+                    }
+                    g_append_picture_key.store(0u, std::memory_order_release);
+                }
+            }
+            if (retiring && item.uid != 0) {
+                if (!backend_->provider_bound_any_thread()) item = RuntimeItem{};
+            }
+        }
+        g_append_picture_key.store(0u, std::memory_order_release);
+    }
+
+    void shutdown() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stopped_) {
+            for (auto& item : items_) item = RuntimeItem{};
+            removal_count_ = 0;
+            available_ = false;
+            return;
+        }
+        stopped_ = true;
+        available_ = false;
+        if (backend_) {
+            backend_->begin_tick();
+            for (std::size_t i = 0; i < removal_count_;) {
+                const PendingRemoval removal = removals_[i];
+                bool drop = false;
+                if (backend_->refresh()) {
+                    if (backend_->remove(removal.uid, removal.header_hash)) drop = true;
+                    else if (!backend_->provider_bound_any_thread()) drop = true;
+                } else if (!backend_->provider_bound_any_thread()) {
+                    drop = true;
+                }
+                if (drop) {
+                    drop_removal_locked(i);
+                    continue;
+                }
+                ++i;
+            }
+            if (backend_->faulted()) removal_count_ = 0;
+            for (auto& item : items_) {
+                if (item.uid == 0) continue;
+                if (!item.published) {
+                    item = RuntimeItem{};
+                    continue;
+                }
+                if (backend_->refresh()) {
+                    if (backend_->remove(item.uid, item.header_hash)) {
+                        item = RuntimeItem{};
+                        continue;
+                    }
+                }
+                if (item.uid != 0 && !backend_->provider_bound_any_thread())
+                    item = RuntimeItem{};
+            }
+        }
+        for (auto& item : items_) item = RuntimeItem{};
+        removal_count_ = 0;
+        g_append_picture_key.store(0u, std::memory_order_release);
+    }
+
+private:
+    uint64_t now_ms() const noexcept {
+        if (clock_) return clock_();
+        return steady_now_ms();
+    }
+
+    void drop_removal_locked(std::size_t index) noexcept {
+        removals_[index] = removals_[removal_count_ - 1u];
+        --removal_count_;
+    }
+
+    mutable std::mutex mu_;
+    FeedBackend* backend_ = nullptr;
+    ClockFn clock_ = nullptr;
+    std::array<RuntimeItem, kMaxItems> items_{};
+    std::array<PendingRemoval, kMaxRemovals> removals_{};
+    std::size_t removal_count_ = 0;
+    uint32_t next_uid_ = kUidFirst;
+    bool available_ = false;
+    bool stopped_ = false;
+};
+
+Runtime g_runtime;
 GameFeedBackend g_backend;
+ImageStore g_images;
+PictureRegistry g_pictures;
 
 // Joins PengVIn's CText::Get detour chain (newest link runs first; the original it gives
 // us is the previous chain, so VISE's labels, PengVIn's labels and the title keep working).
@@ -1079,7 +2097,7 @@ const void* get_ctext_original_for_tests() noexcept {
 }
 
 void set_clock_for_tests(Engine::ClockFn fn) noexcept {
-    g_engine.set_clock(fn);
+    g_runtime.set_clock(fn);
 }
 
 // --- Engine ----------------------------------------------------------------
@@ -1252,7 +2270,11 @@ extern "C" VICORD_MS_ABI const uint8_t* vicord_ctext_get(void* ctx, uint32_t has
 bool game_notify_init(const pengvin_host_api_t* host) {
     using namespace game_notify;
 
-    // Disable a link left over from a previous init in this process (best effort).
+    // Remove a prompt / detour link left over from a previous init in this process.
+    try {
+        delete_contextual_prompt(g_host.load(std::memory_order_acquire));
+    } catch (...) {
+    }
     try {
         disable_ctext_detour_best_effort();
     } catch (...) {
@@ -1262,9 +2284,17 @@ bool game_notify_init(const pengvin_host_api_t* host) {
     g_verify_warned.store(false, std::memory_order_release);
     g_fault_warned.store(false, std::memory_order_release);
     g_pool_warned.store(false, std::memory_order_release);
+    g_picture_warned.store(false, std::memory_order_release);
+    g_prompt_warned.store(false, std::memory_order_release);
+    g_prompt_disabled.store(false, std::memory_order_release);
+    g_prompt_created.store(false, std::memory_order_release);
+    g_prompt_handle.store(0u, std::memory_order_release);
+    g_append_picture_key.store(0u, std::memory_order_release);
     g_host.store(nullptr, std::memory_order_release);
     g_backend.reset();
-    g_engine.configure(&g_backend, &steady_now_ms, kUidFirst);
+    g_pictures.reset();
+    g_images.clear();
+    g_runtime.configure(&g_backend, &steady_now_ms, kUidFirst);
 
     if (!host) return false;
     if (host->abi_version != PENGVIN_MOD_ABI_VERSION) return false;
@@ -1282,13 +2312,14 @@ bool game_notify_init(const pengvin_host_api_t* host) {
     return true;
 }
 
-bool game_notify_available() { return game_notify::g_engine.available(); }
+bool game_notify_available() { return game_notify::g_runtime.available(); }
 
 bool game_notify_push(int kind, const std::string& header, const std::string& body,
-                      uint32_t duration_ms) {
+                      uint32_t duration_ms, const std::string& channel_id,
+                      uint32_t avatar_image_id) {
     using namespace game_notify;
     if (kind != kKindSms && kind != kKindCall) return false;
-    if (!g_engine.available()) return false;
+    if (!g_runtime.available()) return false;
     std::string h = clean_feed_text(header, kFeedTextMaxBytes);
     if (h.empty()) h = "Phone";
     std::string b = clean_feed_text(body, kFeedTextMaxBytes);
@@ -1300,12 +2331,29 @@ bool game_notify_push(int kind, const std::string& header, const std::string& bo
                       "native notification text pool is full; falling back to overlay toasts");
         return false;
     }
-    const bool queued = g_engine.enqueue(kind, header_hash, body_hash, duration_ms);
+    const bool queued =
+        g_runtime.enqueue(kind, header_hash, body_hash, duration_ms, channel_id, avatar_image_id);
     if (queued) g_tick_needed.store(1u, std::memory_order_release);
     return queued;
 }
 
-void game_notify_tick() {
+void game_notify_set_image(uint32_t image_id, uint16_t width, uint16_t height,
+                           const std::vector<uint8_t>& rgba) {
+    try {
+        game_notify::g_images.set(image_id, width, height, rgba);
+    } catch (...) {
+    }
+}
+
+bool game_notify_has_message() { return game_notify::g_runtime.has_message(); }
+
+bool game_notify_take_message(std::string& channel_out) {
+    if (!game_notify::g_runtime.take_message(channel_out)) return false;
+    game_notify::g_tick_needed.store(1u, std::memory_order_release);
+    return true;
+}
+
+void game_notify_tick(bool phone_up) {
     using namespace game_notify;
     if (g_tick_needed.load(std::memory_order_acquire) == 0u) return;
     const pengvin_host_api_t* const host = g_host.load(std::memory_order_acquire);
@@ -1317,7 +2365,7 @@ void game_notify_tick() {
         if (!g_backend.verified()) {
             std::string error;
             if (!g_backend.verify_symbols(host, error)) {
-                g_engine.set_available(false);
+                g_runtime.set_available(false);
                 log_once(g_verify_warned, host, PENGVIN_LOG_WARN,
                          "native game notifications unavailable: " + error +
                              "; falling back to overlay toasts");
@@ -1328,46 +2376,61 @@ void game_notify_tick() {
         if (!g_detour_installed.load(std::memory_order_acquire)) {
             std::string error;
             if (!install_ctext_detour(host, error)) {
-                g_engine.set_available(false);
+                g_runtime.set_available(false);
                 log_once(g_detour_warned, host, PENGVIN_LOG_WARN,
                          "native game notifications unavailable: " + error +
                              "; falling back to overlay toasts");
                 g_tick_needed.store(0u, std::memory_order_release);
                 return;
             }
-            g_engine.set_available(!g_engine.stopped());
+            g_runtime.set_available(!g_runtime.stopped());
         }
-        g_engine.tick();
+        // Register avatars for pending items before the engine publishes them.
+        g_runtime.prepare_pictures(host, g_pictures, g_images);
+        g_runtime.tick();
         if (g_backend.faulted()) {
-            g_engine.set_available(false);
+            g_runtime.set_available(false);
             if (!g_fault_warned.exchange(true, std::memory_order_acq_rel)) {
                 log_line(host, PENGVIN_LOG_WARN,
                          std::string("native game notifications disabled: ") +
                              g_backend.fault_reason() + "; falling back to overlay toasts");
             }
         }
-        const uint32_t need = g_engine.has_work() ? 1u : 0u;
+        const bool message_visible = g_runtime.has_visible_message();
+        update_contextual_prompt(host, phone_up, message_visible);
+        const uint32_t need = g_runtime.has_work() ? 1u : 0u;
         g_tick_needed.store(need, std::memory_order_release);
         // Close the race with a concurrent push that set the flag while we were storing 0:
         // any push whose flag store could be overwritten here already enqueued its item.
-        if (need == 0u && g_engine.has_work())
+        if (need == 0u && g_runtime.has_work())
             g_tick_needed.store(1u, std::memory_order_release);
     } catch (...) {
-        g_engine.set_available(false);
+        g_runtime.set_available(false);
         g_tick_needed.store(0u, std::memory_order_release);
     }
 }
 
 void game_notify_shutdown() {
     using namespace game_notify;
+    const pengvin_host_api_t* const host = g_host.load(std::memory_order_acquire);
+    // Delete the contextual prompt first, then remove feed rows, then disable the detour.
     try {
-        g_engine.shutdown();
+        delete_contextual_prompt(host);
+    } catch (...) {
+    }
+    try {
+        g_runtime.shutdown();
     } catch (...) {
     }
     try {
         disable_ctext_detour_best_effort();
     } catch (...) {
     }
+    try {
+        g_pictures.release_all();
+        g_pictures.reset();
+    } catch (...) {
+    }
     g_tick_needed.store(0u, std::memory_order_release);
-    g_engine.set_available(false);
+    g_runtime.set_available(false);
 }

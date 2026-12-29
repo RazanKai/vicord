@@ -424,6 +424,10 @@ def main():
             check(isinstance(notify.get("duration_ms"), int) and notify["duration_ms"] > 0,
                   "call_dm notify has positive duration_ms")
             check(len(title) <= 200, "notify title <= 200 chars")
+            check(isinstance(notify.get("channel"), str) and notify["channel"] != "",
+                  "call_dm notify carries the conversation channel id")
+            check(isinstance(notify.get("avatar"), int) and notify["avatar"] > 0,
+                  "call_dm notify carries the caller avatar image id")
         if ring:
             check(len(ring.get("participants", [])) >= 1, "incoming DM call lists participants")
         h.collect(0.4)
@@ -478,6 +482,10 @@ def main():
                       f"call_group title matches participants rule (expected {expected!r}, got {title!r})")
             check(isinstance(gnotify.get("duration_ms"), int) and gnotify["duration_ms"] > 0,
                   "call_group notify has positive duration_ms")
+            check(isinstance(gnotify.get("channel"), str) and gnotify["channel"] != "",
+                  "call_group notify carries the channel id")
+            check(isinstance(gnotify.get("avatar"), int) and gnotify["avatar"] > 0,
+                  "call_group notify carries the group/caller avatar image id")
         if gring:
             check(len(gring.get("participants", [])) >= 2, "group call lists multiple participants")
             check(str(gring.get("subtitle", "")).endswith("people") or
@@ -550,6 +558,10 @@ def main():
         if auto_notify:
             check(auto_notify.get("title", "").startswith("Alex: "),
                   f"app_closed auto-reply notify title is 'Alex: ...' (got {auto_notify.get('title')!r})")
+            check(auto_notify.get("channel") == dm_id,
+                  "dm notify carries the DM channel id")
+            check(isinstance(auto_notify.get("avatar"), int) and auto_notify["avatar"] > 0,
+                  "dm notify carries the sender avatar image id")
         h.collect(0.3)
         check(not any(is_json(o, "message") and o.get("channel") == dm_id
                       for o in h.json_frames), "app_closed -> no incoming message event appended")

@@ -280,6 +280,7 @@ struct ServerRow {
     int color = 0;
     int unread = 0;
     int mention = 0;
+    bool voice_active = false;
 };
 
 struct FriendRow {
@@ -287,11 +288,16 @@ struct FriendRow {
     uint32_t avatar = 0;
 };
 
+struct VoiceMember {
+    std::string name;
+    uint32_t avatar = 0;  // helper image id (0 = letter fallback)
+};
+
 struct ChannelRow {
     std::string id, name, type;
     int unread = 0;
     int mention = 0;
-    std::vector<std::string> members;
+    std::vector<VoiceMember> members;  // from member_details, or name-only from members
 };
 
 struct GuildView {
@@ -307,6 +313,7 @@ struct CallInfo {
     std::string kind = "none";
     std::string id, title, subtitle, guild, channel;
     std::vector<std::string> participants;
+    uint32_t avatar = 0;  // caller/group avatar image id (0 = fallback icon/initial)
     int64_t started_at = 0;
     bool muted = false;
     std::string privacy_code;
@@ -738,13 +745,15 @@ void layout_inline(const std::string& text, const std::vector<std::string>& ment
             item.w = tok.w;
             add_item(std::move(item));
         } else {
-            // Break a too-long word by codepoints across lines.
+            // Break a too-long word (URL, unbroken run) by codepoints across lines. Each line
+            // gets only its own chunk: after flushing we start the next chunk with the new
+            // codepoint alone (never re-prepend the previous chunk, which duplicated prefixes).
             std::vector<uint32_t> cps = decode_utf8(tok.text);
             std::string chunk;
             for (uint32_t cp : cps) {
-                std::string next = chunk + encode_utf8(cp);
-                if (!chunk.empty() && tr.width(token_font(tok.flags), token_size(tok.flags), next) > max_w) {
-                    // flush current chunk as its own line, then start a new chunk
+                std::string ch = encode_utf8(cp);
+                if (!chunk.empty() &&
+                    tr.width(token_font(tok.flags), token_size(tok.flags), chunk + ch) > max_w) {
                     RichItem item;
                     item.text = chunk;
                     item.flags = tok.flags;
@@ -753,7 +762,7 @@ void layout_inline(const std::string& text, const std::vector<std::string>& ment
                     flush_line();
                     chunk.clear();
                 }
-                chunk = next;
+                chunk += ch;
             }
             if (!chunk.empty()) {
                 RichItem item;
@@ -1233,6 +1242,7 @@ struct Ui::Impl {
         c.subtitle = ev.str("subtitle");
         c.guild = ev.str("guild");
         c.channel = ev.str("channel");
+        c.avatar = static_cast<uint32_t>(std::max<long long>(0, ev.integer("avatar", 0)));
         c.started_at = ev.integer("started_at", 0);
         c.muted = ev.flag("muted", false);
         c.privacy_code = ev.str("privacy_code");
@@ -1505,6 +1515,59 @@ struct Ui::Impl {
         emit_open("channel", id);
         emit_mark_read(id);
         dirty_ = true;
+    }
+
+    // External navigation (e.g. pressing Up on a game notification): jump straight to a chat
+    // by channel id without needing a DM row/guild snapshot first. The helper is asked for the
+    // channel (open + mark_read) and its channel snapshot populates the screen.
+    void open_conversation_external(const std::string& id) {
+        if (id.empty()) return;
+        if (screen_ == Screen::Guild && current_guild()) {
+            chat_origin_ = Screen::Guild;
+        } else if (screen_ == Screen::Profile && profile_origin_ == Screen::Guild && current_guild()) {
+            chat_origin_ = Screen::Guild;
+        } else if (screen_ != Screen::Chat) {
+            chat_origin_ = Screen::Home;
+        } else if (chat_origin_ == Screen::Guild && !current_guild()) {
+            chat_origin_ = Screen::Home;
+        }
+        current_conv_id_ = id;
+        auto it = convs_.find(id);
+        if (it == convs_.end()) {
+            while (convs_.size() >= 32) {
+                bool erased = false;
+                for (auto eit = convs_.begin(); eit != convs_.end(); ++eit) {
+                    if (eit->first != current_conv_id_ && eit->first != id) {
+                        convs_.erase(eit);
+                        erased = true;
+                        break;
+                    }
+                }
+                if (!erased) break;
+            }
+            Conversation c;
+            c.id = id;
+            c.loaded = false;
+            c.scroll_bottom = 0.0;
+            convs_[id] = std::move(c);
+        } else {
+            // Keep cached messages/title visible until the fresh channel snapshot replaces them.
+            it->second.scroll_bottom = 0.0;
+            it->second.history_pending = false;
+            it->second.typing.clear();
+        }
+        drafts_.erase(id);  // opening from a notification/outside starts with an empty draft
+        screen_ = Screen::Chat;
+        chat_focus_ = CF_Input;
+        last_chat_focus_ = CF_Input;
+        osk_open_ = false;
+        picker_open_ = false;
+        callbar_focus_ = -1;
+        dirty_ = true;
+        if (conn_state_ == "online") {
+            emit_open("channel", id);
+            emit_mark_read(id);
+        }
     }
 
     void join_voice_channel(const ChannelRow& ch) {
@@ -1941,6 +2004,7 @@ struct Ui::Impl {
                     r.color = static_cast<int>(s.integer("color", 0));
                     r.unread = std::max(0, static_cast<int>(s.integer("unread", 0)));
                     r.mention = std::max(0, static_cast<int>(s.integer("mention", 0)));
+                    r.voice_active = s.flag("voice_active", false);
                     servers_.push_back(std::move(r));
                 }
             }
@@ -1997,9 +2061,29 @@ struct Ui::Impl {
                     ch.type = c.str("type", "text");
                     ch.unread = std::max(0, static_cast<int>(c.integer("unread", 0)));
                     ch.mention = std::max(0, static_cast<int>(c.integer("mention", 0)));
-                    if (const JsonValue* mem = c.get("members"); mem && mem->is_array()) {
-                        for (const auto& n : mem->array)
-                            if (n.is_string()) ch.members.push_back(n.string);
+                    // Prefer member_details ({name, avatar}) for real profile pictures; fall
+                    // back to the name-only members array (letter avatars) when absent/empty.
+                    bool have_details = false;
+                    if (const JsonValue* det = c.get("member_details"); det && det->is_array()) {
+                        for (const auto& m : det->array) {
+                            if (!m.is_object()) continue;
+                            VoiceMember vm;
+                            vm.name = m.str("name");
+                            vm.avatar = static_cast<uint32_t>(std::max<long long>(0, m.integer("avatar", 0)));
+                            if (!vm.name.empty()) ch.members.push_back(std::move(vm));
+                        }
+                        have_details = !ch.members.empty();
+                    }
+                    if (!have_details) {
+                        if (const JsonValue* mem = c.get("members"); mem && mem->is_array()) {
+                            for (const auto& n : mem->array) {
+                                if (!n.is_string() || n.string.empty()) continue;
+                                VoiceMember vm;
+                                vm.name = n.string;
+                                vm.avatar = 0;
+                                ch.members.push_back(std::move(vm));
+                            }
+                        }
                     }
                     g.channels.push_back(std::move(ch));
                 }
@@ -3215,6 +3299,23 @@ struct Ui::Impl {
                 outline_rounded(canvas_, x - 2.5f, y - 2.5f, RAIL_ITEM + 5.0f, RAIL_ITEM + 5.0f, 19.5f,
                                 2.4f, C_BLURPLE);
             }
+            if (i > 0 && servers_[static_cast<size_t>(i - 1)].voice_active) {
+                // Green speaker badge on the icon's top-right corner: this server has people in
+                // voice (or the account is connected to one of its voice channels).
+                float bx = x + RAIL_ITEM - 9.0f;
+                float by = y + 9.0f;
+                fill_circle(canvas_, bx, by, 12.4f, C_BG);
+                fill_circle(canvas_, bx, by, 10.2f, C_GREEN);
+                if (atlas_.icon("speaker-high")) {
+                    draw_icon("speaker-high", bx, by, 19.0f, rgb(255, 255, 255));
+                } else {
+                    // Primitive fallback speaker glyph (only if the icon atlas is unavailable).
+                    fill_rounded(canvas_, bx - 5.0f * SCREEN_SQUEEZE, by - 2.5f, 5.0f * SCREEN_SQUEEZE, 5.0f,
+                                 1.2f, rgb(255, 255, 255));
+                    fill_rounded(canvas_, bx - 1.5f * SCREEN_SQUEEZE, by - 4.5f, 4.5f * SCREEN_SQUEEZE, 9.0f,
+                                 1.5f, rgb(255, 255, 255));
+                }
+            }
         }
     }
 
@@ -3400,10 +3501,12 @@ struct Ui::Impl {
             const ChannelRow& ch = g->channels[static_cast<size_t>(b.channel_index)];
             if (b.member_index >= 0) {
                 if (b.member_index >= static_cast<int>(ch.members.size())) continue;
-                const std::string& mn = ch.members[static_cast<size_t>(b.member_index)];
-                draw_avatar(132.0f, y + 16.0f, 13.0f, 0, mn, 0, "", false, C_BASE);
+                const VoiceMember& vm = ch.members[static_cast<size_t>(b.member_index)];
+                // 26px circular avatar: real profile picture from the image cache when available
+                // (requested via image_need when missing), colored initial circle otherwise.
+                draw_avatar(132.0f, y + 16.0f, 13.0f, vm.avatar, vm.name, 0, "", false, C_BASE);
                 tr_.draw(canvas_, TextRenderer::REGULAR, 18.0f,
-                         tr_.ellipsize(TextRenderer::REGULAR, 18.0f, mn, 300.0f), 154.0f, y + 21.5f,
+                         tr_.ellipsize(TextRenderer::REGULAR, 18.0f, vm.name, 300.0f), 154.0f, y + 21.5f,
                          C_MUTED);
                 continue;
             }
@@ -4226,12 +4329,17 @@ struct Ui::Impl {
         if (callbar_focus_ >= 0) canvas_.fill(0, CALLBAR_H - 2, SCREEN_W, 2, C_BLURPLE);
         float cx = 36.0f, cy = 36.0f, r = 21.0f;
         if (call_.kind == "guild") {
-            fill_circle(canvas_, cx, cy, r, C_ELEV);
-            draw_icon("speaker-high", cx, cy, 26.0f, C_GREEN);
+            if (call_.avatar != 0) {
+                float sz = 2.0f * r * SCREEN_SQUEEZE;
+                draw_squircle(cx - sz * 0.5f, cy - sz * 0.5f, sz, sz * 0.32f, call_.avatar, call_.title, 0);
+            } else {
+                fill_circle(canvas_, cx, cy, r, C_ELEV);
+                draw_icon("speaker-high", cx, cy, 26.0f, C_GREEN);
+            }
         } else if (call_.kind == "group") {
-            draw_group_circle(cx, cy, r, 0, call_.title, 0);
+            draw_group_circle(cx, cy, r, call_.avatar, call_.title, 0);
         } else {
-            draw_avatar(cx, cy, r, 0, call_.title, 0, "", false, C_SURFACE);
+            draw_avatar(cx, cy, r, call_.avatar, call_.title, 0, "", false, C_SURFACE);
         }
         const float mute_x = 428.0f, hang_x = 481.0f, btn_y = 36.0f, btn_r = 21.0f;
         std::string right_txt;
@@ -4284,8 +4392,8 @@ struct Ui::Impl {
         float pr = r + 6.0f + pulse * 5.0f;
         Color ring_c = rgb(35, 165, 90, static_cast<uint8_t>(80 + pulse * 120));
         outline_circle(canvas_, cx, av_cy, pr, 2.4f, ring_c);
-        if (call_.kind == "group") draw_group_circle(cx, av_cy, r, 0, call_.title, 0);
-        else draw_avatar(cx, av_cy, r, 0, call_.title, 0, "", false, C_CARD);
+        if (call_.kind == "group") draw_group_circle(cx, av_cy, r, call_.avatar, call_.title, 0);
+        else draw_avatar(cx, av_cy, r, call_.avatar, call_.title, 0, "", false, C_CARD);
         std::string title = call_.title.empty() ? "Incoming call" : call_.title;
         title = tr_.ellipsize(TextRenderer::BOLD, 26.0f, title, 436.0f);
         float tw = tr_.width(TextRenderer::BOLD, 26.0f, title);
@@ -4481,6 +4589,8 @@ void Ui::on_closed(uint32_t why, int64_t now_ms) {
     im.emit_cmd("app_closed");
 }
 
+void Ui::open_conversation(const std::string& channel_id) { impl_->open_conversation_external(channel_id); }
+
 void Ui::on_press(uint32_t press, bool again, int64_t now_ms) { impl_->on_press(press, again, now_ms); }
 
 bool Ui::wants_text() const { return impl_->wants_text(); }
@@ -4502,5 +4612,41 @@ void Ui::mark_dirty() { impl_->dirty_ = true; }
 bool Ui::unread_dot() const { return impl_->unread_total_ > 0; }
 
 bool Ui::app_open() const { return impl_->app_open_; }
+
+// Test-only helper (not part of the public ui.hpp interface): lays out a message body through
+// the real markdown-lite layout and returns the wrapped rows as item texts + row widths. Used by
+// ui_tests to verify long-word/URL breaking without drawing.
+namespace ui_test {
+bool wrap_for_test(const std::string& mod_dir, const std::string& text, float max_w,
+                   std::vector<std::vector<std::string>>& rows, std::vector<float>& widths) {
+    rows.clear();
+    widths.clear();
+    TextRenderer tr;
+    std::string err;
+    if (!tr.load_full(mod_dir + "/fonts/Inter-Regular.ttf", mod_dir + "/fonts/Inter-Medium.ttf",
+                      mod_dir + "/fonts/Inter-SemiBold.ttf", err)) {
+        return false;
+    }
+    EmojiStore emojis;
+    std::string ignored;
+    emojis.load(mod_dir, ignored);
+    Message m;
+    m.text = text;
+    build_message_layout(m, tr, emojis, max_w);
+    if (!m.layout) return false;
+    for (const auto& row : m.layout->rows) {
+        if (row.kind != RichRow::Line || row.blank) continue;
+        std::vector<std::string> items;
+        float w = 0.0f;
+        for (const auto& it : row.items) {
+            items.push_back(it.emoji ? std::string(":emoji:") + it.key : it.text);
+            w = std::max(w, it.x + it.w);
+        }
+        rows.push_back(std::move(items));
+        widths.push_back(w);
+    }
+    return true;
+}
+}  // namespace ui_test
 
 }  // namespace vicord

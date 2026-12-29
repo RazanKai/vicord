@@ -11,14 +11,22 @@
 //   AC3/AC4  open the demo DM, type with the real keyboard, send -> helper receives `send`; open
 //            marks read; unread -> phone.mark(MARK) and cleared on open; notify -> exactly one
 //            toast with the expected text + chime clip slot 7 + ~4 s duration
-//   AC5/AC7  call from the DM -> call_start; stream_open/stream_write receive PCM; mute sends
-//            `mute`; hang-up sends `call_hangup` and closes the stream; incoming DM call ->
-//            "Alex is calling you" toast + chime + incoming card (Answer/Decline); incoming group
-//            call -> "Alex started a group call · Alex, Sam, Jo" toast + chime; server voice join
-//            raises NO toast/chime
-//   AC9/11   forbidden APIs stay at zero (calls.start/end, line.state, inject_key, phone.open/
-//            close, saves.*); shutdown joins the worker, restores prompts, clears input focus/
-//            want_text, closes stream/chime, helper exits 0 within 2 s, tile removed; reload works
+//   AC5/AC7  outgoing call from the DM -> call_start; stream_open/stream_write receive PCM; mute
+//            sends `mute`; hang-up sends `call_hangup` and closes the stream; OUTGOING calls never
+//            use the title calls API. Incoming 1-to-1/group calls start the title's own incoming
+//            call via host->calls.start (name + caller/group picture + on_news) and suppress the
+//            toast/chime; title on_news ANSWERED/DECLINED/HUNG_UP send call_answer/call_decline/
+//            call_hangup; with calls.start refused the "Alex is calling you" fallback toast +
+//            chime is shown; helper call idle / in-app answer take back an active game call via
+//            calls.end; server voice join raises NO toast/chime and no game call
+//   AC3/AC4  DM/mention notifies still show toast + chime in the fake host (no real game image,
+//            so the native notification feed gracefully reports unavailable and the mod falls
+//            back to host->toast; the feed itself is covered by game_notify_tests)
+//   AC9/11   forbidden APIs stay at zero (line.state, inject_key, phone.close, saves.*); phone.open
+//            is implemented but not called without a live native message notification; calls API
+//            use is limited to syncing incoming calls; shutdown joins the worker, restores
+//            prompts, clears input focus/want_text, closes stream/chime, ends an active game
+//            call, helper exits 0 within 2 s, tile removed; reload works
 //   AC10     helper idle RSS printed from /proc/<pid>/status while the phone is closed
 
 #include "json.hpp"
@@ -162,8 +170,11 @@ struct FakeHost {
     uint32_t phone_flags = 0;
     uint32_t phone_open_app = 0;
     bool phone_app_open = false;
-    int phone_open_calls = 0;   // forbidden
-    int phone_close_calls = 0;  // forbidden
+    int phone_open_calls = 0;  // notification activation only (host->phone.open)
+    int phone_close_calls = 0; // forbidden
+    int phone_state_calls = 0;
+    bool phone_open_refused = false;
+    std::vector<uint32_t> phone_open_ids;
     int phone_remove_calls = 0;
     uint32_t removed_app_id = 0;
     std::vector<uint8_t> screen;
@@ -188,12 +199,37 @@ struct FakeHost {
     std::string relay_parse;
     std::vector<std::string> mod_commands;
 
-    // Forbidden API counters.
+    // Title incoming-call API (host->calls, ABI v1.9): incoming DM/group calls ring on the
+    // title's own call UI and stay synced with the helper. Outgoing calls never touch it.
+    struct GameCall {
+        uint32_t id = 0;
+        uint32_t flags = 0;
+        std::string name;
+        uint32_t picture_width = 0;
+        uint32_t picture_height = 0;
+        std::vector<uint8_t> picture;
+        void (*on_news)(uintptr_t, uint32_t, uint32_t) = nullptr;
+        uintptr_t user = 0;
+        bool ended = false;
+    };
+    std::vector<GameCall> game_calls;
+    std::vector<uint32_t> game_call_ends;
+    uint32_t next_call_id = 1;
     int calls_start_calls = 0;
     int calls_end_calls = 0;
-    int line_state_calls = 0;
-    int inject_key_calls = 0;
-    int saves_calls = 0;
+    bool calls_start_refused = false;
+    bool calls_end_fires_over = true;
+
+    // Allowed-but-unused APIs / stubs.
+    int line_state_calls = 0;  // forbidden
+    int inject_key_calls = 0;  // forbidden
+    int saves_calls = 0;       // forbidden
+    int gamepad_calls = 0;
+    int memory_call_win64_calls = 0;
+    int detour_install_calls = 0;
+    int natives_invoke_calls = 0;
+    int natives_script_thread_calls = 0;
+    std::vector<uint64_t> native_hashes;
 
     // Notification chime / clips.
     struct AudioPlay {
@@ -259,6 +295,43 @@ struct FakeHost {
     std::vector<std::string> commands() {
         std::lock_guard<std::mutex> lk(mu);
         return mod_commands;
+    }
+
+    size_t game_call_count() {
+        std::lock_guard<std::mutex> lk(mu);
+        return game_calls.size();
+    }
+
+    bool last_game_call(GameCall& out) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (game_calls.empty()) return false;
+        out = game_calls.back();
+        return true;
+    }
+
+    std::vector<uint32_t> game_call_end_ids() {
+        std::lock_guard<std::mutex> lk(mu);
+        return game_call_ends;
+    }
+
+    // Fire the title's on_news callback for one of this mod's game calls (as the title does on
+    // its script thread). Direct call is safe: the mod callback only takes call_mu and queues
+    // outbox JSON.
+    bool fire_call_news(uint32_t id, uint32_t news) {
+        void (*cb)(uintptr_t, uint32_t, uint32_t) = nullptr;
+        uintptr_t user = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (const auto& c : game_calls) {
+                if (c.id == id) {
+                    cb = c.on_news;
+                    user = c.user;
+                }
+            }
+        }
+        if (!cb) return false;
+        cb(user, id, news);
+        return true;
     }
 
     // Inject a raw framed demo command into the helper's stdin (as if the mod sent it).
@@ -410,9 +483,13 @@ static bool f_phone_mark(uintptr_t ctx, uint32_t id, uint32_t flags) {
 static bool f_phone_open(uintptr_t ctx, uint32_t id) {
     FakeHost* f = fake_from(ctx);
     std::lock_guard<std::mutex> lk(f->mu);
+    if (id != f->app_id) return false;
     f->phone_open_calls++;
-    (void)id;
-    return false;
+    f->phone_open_ids.push_back(id);
+    if (f->phone_open_refused) return false;
+    // The real host opens the app on the next home frame (and calls on_opened then); tests
+    // simulate that by calling ModHandle::open_app() after seeing the recorded open request.
+    return true;
 }
 
 static bool f_phone_close(uintptr_t ctx, uint32_t id) {
@@ -435,6 +512,7 @@ static bool f_phone_remove(uintptr_t ctx, uint32_t id) {
 static bool f_phone_state(uintptr_t ctx, pengvin_phone_state_t* out) {
     FakeHost* f = fake_from(ctx);
     std::lock_guard<std::mutex> lk(f->mu);
+    f->phone_state_calls++;
     if (!out || out->size < 24) return false;
     out->flags = f->phone_flags;
     out->selected = f->app_id;
@@ -756,22 +834,120 @@ static size_t f_drain_typed(uintptr_t ctx, uint32_t* out, size_t cap) {
     return n;
 }
 
-// Forbidden APIs: the mod must never call these for Discord voice (no game call screen/phone
-// kick, no saves).
+// Title incoming-call API (ABI v1.9): records the call the mod starts for an incoming Discord
+// DM/group call and lets tests fire on_news on the title script thread. Outgoing calls must
+// never reach these.
 static uint32_t f_calls_start(uintptr_t ctx, const pengvin_call_t* call) {
     FakeHost* f = fake_from(ctx);
+    if (!call || call->size < PENGVIN_CALL_SIZE_V1_9) return 0;
+    const std::string name = utf8(call->name);
+    if (name.empty() || name.size() > 128) return 0;
+    if ((call->flags & ~PENGVIN_CALL_DIALS) != 0) return 0;
+    if (call->picture != nullptr) {
+        if (call->picture_width == 0 || call->picture_height == 0 ||
+            call->picture_width > PENGVIN_PHONE_ICON_MOST ||
+            call->picture_height > PENGVIN_PHONE_ICON_MOST) {
+            return 0;
+        }
+    }
     std::lock_guard<std::mutex> lk(f->mu);
     f->calls_start_calls++;
-    (void)call;
-    return 0;
+    if (f->calls_start_refused) return 0;
+    FakeHost::GameCall gc;
+    gc.id = f->next_call_id++;
+    gc.flags = call->flags;
+    gc.name = name;
+    gc.on_news = call->on_news;
+    gc.user = call->user;
+    if (call->picture != nullptr && call->picture_width && call->picture_height) {
+        const size_t n = static_cast<size_t>(call->picture_width) * call->picture_height * 4u;
+        gc.picture.assign(call->picture, call->picture + n);
+        gc.picture_width = call->picture_width;
+        gc.picture_height = call->picture_height;
+    }
+    f->game_calls.push_back(gc);
+    return gc.id;
 }
 
 static bool f_calls_end(uintptr_t ctx, uint32_t id) {
     FakeHost* f = fake_from(ctx);
-    std::lock_guard<std::mutex> lk(f->mu);
-    f->calls_end_calls++;
-    (void)id;
+    void (*cb)(uintptr_t, uint32_t, uint32_t) = nullptr;
+    uintptr_t user = 0;
+    bool fire_over = false;
+    {
+        std::lock_guard<std::mutex> lk(f->mu);
+        f->calls_end_calls++;
+        f->game_call_ends.push_back(id);
+        for (auto& c : f->game_calls) {
+            if (c.id != id) continue;
+            if (c.ended) return false;
+            c.ended = true;
+            if (f->calls_end_fires_over) {
+                cb = c.on_news;
+                user = c.user;
+                fire_over = true;
+            }
+            break;
+        }
+    }
+    if (fire_over && cb) cb(user, id, PENGVIN_CALL_OVER);
+    return true;
+}
+
+// Host stubs for the native notification feed (game_notify.cpp): with no real game image in
+// this fake host the first tick rejects the title layout and the mod falls back to host->toast.
+// The detailed fake-game feed/picture/prompt tests live in game_notify_tests.cpp.
+static bool f_memory_call_win64(uintptr_t /*func*/, const uint64_t* /*args*/,
+                                size_t /*arg_count*/, uint64_t* out_rax,
+                                uint32_t* out_signal) {
+    if (g_fake_memory) {
+        std::lock_guard<std::mutex> lk(g_fake_memory->mu);
+        g_fake_memory->memory_call_win64_calls++;
+    }
+    if (out_rax) *out_rax = 0;
+    if (out_signal) *out_signal = 0;
     return false;
+}
+
+static uint32_t f_detours_install(uintptr_t /*ctx*/, const pengvin_detour_desc_t* /*desc*/,
+                                  uint64_t* out_handle) {
+    if (g_fake_memory) {
+        std::lock_guard<std::mutex> lk(g_fake_memory->mu);
+        g_fake_memory->detour_install_calls++;
+    }
+    if (out_handle) *out_handle = 0;
+    return PENGVIN_HOOK_UNSUPPORTED;
+}
+
+static uint32_t f_detours_remove(uintptr_t /*ctx*/, uint64_t /*handle*/) {
+    return PENGVIN_HOOK_NOT_FOUND;
+}
+
+static uint32_t f_detours_set_enabled(uintptr_t /*ctx*/, uint64_t /*handle*/, bool /*enabled*/) {
+    return PENGVIN_HOOK_NOT_FOUND;
+}
+
+static bool f_natives_invoke(uint64_t hash, const uint64_t* /*args*/, size_t /*arg_count*/,
+                             uint64_t* results, size_t result_cap) {
+    FakeHost* f = g_fake_memory;
+    if (!f) return false;
+    std::lock_guard<std::mutex> lk(f->mu);
+    f->natives_invoke_calls++;
+    f->native_hashes.push_back(hash);
+    if (results) {
+        for (size_t i = 0; i < result_cap; ++i) results[i] = 0;
+        // Prompt register-begin returns a nonzero handle; other calls report success.
+        if (result_cap > 0) results[0] = 0x77AA;
+    }
+    return true;
+}
+
+static bool f_natives_on_script_thread(void) {
+    FakeHost* f = g_fake_memory;
+    if (!f) return true;
+    std::lock_guard<std::mutex> lk(f->mu);
+    f->natives_script_thread_calls++;
+    return true;
 }
 
 static uint32_t f_line_state(uintptr_t ctx) {
@@ -882,6 +1058,13 @@ static void fill_host_callbacks(pengvin_host_api_t& host, FakeHost& fake) {
     host.memory.read = &f_memory_read;
     host.memory.write = &f_memory_write;
     host.memory.is_readable = &f_memory_is_readable;
+    host.memory.call_win64 = &f_memory_call_win64;
+    host.detours.ctx = f;
+    host.detours.install = &f_detours_install;
+    host.detours.remove = &f_detours_remove;
+    host.detours.set_enabled = &f_detours_set_enabled;
+    host.natives.invoke = &f_natives_invoke;
+    host.natives.on_script_thread = &f_natives_on_script_thread;
 }
 
 struct ModHandle {
@@ -944,6 +1127,14 @@ struct ModHandle {
 
     void tick(uint32_t frame = 0) {
         if (cb.tick) cb.tick(cb.user, frame, 0.016, true);
+    }
+
+    // Drives the mod's on_gamepad callback (title input thread). Returns the consumed button mask.
+    uint32_t gamepad(uint32_t slot, bool connected, const pengvin_pad_t* pad) {
+        if (!cb.on_gamepad) return 0;
+        pengvin_pad_t local{};
+        if (pad) local = *pad;
+        return cb.on_gamepad(cb.user, slot, connected, pad ? &local : nullptr);
     }
 
     // Queue real-keyboard characters and pump one tick so the mod drains them into the UI.
@@ -1082,6 +1273,7 @@ int main(int argc, char** argv) {
     const int64_t test_start_ms = now_ms();
     CHECK(entry(&host, &cb));
     CHECK(cb.tick != nullptr && cb.on_key != nullptr && cb.shutdown != nullptr);
+    CHECK(cb.on_gamepad != nullptr);
     {
         std::lock_guard<std::mutex> lk(fake.mu);
         CHECK(fake.phone_added);
@@ -1284,16 +1476,64 @@ int main(int argc, char** argv) {
         }, 3000));
     }
 
-    // --- AC5/AC7/AC9: forbidden APIs never used -------------------------------------------
+    // --- ABI 1.9 integration: calls API only for incoming calls; gamepad/phone stubs ---------
     {
-        std::lock_guard<std::mutex> lk(fake.mu);
-        CHECK(fake.calls_start_calls == 0);
-        CHECK(fake.calls_end_calls == 0);
-        CHECK(fake.line_state_calls == 0);
-        CHECK(fake.inject_key_calls == 0);
-        CHECK(fake.phone_open_calls == 0);
-        CHECK(fake.phone_close_calls == 0);
-        CHECK(fake.saves_calls == 0);
+        // Incoming calls used host->calls.start (accepted DM, refused DM, declined DM, group)
+        // and the in-app decline of the native group call ended it via calls.end. Outgoing
+        // calls never touched the API. The native notification feed is unavailable in this fake
+        // host (no real game image), so the mod uses its host->toast fallback; phone.open is
+        // therefore never called and Up is never consumed.
+        {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            CHECK(fake.calls_start_calls >= 4);
+            CHECK(fake.calls_end_calls >= 1);
+            CHECK(fake.line_state_calls == 0);
+            CHECK(fake.inject_key_calls == 0);
+            CHECK(fake.phone_close_calls == 0);
+            CHECK(fake.phone_open_calls == 0);
+            CHECK(fake.saves_calls == 0);
+            CHECK(fake.logs.find(
+                      "native game notifications: armed (CText::Get detour on first tick)") !=
+                  std::string::npos);
+            CHECK(fake.logs.find("falling back to overlay toasts") != std::string::npos);
+        }
+        // on_gamepad + phone.state: with a connected pad pressing D-pad Up and with the phone
+        // put away, there is no live native message notification in this fake host, so the press
+        // must NOT be consumed; repeated/held presses and disconnected pads are ignored too.
+        {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            fake.phone_flags = 0;  // phone put away (flags 0, nothing open)
+            fake.phone_open_app = 0;
+        }
+        mh.tick();
+        pengvin_pad_t pad{};
+        pad.buttons = PENGVIN_PAD_DPAD_UP;
+        CHECK(mh.gamepad(0, true, &pad) == 0);
+        CHECK(mh.gamepad(0, true, &pad) == 0);  // held: no new edge
+        pad.buttons = 0;
+        CHECK(mh.gamepad(0, true, &pad) == 0);  // released
+        pad.buttons = PENGVIN_PAD_DPAD_UP;
+        CHECK(mh.gamepad(0, true, &pad) == 0);  // new edge, still not consumed
+        CHECK(mh.gamepad(0, false, &pad) == 0); // disconnected pad
+        CHECK(mh.gamepad(0, true, nullptr) == 0);
+        CHECK(mh.gamepad(99, true, &pad) == 0); // out-of-range slot
+        // Real-keyboard Up while the phone is away and not typing is not consumed either.
+        CHECK(!mh.key(PENGVIN_VK_UP, true, 0));
+        CHECK(!mh.key(PENGVIN_VK_UP, false, 0));
+        // phone.state is polled by the tick; nothing called phone.open spuriously.
+        {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            fake.phone_state_calls = 0;
+        }
+        mh.tick();
+        {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            CHECK(fake.phone_state_calls >= 1);
+            CHECK(fake.phone_open_calls == 0);
+            CHECK(fake.natives_invoke_calls == 0);  // game_notify never became available
+            fake.phone_flags = PENGVIN_PHONE_STATE_HOME | PENGVIN_PHONE_STATE_FREE;
+            fake.phone_open_app = fake.app_id;
+        }
     }
 
     // --- AC9/AC11: shutdown cleanup; helper exits within 2 s; tile removed -----------------
@@ -1368,6 +1608,7 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(fake2.mu);
             return fake2.paint_count >= 1 && fake2.screen.size() == 512u * 1024u * 4u;
         }, 3000));
+        mh2.tick();  // title script tick: polls phone.state and pumps game_notify
 
         auto count_cmd2 = [&](const std::function<bool(const vicord::JsonValue&)>& pred) {
             std::lock_guard<std::mutex> lk(fake2.mu);
@@ -1471,29 +1712,44 @@ int main(int argc, char** argv) {
         CHECK(dot_cleared);
         const size_t marks_after_clear = mark_hist2().size();
 
-        // AC7/AC8: a call notify shows its toast + chime but must NOT latch the tile unread dot.
-        CHECK(inject2("{\"t\":\"demo_incoming\",\"kind\":\"dm\"}"));
-        CHECK(wait_until([&] {
-            std::lock_guard<std::mutex> lk(fake2.mu);
-            bool got_toast = false, got_chime = false;
-            for (const auto& t : fake2.toasts)
-                if (t.first == "Alex is calling you") got_toast = true;
-            for (const auto& p : fake2.audio_plays)
-                if (p.slot == 7) got_chime = true;
-            return got_toast && got_chime;
-        }, 4000));
-        sleep_ms(200);
+        // AC7/AC8: an incoming call starts the title game call (native UI, no fallback
+        // toast/chime) and must NOT latch the tile unread dot; declining in the in-app card
+        // makes the helper go idle, which takes the game call back via calls.end.
         {
+            auto chime_count2 = [&]() {
+                std::lock_guard<std::mutex> lk(fake2.mu);
+                int n = 0;
+                for (const auto& p : fake2.audio_plays)
+                    if (p.slot == 7) ++n;
+                return n;
+            };
+            const int toasts_pre_call = toast_total2();
+            const int chimes_pre_call = chime_count2();
+            const int ends_pre_call = [&] {
+                std::lock_guard<std::mutex> lk(fake2.mu);
+                return fake2.calls_end_calls;
+            }();
+            CHECK(inject2("{\"t\":\"demo_incoming\",\"kind\":\"dm\"}"));
+            CHECK(wait_until([&] {
+                std::lock_guard<std::mutex> lk(fake2.mu);
+                return fake2.game_calls.size() == 1 && fake2.calls_start_calls == 1;
+            }, 4000));
+            sleep_ms(300);
             auto hist = mark_hist2();
-            CHECK(hist.size() == marks_after_clear);  // no phone.mark call from the call notify
+            CHECK(hist.size() == marks_after_clear);  // call does not touch the tile dot
             CHECK((last_mark2() & PENGVIN_PHONE_APP_MARK) == 0);
-            CHECK(toast_total2() == 1);
+            CHECK(toast_total2() == toasts_pre_call);  // native call UI owns the ring
+            CHECK(chime_count2() == chimes_pre_call);
+            mh2.press(PENGVIN_PHONE_SECOND);  // decline the incoming call (incoming card)
+            CHECK(fake2.wait_command([](const vicord::JsonValue& v) {
+                return v.str("t") == "call_decline";
+            }, 2000));
+            CHECK(wait_until([&] {
+                std::lock_guard<std::mutex> lk(fake2.mu);
+                return fake2.calls_end_calls > ends_pre_call;
+            }, 3000));
+            sleep_ms(200);
         }
-        mh2.press(PENGVIN_PHONE_SECOND);  // decline the incoming call (incoming card)
-        CHECK(fake2.wait_command([](const vicord::JsonValue& v) {
-            return v.str("t") == "call_decline";
-        }, 2000));
-        sleep_ms(200);
 
         // The demo's +3 s DM from Sam sets the dot again (dm notify / unread > 0).
         {
@@ -1517,13 +1773,14 @@ int main(int argc, char** argv) {
             CHECK(got_dm);
             CHECK(wait_until([&] { return (last_mark2() & PENGVIN_PHONE_APP_MARK) != 0; }, 2000));
             CHECK(mark_hist2().size() > marks_after_clear);
-            CHECK(toast_total2() == 2);
+            CHECK(toast_total2() == 1);
         }
 
-        // AC9: shutdown while a call is active: stream closed, prompts restored, input released,
-        // helper exits 0 within 2 s, tile removed.
+        // AC9: shutdown while a native incoming call is connected: the game call is ended via
+        // calls.end, the audio stream is closed, prompts are restored, input focus/want_text are
+        // cleared, the helper exits 0 within 2 s and the tile is removed.
         {
-            // #clips chat -> guild -> Home, then open Alex and start a call.
+            // #clips chat -> guild -> Home, then open Alex and let an incoming call ring.
             mh2.press(PENGVIN_PHONE_BACK);  // leave chat -> guild
             sleep_ms(150);
             mh2.press(PENGVIN_PHONE_BACK);  // guild -> Home
@@ -1543,9 +1800,19 @@ int main(int argc, char** argv) {
                 return fake2.want_text && fake2.focus;
             }, 2000));
             sleep_ms(150);
-            mh2.press(PENGVIN_PHONE_SECOND);  // start a DM call
-            CHECK(fake2.wait_command([&](const vicord::JsonValue& v) {
-                return v.str("t") == "call_start" && !v.str("channel").empty();
+            CHECK(inject2("{\"t\":\"demo_incoming\",\"kind\":\"dm\"}"));
+            CHECK(wait_until([&] {
+                std::lock_guard<std::mutex> lk(fake2.mu);
+                return fake2.game_calls.size() == 2 && fake2.calls_start_calls == 2;
+            }, 4000));
+            FakeHost::GameCall active_call;
+            CHECK(fake2.last_game_call(active_call));
+            CHECK(active_call.id != 0 && active_call.name == "Alex");
+            sleep_ms(150);
+            // Answer on the title's own call UI -> call_answer; helper connects; PCM plays.
+            CHECK(fake2.fire_call_news(active_call.id, PENGVIN_CALL_ANSWERED));
+            CHECK(fake2.wait_command([](const vicord::JsonValue& v) {
+                return v.str("t") == "call_answer";
             }, 2000));
             const bool streaming = wait_until([&] {
                 std::lock_guard<std::mutex> lk(fake2.mu);
@@ -1559,16 +1826,22 @@ int main(int argc, char** argv) {
                 for (const auto& kv : fake2.streams)
                     if (kv.second.open) any_open = true;
                 CHECK(any_open);
+                // Outgoing calls never reach calls.start: only the two incoming calls did.
+                CHECK(fake2.calls_start_calls == 2);
             }
             const int closes_before_shutdown = [&] {
                 std::lock_guard<std::mutex> lk(fake2.mu);
                 return fake2.stream_close_calls;
             }();
+            const int ends_before_shutdown = [&] {
+                std::lock_guard<std::mutex> lk(fake2.mu);
+                return fake2.calls_end_calls;
+            }();
             pid_t helper2 = fake2.helper_pid_value();
             CHECK(helper2 > 0);
             int st2 = 0;
             CHECK(waitpid(helper2, &st2, WNOHANG) == 0);
-            mh2.shutdown();  // joins worker, closes stream/pipes, restores prompts, tile removed
+            mh2.shutdown();  // joins worker, ends game call, closes stream/pipes, restores prompts
             {
                 std::lock_guard<std::mutex> lk(fake2.mu);
                 CHECK(fake2.stream_close_calls > closes_before_shutdown);
@@ -1576,6 +1849,12 @@ int main(int argc, char** argv) {
                 for (const auto& kv : fake2.streams)
                     if (kv.second.open) any_open = true;
                 CHECK(!any_open);
+                // Shutdown ended the active title game call via calls.end.
+                CHECK(fake2.calls_end_calls > ends_before_shutdown);
+                bool ended_active = false;
+                for (uint32_t id : fake2.game_call_ends)
+                    if (id == active_call.id) ended_active = true;
+                CHECK(ended_active);
                 bool stopped7 = false;
                 for (uint32_t slot : fake2.audio_stops)
                     if (slot == 7) stopped7 = true;
@@ -1584,9 +1863,10 @@ int main(int argc, char** argv) {
                 CHECK(!fake2.focus);
                 CHECK(!fake2.want_text);
                 CHECK(fake2.phone_remove_calls >= 1 && !fake2.phone_added);
-                CHECK(fake2.calls_start_calls == 0 && fake2.calls_end_calls == 0);
+                CHECK(fake2.calls_start_calls == 2 && fake2.calls_end_calls == 2);
                 CHECK(fake2.line_state_calls == 0 && fake2.inject_key_calls == 0);
                 CHECK(fake2.phone_open_calls == 0 && fake2.phone_close_calls == 0);
+                CHECK(fake2.phone_state_calls > 0);
                 CHECK(fake2.saves_calls == 0);
             }
             bool exited2 = wait_until([&] {

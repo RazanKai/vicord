@@ -51,6 +51,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // Public mod API
@@ -66,15 +67,33 @@ bool game_notify_init(const pengvin_host_api_t* host);
 // host->toast instead.
 bool game_notify_available();
 
-// Queue a notification (any thread). kind: 0 = sms (DM/mention), 1 = call (1-to-1/group).
+// Queue a notification (any thread). kind: 0 = sms (DM/mention), 1 = call (1-to-1/group
+// fallback). channel_id is the conversation id (empty for call fallback ok); avatar_image_id
+// refers to an image registered with game_notify_set_image (0 = none/default icon).
 // Returns false when the native feed is unavailable or full so the caller falls back to
 // host->toast. duration_ms is clamped to 1000..30000 (0 -> 4000).
 bool game_notify_push(int kind, const std::string& header, const std::string& body,
-                      uint32_t duration_ms);
+                      uint32_t duration_ms, const std::string& channel_id,
+                      uint32_t avatar_image_id);
 
-// Pump the feed: publish queued notifications, remove expired ones. Title script thread
-// only (called from the mod tick). Cheap early-out when nothing is pending or live.
-void game_notify_tick();
+// Store an avatar RGBA image (any thread; thread-safe bounded copy) so later notifications
+// can register it as a game picture for the notification portrait. width*height*4 bytes.
+void game_notify_set_image(uint32_t image_id, uint16_t width, uint16_t height,
+                           const std::vector<uint8_t>& rgba);
+
+// True while any message (sms-kind) notification with a channel id is pending or live.
+bool game_notify_has_message();
+
+// Dismiss the newest message notification with a channel id and return that channel id.
+// Feed removal and prompt cleanup happen on the next tick (title script thread). Safe from
+// any thread. Returns false when there is no such notification.
+bool game_notify_take_message(std::string& channel_out);
+
+// Pump the feed: publish queued notifications, register pictures, remove expired ones, and
+// show/remove the native contextual Up prompt while a message notification is live and the
+// phone is away (phone_up == false). Title script thread only (called from the mod tick).
+// Cheap early-out when nothing is pending or live.
+void game_notify_tick(bool phone_up);
 
 // Best-effort removal of everything Vicord put in the feed and disable of our CText::Get
 // detour link. Safe to call from the shutdown thread (guarded/chain calls only, never

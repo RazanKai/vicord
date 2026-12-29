@@ -84,6 +84,7 @@ static std::vector<uint8_t> solid_image(int w, int h, int r, int g, int b) {
 struct Rig {
     std::unique_ptr<Ui> ui;
     std::vector<uint8_t> frame;
+    std::vector<std::string> sent;
 
     bool init(const std::string& mod_dir) {
         ui = std::make_unique<Ui>();
@@ -92,10 +93,17 @@ struct Rig {
             std::fprintf(stderr, "init failed: %s\n", err.c_str());
             return false;
         }
-        ui->set_send([](const std::string&) {});
+        ui->set_send([this](const std::string& s) { sent.push_back(s); });
         ui->on_opened(T0);
         return true;
     }
+    int count_sent(const std::string& needle) const {
+        int n = 0;
+        for (const auto& s : sent)
+            if (s.find(needle) != std::string::npos) ++n;
+        return n;
+    }
+    void clear_sent() { sent.clear(); }
     void ev(const std::string& json) {
         bool ok = false;
         JsonValue v = JsonValue::parse(json, &ok);
@@ -128,8 +136,8 @@ static const char* kAccount =
 
 static const char* kDmsHome = R"({"t":"dms_home",
   "you":{"id":"1001","name":"nazar","display":"Nazar","avatar":0,"status":"online","unread":0},
-  "servers":[{"id":"g1","name":"Vice City","icon":301,"color":0,"unread":0,"mention":0},
-             {"id":"g2","name":"Rockers","icon":0,"color":2336090,"unread":2,"mention":1}],
+  "servers":[{"id":"g1","name":"Vice City","icon":301,"color":0,"unread":0,"mention":0,"voice_active":true},
+             {"id":"g2","name":"Rockers","icon":0,"color":2336090,"unread":2,"mention":1,"voice_active":false}],
   "items":[
     {"id":"c1","name":"Alex","is_group":false,"icon":201,"color":0,"status":"online","preview":"hello 🍕","time":"14:32","unread":2,"mention":false},
     {"id":"c2","name":"Sam","is_group":false,"icon":0,"color":2336090,"status":"idle","preview":"gg","time":"13:05","unread":0,"mention":false}
@@ -260,6 +268,15 @@ static void test_home_render(const std::string& mod_dir) {
     // Unread pill on the second server (left edge, white).
     Px pill = pixel(*r.ui, 4, 184);
     CHECK(pill.r > 200 && pill.g > 200 && pill.b > 200);
+
+    // Green voice-active badge with a white speaker glyph on the top-right of server 1's icon
+    // (icon box x=16..72, y=89..145; badge centred around (63, 98)).
+    CHECK(count_if(*r.ui, Rect{52, 86, 76, 112}, is_green) > 60);
+    CHECK(count_if(*r.ui, Rect{52, 86, 76, 112},
+                   [](Px p) { return p.r > 210 && p.g > 210 && p.b > 210; }) > 8);
+    // Server 2 has voice_active=false: its top-right corner has no white badge glyph.
+    CHECK(count_if(*r.ui, Rect{52, 153, 76, 179},
+                   [](Px p) { return p.r > 210 && p.g > 210 && p.b > 210; }) == 0);
 
     // Text is rendered (bright pixels in header + rows), emoji preview is drawn as an image.
     CHECK(count_if(*r.ui, Rect{96, 20, 504, 132}, is_bright) > 250);
@@ -489,12 +506,89 @@ static void test_extra_events_render(const std::string& mod_dir) {
     CHECK(count_if(*r.ui, Rect{448, 930, 490, 1000}, is_red) > 4);
 }
 
+static void test_voice_members_and_call_avatar(const std::string& mod_dir) {
+    // Voice-channel member rows: member_details with avatar image ids (real picture when cached,
+    // image_need requested when missing) + name-only members fallback (letter avatar).
+    Rig r;
+    CHECK(r.init(mod_dir));
+    setup_online(r);
+    r.press(PRESS_LEFT);
+    r.press(PRESS_DOWN);
+    r.press(PRESS_ACCEPT);
+    r.ev(R"({"t":"guild","id":"g1","name":"Vice City","icon":301,"color":0,"channels":[
+      {"id":"ch1","name":"general","type":"text","unread":0,"mention":0,"members":[]},
+      {"id":"ch2","name":"Lobby","type":"voice","unread":0,"mention":0,"members":["Alex","Sam"],
+       "member_details":[{"name":"Alex","avatar":401},{"name":"Sam","avatar":0}]},
+      {"id":"ch3","name":"Chill","type":"voice","unread":0,"mention":0,"members":["Jo"],
+       "member_details":[{"name":"Jo","avatar":402}]},
+      {"id":"ch4","name":"Legacy","type":"voice","unread":0,"mention":0,"members":["Old"]}
+    ]})");
+    r.clear_sent();
+    r.render();
+    // Missing member avatars are requested via image_need (once each); avatar 0 is never requested.
+    CHECK(r.count_sent("{\"t\":\"image_need\",\"id\":401}") == 1);
+    CHECK(r.count_sent("{\"t\":\"image_need\",\"id\":402}") == 1);
+    CHECK(r.count_sent("{\"t\":\"image_need\",\"id\":0}") == 0);
+
+    // Before the images arrive, Alex falls back to a colored initial circle (not base/bg).
+    Px alex_center = pixel(*r.ui, 132, 234);
+    Px sam_center = pixel(*r.ui, 132, 266);
+    Px old_center = pixel(*r.ui, 132, 414);
+    CHECK(!is_base(alex_center) && !is_black(alex_center));
+    CHECK(is_base(pixel(*r.ui, 121, 222)));  // circular mask corner is background
+    CHECK(!is_base(sam_center) && !is_black(sam_center));
+    CHECK(count_if(*r.ui, Rect{124, 258, 140, 274},
+                   [](Px p) { return p.r > 200 && p.g > 200 && p.b > 200; }) >= 2);  // 'S' initial
+    CHECK(!is_base(old_center) && !is_black(old_center));  // members-only fallback row
+
+    // Apply the real profile pictures: 401 orange, 402 cyan; rendered as 26px circles.
+    r.ui->apply_image(401, 4, 4, solid_image(4, 4, 240, 120, 60));
+    r.ui->apply_image(402, 4, 4, solid_image(4, 4, 40, 180, 220));
+    r.render();
+    CHECK(is_orange(pixel(*r.ui, 132, 234)));
+    CHECK(is_base(pixel(*r.ui, 121, 222)));
+    CHECK(near(pixel(*r.ui, 132, 340), 40, 180, 220, 24));
+    // Sam (avatar 0) and Old (members fallback) keep their colored initials, no image requested.
+    CHECK(!near(pixel(*r.ui, 132, 266), 240, 120, 60, 16));
+    CHECK(!near(pixel(*r.ui, 132, 266), 40, 180, 220, 16));
+    CHECK(!near(pixel(*r.ui, 132, 414), 240, 120, 60, 16));
+    CHECK(!near(pixel(*r.ui, 132, 414), 40, 180, 220, 16));
+    CHECK(r.count_sent("{\"t\":\"image_need\",\"id\":401}") == 1);
+    CHECK(r.count_sent("{\"t\":\"image_need\",\"id\":402}") == 1);
+    // Member names are drawn next to the avatars (muted text: sum > 300).
+    auto visible_text = [](Px p) { return p.r + p.g + p.b > 300; };
+    CHECK(count_if(*r.ui, Rect{150, 222, 240, 278}, visible_text) > 40);
+    CHECK(count_if(*r.ui, Rect{96, 130, 504, 440}, visible_text) > 250);
+
+    // Call object avatar (protocol revision 6): incoming card + call bar use the image id.
+    Rig c;
+    CHECK(c.init(mod_dir));
+    setup_online(c);
+    c.ui->apply_image(403, 4, 4, solid_image(4, 4, 150, 60, 220));
+    c.ev(R"({"t":"call","state":"ringing_in","kind":"dm","id":"c1","title":"Alex","subtitle":"Voice call","guild":"","channel":"","participants":[],"avatar":403,"started_at":0,"muted":false,"privacy_code":""})");
+    c.render();
+    CHECK(near(pixel(*c.ui, 256, 64), 150, 60, 220, 24));  // incoming caller avatar circle
+    CHECK(near(pixel(*c.ui, 256, 44), 150, 60, 220, 24));  // still inside the 40px circle
+    // Rounded circle corner stays card surface, not image.
+    CHECK(near(pixel(*c.ui, 222, 26), 23, 24, 27, 24));
+    c.ev("{\"t\":\"call\",\"state\":\"connected\",\"kind\":\"dm\",\"id\":\"c1\",\"title\":\"Alex\",\"subtitle\":\"Voice call\",\"guild\":\"\",\"channel\":\"\",\"participants\":[],\"avatar\":403,\"started_at\":" +
+         std::to_string(T0 - 5000) + ",\"muted\":false,\"privacy_code\":\"\"}");
+    c.render();
+    CHECK(near(pixel(*c.ui, 36, 36), 150, 60, 220, 24));  // call bar avatar (centre)
+    CHECK(near(pixel(*c.ui, 28, 36), 150, 60, 220, 24));
+    // Group incoming call with an avatar id also shows the picture instead of the group glyph.
+    c.ev(R"({"t":"call","state":"ringing_in","kind":"group","id":"c3","title":"Design Squad","subtitle":"3 people","guild":"","channel":"","participants":["Alex","Sam","Jo"],"avatar":403,"started_at":0,"muted":false,"privacy_code":""})");
+    c.render();
+    CHECK(near(pixel(*c.ui, 256, 64), 150, 60, 220, 24));
+}
+
 int main(int argc, char** argv) {
     std::string mod_dir = argc > 1 ? argv[1] : ".";
     test_assets_and_png(mod_dir);
     test_home_render(mod_dir);
     test_chat_render(mod_dir);
     test_guild_profile_status_render(mod_dir);
+    test_voice_members_and_call_avatar(mod_dir);
     test_flash_and_misc_render(mod_dir);
     test_extra_events_render(mod_dir);
     if (g_failed) {

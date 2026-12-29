@@ -75,6 +75,12 @@ public:
     // True while the phone app is open (between on_opened and on_closed).
     bool app_open() const;
 
+    // Navigate directly to a conversation/channel from outside the UI (e.g. pressing Up on
+    // a game notification). Switches to the Chat screen for channel_id and asks the helper
+    // for it (`open channel` + `mark_read`). Safe to call while the app is closed; the next
+    // on_opened re-sends the open for the current screen.
+    void open_conversation(const std::string& channel_id);
+
 private:
     struct Impl;
     Impl* impl_;

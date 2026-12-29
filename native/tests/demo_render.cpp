@@ -70,7 +70,9 @@ std::vector<uint8_t> make_gradient_image(int w, int h, Color a, Color b, int sty
 
 void apply_fixture_images(Ui& ui) {
     ui.apply_image(201, 64, 64, make_gradient_image(64, 64, rgb(240, 120, 60), rgb(200, 55, 120), 0));
+    ui.apply_image(202, 64, 64, make_gradient_image(64, 64, rgb(40, 170, 150), rgb(80, 100, 220), 0));
     ui.apply_image(301, 64, 64, make_gradient_image(64, 64, rgb(40, 90, 200), rgb(120, 60, 200), 1));
+    ui.apply_image(204, 64, 64, make_gradient_image(64, 64, rgb(235, 69, 158), rgb(120, 60, 200), 1));
 }
 
 // ---- shared fixture data ----
@@ -82,10 +84,10 @@ std::string status_online() { return std::string("{\"t\":\"status\",\"state\":\"
 const char* kDmsHome = R"({"t":"dms_home",
   "you":{"id":"1001","name":"nazar","display":"Nazar","avatar":0,"status":"online","unread":0},
   "servers":[
-    {"id":"g1","name":"Vice City","icon":301,"color":0,"unread":0,"mention":0},
+    {"id":"g1","name":"Vice City","icon":301,"color":0,"unread":0,"mention":0,"voice_active":true},
     {"id":"g2","name":"GTA Online","icon":0,"color":0,"unread":2,"mention":0},
     {"id":"g3","name":"Rockstar","icon":0,"color":15902174,"unread":4,"mention":3},
-    {"id":"g4","name":"Devs","icon":0,"color":15774258,"unread":0,"mention":0},
+    {"id":"g4","name":"Devs","icon":0,"color":15774258,"unread":0,"mention":0,"voice_active":true},
     {"id":"g5","name":"Music","icon":0,"color":10182292,"unread":0,"mention":0},
     {"id":"g6","name":"Speedrun","icon":0,"color":24060,"unread":0,"mention":0},
     {"id":"g7","name":"Night City","icon":0,"color":15774258,"unread":1,"mention":0},
@@ -120,8 +122,10 @@ const char* kGuild = R"({"t":"guild","id":"g1","name":"Vice City","icon":301,"co
   {"id":"ch1","name":"general","type":"text","unread":3,"mention":1,"members":[]},
   {"id":"ch2","name":"announcements","type":"text","unread":0,"mention":0,"members":[]},
   {"id":"ch3","name":"clips-and-screenshots","type":"text","unread":1,"mention":0,"members":[]},
-  {"id":"ch4","name":"Lobby","type":"voice","unread":0,"mention":0,"members":["Alex","Sam"]},
-  {"id":"ch5","name":"Chill Hangout","type":"voice","unread":0,"mention":0,"members":["Maya"]},
+  {"id":"ch4","name":"Lobby","type":"voice","unread":0,"mention":0,"members":["Alex","Sam"],
+   "member_details":[{"name":"Alex","avatar":202},{"name":"Sam","avatar":0}]},
+  {"id":"ch5","name":"Chill Hangout","type":"voice","unread":0,"mention":0,"members":["Maya"],
+   "member_details":[{"name":"Maya","avatar":0}]},
   {"id":"ch6","name":"STAFF","type":"category","unread":0,"mention":0,"members":[]},
   {"id":"ch7","name":"mod-chat","type":"text","unread":0,"mention":0,"members":[]},
   {"id":"ch8","name":"Staff Voice","type":"voice","unread":0,"mention":0,"members":[]}
@@ -138,6 +142,7 @@ const char* kChannelAlex = R"({"t":"channel","kind":"dm","id":"c1","title":"Alex
     {"id":"m6","author":"Alex","author_id":"u1","avatar":201,"color":0,"time":"Today at 2:16 PM","text":"```cpp\nint main() {\n  return 0; // ez\n}\n```","own":false,"system":false,"mentions":[],"reply":"","attachment":"","edited":false},
     {"id":"m7","author":"Alex","author_id":"u1","avatar":201,"color":0,"time":"Today at 2:20 PM","text":"and a pic from last night","own":false,"system":false,"mentions":[],"reply":"","attachment":"[image]","edited":false},
     {"id":"m8","author":"Alex","author_id":"u1","avatar":201,"color":0,"time":"Today at 2:28 PM","text":"hey @Nazar you seeing this? 🔥 **let's go**","own":false,"system":false,"mentions":["Nazar"],"reply":"","attachment":"","edited":false},
+    {"id":"m11","author":"Alex","author_id":"u1","avatar":201,"color":0,"time":"Today at 2:29 PM","text":"found the full clip here https://cdn.discordapp.com/attachments/123456789012345678/987654321098765432/SuperLongClipNameThatKeepsGoingForever.mp4?ex=675a1b2c&is=6758c9ac","own":false,"system":false,"mentions":[],"reply":"","attachment":"","edited":false},
     {"id":"m9","author":"Alex","author_id":"u1","avatar":201,"color":0,"time":"Today at 2:31 PM","text":"I'll call you in 5","own":false,"system":false,"mentions":[],"reply":"","attachment":"","edited":false},
     {"id":"m10","author":"","author_id":"","avatar":0,"color":0,"time":"","text":"Alex pinned a message to this conversation","own":false,"system":true,"mentions":[],"reply":"","attachment":"","edited":false}
   ]})";
@@ -155,7 +160,8 @@ std::string call_guild_json(int64_t now_ms) {
     std::snprintf(buf, sizeof buf,
                   "{\"t\":\"call\",\"state\":\"connected\",\"kind\":\"guild\",\"id\":\"ch4\",\"title\":\"#Lobby\","
                   "\"subtitle\":\"Vice City\",\"guild\":\"Vice City\",\"channel\":\"Lobby\","
-                  "\"participants\":[\"Alex\",\"Sam\",\"Maya\"],\"started_at\":%lld,\"muted\":false,\"privacy_code\":\"\"}",
+                  "\"participants\":[\"Alex\",\"Sam\",\"Maya\"],\"avatar\":0,\"started_at\":%lld,\"muted\":false,"
+                  "\"privacy_code\":\"\"}",
                   static_cast<long long>(now_ms - 754000));
     return buf;
 }
@@ -165,12 +171,12 @@ std::string call_dm_json(int64_t now_ms, bool muted) {
     std::snprintf(buf, sizeof buf,
                   "{\"t\":\"call\",\"state\":\"connected\",\"kind\":\"dm\",\"id\":\"c1\",\"title\":\"Alex\","
                   "\"subtitle\":\"Voice call\",\"guild\":\"\",\"channel\":\"\",\"participants\":[],"
-                  "\"started_at\":%lld,\"muted\":%s,\"privacy_code\":\"\"}",
+                  "\"avatar\":201,\"started_at\":%lld,\"muted\":%s,\"privacy_code\":\"\"}",
                   static_cast<long long>(now_ms - 252000), muted ? "true" : "false");
     return buf;
 }
 
-const char* kCallIncomingGroup = R"({"t":"call","state":"ringing_in","kind":"group","id":"c3","title":"Design Squad","subtitle":"3 people","guild":"","channel":"","participants":["Alex","Sam","Jo"],"started_at":0,"muted":false,"privacy_code":""})";
+const char* kCallIncomingGroup = R"({"t":"call","state":"ringing_in","kind":"group","id":"c3","title":"Design Squad","subtitle":"3 people","guild":"","channel":"","participants":["Alex","Sam","Jo"],"avatar":204,"started_at":0,"muted":false,"privacy_code":""})";
 
 }  // namespace
 

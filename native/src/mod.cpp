@@ -3,10 +3,12 @@
 // voice work runs in a bundled `vicord-helper` child process started through PengVIn's
 // network-enabled program runner. The two talk over framed pipes (specs/vicord/protocol.md).
 //
-// Deliberately NOT used: host->calls, host->line, input_ext.inject_key, phone.close/open,
-// host->saves, Contacts/Messages. Calls live entirely in the helper and play through game audio,
-// so closing Vicord or putting the phone away never interrupts a call or triggers the game's call
-// screen.
+// Incoming 1-to-1 / group calls use PengVIn's native calls interface (host->calls, ABI v1.9) so the
+// title shows its own incoming-call UI, ringtone, caller picture and native answer/decline/hang-up
+// controls, kept in sync with the helper's call state. Outgoing calls / server voice run in the
+// helper and play through the game's audio stream; the title call UI is never started for them.
+// Deliberately NOT used: host->line, input_ext.inject_key, phone.close, host->saves,
+// Contacts/Messages.
 
 #include "pengvin_mod.h"
 
@@ -27,6 +29,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <deque>
+#include <map>
 #include <mutex>
 #include <new>
 #include <set>
@@ -42,6 +46,9 @@ constexpr size_t kScreenBytes =
 constexpr int kLoopIntervalMs = 16;    // ~60 Hz worker loop
 constexpr int kBridgePollMs = 8;       // poll timeout for helper pipes
 constexpr int64_t kPeriodicRenderMs = 250;
+constexpr int64_t kCallNotifyWaitMs = 300;  // notify-before-call-event grace period
+constexpr size_t kMaxCachedImages = 64;
+constexpr size_t kMaxCachedImageBytes = 4u * 1024u * 1024u;
 
 int64_t now_ms() {
     using namespace std::chrono;
@@ -64,6 +71,37 @@ std::string from_utf8(pengvin_utf8_t v) {
     if (!v.data || v.len == 0) return "";
     return std::string(reinterpret_cast<const char*>(v.data), v.len);
 }
+
+struct CachedImage {
+    uint16_t w = 0;
+    uint16_t h = 0;
+    std::vector<uint8_t> rgba;
+};
+
+// The helper's current call object (protocol.md "Call object"), tracked on the worker thread.
+struct HelperCall {
+    std::string state;  // idle/ringing_in/ringing_out/connecting/connected
+    std::string kind;   // none/dm/group/guild
+    std::string id;
+    std::string title;
+    std::string subtitle;
+    uint32_t avatar = 0;
+    std::vector<std::string> participants;
+};
+
+// A call-style notify waiting to see whether the title's incoming call UI takes it instead of the
+// native feed fallback (the helper sends `notify` before the `call` event).
+struct CallNotifyPayload {
+    bool active = false;
+    int kind = 1;  // game_notify::kKindCall
+    std::string header;
+    std::string body;
+    uint32_t duration_ms = 4000;
+    std::string channel;
+    uint32_t avatar = 0;
+    std::string fallback_text;
+    int64_t deadline_ms = 0;
+};
 
 struct Mod {
     const pengvin_host_api_t* host = nullptr;
@@ -101,6 +139,32 @@ struct Mod {
     // Guarded by mu (BACK navigation probe).
     std::vector<uint8_t> back_before;
 
+    // Incoming-call sync with the title's calls API (guarded by call_mu; cb_call_news runs on the
+    // title script thread, the worker starts/ends calls).
+    std::mutex call_mu;
+    uint32_t game_call_id = 0;
+    bool game_call_answered = false;
+    std::string game_call_helper_key;
+    // Worker-only helper call tracking.
+    HelperCall current_call;
+    std::string incoming_ring_key;
+    bool incoming_start_failed = false;
+    CallNotifyPayload pending_call_notify;
+
+    // Bounded avatar image cache (bounded id -> RGBA) for calls.start pictures. Also forwarded to
+    // game_notify_set_image on every image frame.
+    std::mutex image_mu;
+    std::map<uint32_t, CachedImage> image_cache;
+    std::deque<uint32_t> image_order;
+    size_t image_cache_bytes = 0;
+
+    // Notification "Up" interception: pending conversation to open, cached phone-up state and
+    // previous D-pad Up edge per pad slot.
+    std::mutex pending_mu;
+    std::string pending_open_channel;
+    std::atomic<bool> phone_up{true};
+    std::atomic<uint32_t> pad_prev{0};
+
     // Worker-only fields.
     std::thread worker;
     std::vector<uint8_t> paint_buf;
@@ -111,11 +175,17 @@ struct Mod {
     bool force_mark = false;
     bool down_reported = false;
     std::string down_reason;
+    bool phone_open_refused_logged = false;
 
     void worker_main();
     void handle_event(const vicord::JsonValue& ev);
     void handle_helper_down(const std::string& reason);
     void on_ui_send(const std::string& json);
+    void process_call_event(const HelperCall& c, int64_t now);
+    bool ensure_game_call_started(const HelperCall& c, const std::string& key);
+    void queue_pending_open(const std::string& channel);
+    void store_image(uint32_t id, uint16_t w, uint16_t h, const std::vector<uint8_t>& rgba);
+    bool get_image_copy(uint32_t id, CachedImage& out);
 };
 
 void host_log(Mod* m, pengvin_log_level_t level, const std::string& text) {
@@ -232,6 +302,140 @@ bool compose_native_notify(const std::string& notify_kind, const vicord::JsonVal
 }
 
 // ---------------------------------------------------------------------------
+// Incoming-call helpers (title calls API sync + avatars)
+// ---------------------------------------------------------------------------
+
+void cb_call_news(uintptr_t user, uint32_t id, uint32_t news);
+
+bool call_is_incoming(const HelperCall& c) {
+    return c.state == "ringing_in" && (c.kind == "dm" || c.kind == "group");
+}
+
+bool call_is_idle(const HelperCall& c) {
+    return c.state.empty() || c.state == "idle" || c.kind == "none";
+}
+
+// Identity of the helper's current call; state is deliberately excluded so ringing_in ->
+// connecting -> connected stay the same call.
+std::string call_key(const HelperCall& c) {
+    if (call_is_idle(c)) return "";
+    if (!c.id.empty()) return c.kind + "|" + c.id;
+    return c.kind + "|" + c.title;
+}
+
+bool parse_call_event(const vicord::JsonValue& ev, HelperCall& out) {
+    if (!ev.is_object()) return false;
+    out = HelperCall{};
+    out.state = ev.str("state");
+    out.kind = ev.str("kind");
+    out.id = ev.str("id");
+    out.title = ev.str("title");
+    out.subtitle = ev.str("subtitle");
+    const long long avatar = ev.integer("avatar", 0);
+    out.avatar = avatar > 0
+                     ? static_cast<uint32_t>(std::min<long long>(avatar, 0xFFFFFFFFLL))
+                     : 0u;
+    if (const vicord::JsonValue* parts = ev.get("participants");
+        parts != nullptr && parts->is_array()) {
+        for (const auto& p : parts->array) {
+            if (p.is_string() && !p.string.empty()) out.participants.push_back(p.string);
+        }
+    }
+    return true;
+}
+
+// Validates UTF-8, drops control characters and truncates on a codepoint boundary to max_bytes.
+std::string sanitize_utf8_truncate(const std::string& in, size_t max_bytes) {
+    std::string out;
+    out.reserve(std::min(in.size(), max_bytes));
+    size_t i = 0;
+    while (i < in.size() && out.size() < max_bytes) {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
+        size_t len = 0;
+        uint32_t cp = 0;
+        if (c < 0x80) {
+            len = 1;
+            cp = c;
+        } else if ((c & 0xE0) == 0xC0) {
+            len = 2;
+            cp = c & 0x1Fu;
+        } else if ((c & 0xF0) == 0xE0) {
+            len = 3;
+            cp = c & 0x0Fu;
+        } else if ((c & 0xF8) == 0xF0) {
+            len = 4;
+            cp = c & 0x07u;
+        } else {
+            out.push_back('?');
+            ++i;
+            continue;
+        }
+        if (i + len > in.size()) {
+            out.push_back('?');
+            ++i;
+            continue;
+        }
+        bool valid = true;
+        for (size_t k = 1; k < len; ++k) {
+            const unsigned char cc = static_cast<unsigned char>(in[i + k]);
+            if ((cc & 0xC0) != 0x80) {
+                valid = false;
+                break;
+            }
+            cp = (cp << 6) | (cc & 0x3Fu);
+        }
+        const bool overlong = (len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
+                              (len == 4 && cp < 0x10000);
+        const bool bad_range = cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF);
+        if (!valid || overlong || bad_range) {
+            out.push_back('?');
+            ++i;
+            continue;
+        }
+        if (cp < 0x20 || cp == 0x7F) {
+            i += len;
+            continue;
+        }
+        if (out.size() + len > max_bytes) break;
+        out.append(in, i, len);
+        i += len;
+    }
+    return out;
+}
+
+// Clears the active game call state; caller must hold call_mu. Returns the old call id.
+uint32_t take_game_call_locked(Mod& m) {
+    const uint32_t id = m.game_call_id;
+    m.game_call_id = 0;
+    m.game_call_answered = false;
+    m.game_call_helper_key.clear();
+    return id;
+}
+
+void end_game_call(Mod& m, uint32_t id, const char* why) {
+    if (id == 0) return;
+    if (m.host && m.host->calls.end) {
+        m.host->calls.end(m.host->calls.ctx, id);
+        log_info(&m, std::string("game call ended (") + why + ")");
+    }
+}
+
+// Shows a call-style notification through the native feed + chime, falling back to host->toast
+// when the native feed is unavailable.
+void deliver_call_notify(Mod& m, const CallNotifyPayload& p) {
+    bool queued = false;
+    try {
+        queued = game_notify_push(p.kind, p.header, p.body, p.duration_ms, p.channel, p.avatar);
+    } catch (...) {
+        queued = false;
+    }
+    if (!queued && m.host && m.host->toast && !p.fallback_text.empty()) {
+        m.host->toast(m.host->ctx, utf8_view(p.fallback_text), p.duration_ms);
+    }
+    m.audio.play_notify_chime();
+}
+
+// ---------------------------------------------------------------------------
 // Prompt guard (title prompt-bar hide/restore while Vicord is open), Pingu's verified approach.
 // ---------------------------------------------------------------------------
 
@@ -302,6 +506,178 @@ void Mod::on_ui_send(const std::string& json) {
     }
 }
 
+void Mod::store_image(uint32_t id, uint16_t w, uint16_t h, const std::vector<uint8_t>& rgba) {
+    if (id == 0 || w == 0 || h == 0) return;
+    if (rgba.size() != static_cast<size_t>(w) * h * 4u) return;
+    if (rgba.size() > kMaxCachedImageBytes) return;
+    std::lock_guard<std::mutex> lk(image_mu);
+    auto it = image_cache.find(id);
+    if (it != image_cache.end()) {
+        image_cache_bytes -= it->second.rgba.size();
+        image_cache.erase(it);
+        image_order.erase(std::remove(image_order.begin(), image_order.end(), id),
+                          image_order.end());
+    }
+    while (!image_cache.empty() &&
+           (image_cache.size() >= kMaxCachedImages ||
+            image_cache_bytes + rgba.size() > kMaxCachedImageBytes)) {
+        const uint32_t old = image_order.front();
+        image_order.pop_front();
+        auto oit = image_cache.find(old);
+        if (oit != image_cache.end()) {
+            image_cache_bytes -= oit->second.rgba.size();
+            image_cache.erase(oit);
+        }
+    }
+    CachedImage ci;
+    ci.w = w;
+    ci.h = h;
+    ci.rgba = rgba;
+    image_cache_bytes += ci.rgba.size();
+    image_cache.emplace(id, std::move(ci));
+    image_order.push_back(id);
+}
+
+bool Mod::get_image_copy(uint32_t id, CachedImage& out) {
+    if (id == 0) return false;
+    std::lock_guard<std::mutex> lk(image_mu);
+    auto it = image_cache.find(id);
+    if (it == image_cache.end()) return false;
+    out = it->second;
+    return true;
+}
+
+void Mod::queue_pending_open(const std::string& channel) {
+    if (channel.empty()) return;
+    std::lock_guard<std::mutex> lk(pending_mu);
+    pending_open_channel = channel;
+}
+
+bool Mod::ensure_game_call_started(const HelperCall& c, const std::string& key) {
+    // Already ringing a game call for this incoming call?
+    uint32_t stale = 0;
+    {
+        std::lock_guard<std::mutex> lk(call_mu);
+        if (game_call_id != 0) {
+            if (game_call_helper_key == key) return true;
+            stale = take_game_call_locked(*this);
+        }
+    }
+    if (stale != 0) end_game_call(*this, stale, "replaced by a new incoming call");
+    if (incoming_start_failed) return false;
+    if (!host || !host->calls.start || !host->calls.end) {
+        incoming_start_failed = true;
+        log_warn(this, "incoming call: host calls API unavailable; using notification fallback");
+        return false;
+    }
+
+    std::string name = sanitize_utf8_truncate(c.title, 128);
+    if (name.empty()) name = "Incoming call";
+    CachedImage pic;
+    const bool have_pic = c.avatar != 0 && get_image_copy(c.avatar, pic) && pic.w > 0 &&
+                          pic.h > 0 && pic.w <= PENGVIN_PHONE_ICON_MOST &&
+                          pic.h <= PENGVIN_PHONE_ICON_MOST &&
+                          pic.rgba.size() == static_cast<size_t>(pic.w) * pic.h * 4u;
+    pengvin_call_t call{};
+    call.size = sizeof(call);
+    call.flags = 0;  // rings on the title's incoming-call UI
+    call.name = utf8_view(name);
+    call.picture = have_pic ? pic.rgba.data() : nullptr;
+    call.picture_width = have_pic ? pic.w : 0;
+    call.picture_height = have_pic ? pic.h : 0;
+    call.title_picture = 0;
+    call.on_news = &cb_call_news;
+    call.user = reinterpret_cast<uintptr_t>(this);
+    const uint32_t id = host->calls.start(host->calls.ctx, &call);
+    if (id == 0) {
+        incoming_start_failed = true;
+        log_warn(this, "incoming call: game calls API refused; using notification fallback");
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(call_mu);
+        game_call_id = id;
+        game_call_answered = false;
+        game_call_helper_key = key;
+    }
+    incoming_start_failed = false;
+    log_info(this, "incoming call: started native game call (id " + std::to_string(id) + ")");
+    return true;
+}
+
+void Mod::process_call_event(const HelperCall& c, int64_t /*now*/) {
+    const std::string key = call_key(c);
+    const bool idle = key.empty();
+
+    // Helper call ended or changed to a different call while a game call is still active: take it
+    // back (remote declined/cancelled, or the player ended it in Vicord). The resulting OVER/REFUSED
+    // news is ignored because our id is already cleared.
+    uint32_t end_id = 0;
+    {
+        std::lock_guard<std::mutex> lk(call_mu);
+        if (game_call_id != 0 && (idle || game_call_helper_key != key)) {
+            end_id = take_game_call_locked(*this);
+        }
+    }
+    if (end_id != 0) {
+        end_game_call(*this, end_id, idle ? "helper call ended" : "helper call changed");
+    }
+
+    if (idle) {
+        incoming_ring_key.clear();
+        incoming_start_failed = false;
+        pending_call_notify = CallNotifyPayload{};
+        return;
+    }
+
+    if (call_is_incoming(c)) {
+        if (incoming_ring_key != key) {
+            incoming_ring_key = key;
+            incoming_start_failed = false;
+        }
+        const bool active = ensure_game_call_started(c, key);
+        if (pending_call_notify.active) {
+            if (active) {
+                // Native incoming-call UI + ringtone owns the ring: suppress feed notification.
+                pending_call_notify = CallNotifyPayload{};
+            } else if (incoming_start_failed) {
+                const CallNotifyPayload p = pending_call_notify;
+                pending_call_notify = CallNotifyPayload{};
+                deliver_call_notify(*this, p);
+            } else {
+                pending_call_notify = CallNotifyPayload{};
+            }
+        }
+        return;
+    }
+
+    // Not ringing_in anymore: a deferred call notification is stale.
+    if (pending_call_notify.active) pending_call_notify = CallNotifyPayload{};
+
+    if (c.state == "connecting" || c.state == "connected") {
+        // Incoming call we started: if the player answered in Vicord (in-app card) rather than on
+        // the title call UI, take back the ringing game call; if answered on the title UI, keep it.
+        uint32_t take_back = 0;
+        {
+            std::lock_guard<std::mutex> lk(call_mu);
+            if (game_call_id != 0 && game_call_helper_key == key && !game_call_answered) {
+                take_back = take_game_call_locked(*this);
+            }
+        }
+        if (take_back != 0) end_game_call(*this, take_back, "answered in Vicord");
+    } else if (c.state == "ringing_out") {
+        // Outgoing calls from Vicord never use a game call; drop any stale one for this key.
+        uint32_t take_back = 0;
+        {
+            std::lock_guard<std::mutex> lk(call_mu);
+            if (game_call_id != 0 && game_call_helper_key == key) {
+                take_back = take_game_call_locked(*this);
+            }
+        }
+        if (take_back != 0) end_game_call(*this, take_back, "call changed to outgoing");
+    }
+}
+
 void Mod::handle_event(const vicord::JsonValue& ev) {
     try {
         const std::string t = ev.str("t");
@@ -325,6 +701,11 @@ void Mod::handle_event(const vicord::JsonValue& ev) {
         uint32_t toast_ms = 4000;
         bool chime = false;
         bool close_audio = false;
+        bool is_call_notify = false;
+        CallNotifyPayload call_payload;
+        bool have_call = false;
+        HelperCall parsed_call;
+        const int64_t now = now_ms();
 
         if (is_notify) {
             notify_kind = ev.str("kind");
@@ -332,13 +713,29 @@ void Mod::handle_event(const vicord::JsonValue& ev) {
             const long long dur = ev.integer("duration_ms", 4000);
             toast_ms = dur > 0 ? static_cast<uint32_t>(std::min<long long>(dur, 30000)) : 4000;
             toast = !toast_text.empty();
-            chime = true;
-            // Only DMs and @mentions make the tile unread dot. Calls (call_dm/call_group) show a
-            // toast + chime but must not latch the dot: the helper's unread.total never changes
-            // for calls, so the dot would stay stuck until sign-out.
             if (notify_kind == "dm" || notify_kind == "mention") {
+                chime = true;
+                // Only DMs and @mentions make the tile unread dot. Calls must not latch it: the
+                // helper's unread.total never changes for calls.
                 unread = true;
                 force_mark = true;
+            } else if (notify_kind == "call_dm" || notify_kind == "call_group") {
+                is_call_notify = true;
+                call_payload.kind = game_notify::kKindCall;
+                call_payload.duration_ms = toast_ms;
+                call_payload.channel = ev.str("channel");
+                const long long avatar = ev.integer("avatar", 0);
+                call_payload.avatar =
+                    avatar > 0 ? static_cast<uint32_t>(std::min<long long>(avatar, 0xFFFFFFFFLL))
+                               : 0u;
+                if (!compose_native_notify(notify_kind, ev, call_payload.kind, call_payload.header,
+                                           call_payload.body)) {
+                    call_payload.header = toast_text;
+                    call_payload.body = "Incoming voice call";
+                }
+                call_payload.fallback_text = toast_text;
+            } else {
+                chime = true;
             }
         } else if (t == "toast") {
             // Optional helper-initiated toast (login/session errors); shown without the
@@ -350,7 +747,8 @@ void Mod::handle_event(const vicord::JsonValue& ev) {
         } else if (t == "unread") {
             unread = ev.integer("total", 0) > 0;
         } else if (t == "call") {
-            if (ev.str("state") == "idle") close_audio = true;
+            have_call = parse_call_event(ev, parsed_call);
+            if (have_call && call_is_idle(parsed_call)) close_audio = true;
         }
 
         {
@@ -362,22 +760,83 @@ void Mod::handle_event(const vicord::JsonValue& ev) {
             dirty = true;
         }
 
+        if (have_call) {
+            current_call = parsed_call;
+            process_call_event(parsed_call, now);
+        }
+
+        if (is_call_notify) {
+            // Resolve any earlier deferred call notify first (deliver fallback unless a game call
+            // took over).
+            if (pending_call_notify.active) {
+                bool has_gc = false;
+                {
+                    std::lock_guard<std::mutex> lk(call_mu);
+                    has_gc = game_call_id != 0;
+                }
+                if (has_gc) {
+                    pending_call_notify = CallNotifyPayload{};
+                } else {
+                    const CallNotifyPayload old = pending_call_notify;
+                    pending_call_notify = CallNotifyPayload{};
+                    deliver_call_notify(*this, old);
+                }
+            }
+            bool has_game_call = false;
+            {
+                std::lock_guard<std::mutex> lk(call_mu);
+                has_game_call = game_call_id != 0;
+            }
+            if (has_game_call) {
+                // Title incoming-call UI is ringing: suppress feed notification + chime.
+            } else if (call_is_incoming(current_call)) {
+                // Call event arrived first. Start the title call now if not attempted yet.
+                const std::string key = call_key(current_call);
+                if (incoming_ring_key != key) {
+                    incoming_ring_key = key;
+                    incoming_start_failed = false;
+                }
+                if (!incoming_start_failed) ensure_game_call_started(current_call, key);
+                bool gc_now = false;
+                {
+                    std::lock_guard<std::mutex> lk(call_mu);
+                    gc_now = game_call_id != 0;
+                }
+                if (!gc_now) {
+                    // Calls API unavailable/refused: native feed fallback + chime.
+                    deliver_call_notify(*this, call_payload);
+                }
+            } else {
+                // Notify arrived before the call event: wait briefly for it so a native call start
+                // can suppress the fallback notification (covers both event orders).
+                call_payload.active = true;
+                call_payload.deadline_ms = now + kCallNotifyWaitMs;
+                pending_call_notify = call_payload;
+            }
+        }
+
         bool native_queued = false;
-        if (is_notify && toast) {
+        if (is_notify && toast && !is_call_notify) {
             try {
                 int native_kind = 0;
                 std::string native_header;
                 std::string native_body;
                 if (compose_native_notify(notify_kind, ev, native_kind, native_header,
                                           native_body)) {
+                    const std::string channel = ev.str("channel");
+                    const long long avatar = ev.integer("avatar", 0);
+                    const uint32_t avatar_id =
+                        avatar > 0
+                            ? static_cast<uint32_t>(std::min<long long>(avatar, 0xFFFFFFFFLL))
+                            : 0u;
                     native_queued = game_notify_push(native_kind, native_header, native_body,
-                                                     toast_ms);
+                                                     toast_ms, channel, avatar_id);
                 }
             } catch (...) {
                 native_queued = false;
             }
         }
-        if (toast && !native_queued && host && host->toast) {
+        if (toast && !native_queued && host && host->toast && !is_call_notify) {
             host->toast(host->ctx, utf8_view(toast_text), toast_ms);
         }
         if (chime) audio.play_notify_chime();
@@ -393,6 +852,18 @@ void Mod::handle_helper_down(const std::string& reason) {
         if (down_reported && down_reason == reason) return;
         down_reported = true;
         down_reason = reason;
+
+        // Helper death ends any call it owned: take back the title's game call and reset tracking.
+        uint32_t end_id = 0;
+        {
+            std::lock_guard<std::mutex> lk(call_mu);
+            end_id = take_game_call_locked(*this);
+        }
+        if (end_id != 0) end_game_call(*this, end_id, "helper stopped");
+        current_call = HelperCall{};
+        incoming_ring_key.clear();
+        incoming_start_failed = false;
+        pending_call_notify = CallNotifyPayload{};
 
         const std::string offline_text =
             "{\"t\":\"status\",\"state\":\"offline\",\"reason\":\"" + vicord::json_escape(reason) +
@@ -434,6 +905,47 @@ void Mod::worker_main() {
     while (!stopping.load(std::memory_order_acquire)) {
         try {
             const int64_t loop_start = now_ms();
+
+            // Deferred call notification (notify arrived before the call event): if the call never
+            // became a native title call, fall back to the feed notification + chime.
+            if (pending_call_notify.active && loop_start >= pending_call_notify.deadline_ms) {
+                const CallNotifyPayload p = pending_call_notify;
+                pending_call_notify = CallNotifyPayload{};
+                bool has_gc = false;
+                {
+                    std::lock_guard<std::mutex> lk(call_mu);
+                    has_gc = game_call_id != 0;
+                }
+                if (!has_gc) deliver_call_notify(*this, p);
+            }
+
+            // Notification "Up" opened a conversation: switch the UI to Chat and bring the phone up.
+            std::string open_channel;
+            {
+                std::lock_guard<std::mutex> lk(pending_mu);
+                open_channel.swap(pending_open_channel);
+            }
+            if (!open_channel.empty()) {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (ui_ready) {
+                        ui.open_conversation(open_channel);
+                        ui.mark_dirty();
+                    }
+                    dirty = true;
+                }
+                if (host && host->phone.open && app_id != 0) {
+                    const bool opened = host->phone.open(host->phone.ctx, app_id);
+                    if (!opened) {
+                        if (!phone_open_refused_logged) {
+                            phone_open_refused_logged = true;
+                            log_warn(this, "phone.open refused; notification open skipped");
+                        }
+                    } else {
+                        phone_open_refused_logged = false;
+                    }
+                }
+            }
 
             bridge.service(loop_start, kBridgePollMs);
             const int64_t now = now_ms();
@@ -650,7 +1162,19 @@ void cb_tick(uintptr_t user, uint32_t /*frame*/, double /*dt*/, bool /*player_re
     try {
         if (m->typing_wanted.load(std::memory_order_acquire)) drain_typed_into_ui(*m);
         update_prompt_guard(*m);
-        game_notify_tick();
+        // Cache whether the phone is up: HOME/FREE flag set or an app/window is open; the phone is
+        // away (put away) when flags == 0 and open == 0.
+        bool up = m->phone_up.load(std::memory_order_acquire);
+        if (m->host->phone.state) {
+            pengvin_phone_state_t st{};
+            st.size = sizeof(st);
+            if (m->host->phone.state(m->host->phone.ctx, &st)) {
+                up = (st.flags & (PENGVIN_PHONE_STATE_HOME | PENGVIN_PHONE_STATE_FREE)) != 0 ||
+                     st.open != 0;
+                m->phone_up.store(up, std::memory_order_release);
+            }
+        }
+        game_notify_tick(up);
     } catch (...) {
         safe_log(m, PENGVIN_LOG_ERROR, "tick failed");
     }
@@ -661,6 +1185,29 @@ bool cb_on_key(uintptr_t user, uint8_t vk, bool down, uint16_t repeats, uint8_t 
     if (!m) return false;
     try {
         if (m->stopping.load(std::memory_order_acquire)) return false;
+        // Interactive message notification: while the phone is away and a Vicord message
+        // notification is live, Up consumes the press and opens Vicord at that conversation.
+        if (down && repeats == 0 && vk == PENGVIN_VK_UP &&
+            !m->phone_up.load(std::memory_order_acquire)) {
+            bool has_message = false;
+            try {
+                has_message = game_notify_has_message();
+            } catch (...) {
+                has_message = false;
+            }
+            if (has_message) {
+                m->keys_ours.insert(vk);
+                std::string channel;
+                bool took = false;
+                try {
+                    took = game_notify_take_message(channel);
+                } catch (...) {
+                    took = false;
+                }
+                if (took && !channel.empty()) m->queue_pending_open(channel);
+                return true;
+            }
+        }
         if (!down) {
             auto it = m->keys_ours.find(vk);
             if (it != m->keys_ours.end()) {
@@ -709,12 +1256,111 @@ bool cb_on_key(uintptr_t user, uint8_t vk, bool down, uint16_t repeats, uint8_t 
     }
 }
 
+// Title's native call news, on the title script thread. Must return at once; commands go through
+// the bridge's non-blocking outbox.
+void cb_call_news(uintptr_t user, uint32_t id, uint32_t news) {
+    Mod* m = reinterpret_cast<Mod*>(user);
+    if (!m) return;
+    try {
+        if (m->stopping.load(std::memory_order_acquire)) return;
+        if (news == PENGVIN_CALL_RINGS) return;  // ringing started; nothing to do
+        bool ours = false;
+        {
+            std::lock_guard<std::mutex> lk(m->call_mu);
+            ours = (id != 0 && m->game_call_id == id);
+        }
+        if (!ours) return;
+
+        if (news == PENGVIN_CALL_ANSWERED) {
+            {
+                std::lock_guard<std::mutex> lk(m->call_mu);
+                if (m->game_call_id != id) return;
+                m->game_call_answered = true;
+            }
+            m->bridge.send_json("{\"t\":\"call_answer\"}");
+            log_info(m, "title call answered; answering Discord call");
+            return;
+        }
+
+        const char* command = nullptr;
+        if (news == PENGVIN_CALL_DECLINED || news == PENGVIN_CALL_MISSED) {
+            command = "{\"t\":\"call_decline\"}";
+        } else if (news == PENGVIN_CALL_HUNG_UP) {
+            command = "{\"t\":\"call_hangup\"}";
+        } else if (news == PENGVIN_CALL_OVER || news == PENGVIN_CALL_REFUSED) {
+            command = nullptr;  // our own calls.end / title refused: just clear
+        } else {
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(m->call_mu);
+            if (m->game_call_id != id) return;
+            take_game_call_locked(*m);
+        }
+        if (command != nullptr) m->bridge.send_json(command);
+    } catch (...) {
+        safe_log(m, PENGVIN_LOG_ERROR, "call news failed");
+    }
+}
+
+// Gamepad input callback (input thread): consume D-pad Up while the phone is away and a Vicord
+// message notification is live, opening that conversation and dismissing the notification.
+uint32_t cb_gamepad(uintptr_t user, uint32_t slot, bool connected, pengvin_pad_t* pad) {
+    Mod* m = reinterpret_cast<Mod*>(user);
+    if (!m) return 0;
+    try {
+        if (slot >= 32) return 0;
+        const uint32_t bit = 1u << slot;
+        const bool cur_up =
+            connected && pad != nullptr && (pad->buttons & PENGVIN_PAD_DPAD_UP) != 0;
+        const uint32_t old = cur_up ? m->pad_prev.fetch_or(bit, std::memory_order_acq_rel)
+                                    : m->pad_prev.fetch_and(~bit, std::memory_order_acq_rel);
+        const bool newly_pressed = cur_up && (old & bit) == 0;
+        if (!newly_pressed) return 0;
+        if (m->stopping.load(std::memory_order_acquire)) return 0;
+        if (m->phone_up.load(std::memory_order_acquire)) return 0;  // phone up: normal input
+        bool has_message = false;
+        try {
+            has_message = game_notify_has_message();
+        } catch (...) {
+            has_message = false;
+        }
+        if (!has_message) return 0;
+        std::string channel;
+        bool took = false;
+        try {
+            took = game_notify_take_message(channel);
+        } catch (...) {
+            took = false;
+        }
+        if (took && !channel.empty()) m->queue_pending_open(channel);
+        return PENGVIN_PAD_DPAD_UP;
+    } catch (...) {
+        safe_log(m, PENGVIN_LOG_ERROR, "on_gamepad failed");
+        return 0;
+    }
+}
+
 void cb_shutdown(uintptr_t user) {
     Mod* m = reinterpret_cast<Mod*>(user);
     if (!m) return;
     try {
         m->stopping.store(true, std::memory_order_release);
         if (m->worker.joinable()) m->worker.join();
+        // End any active title game call (the other side also sees the Discord call end via the
+        // helper pipe closing).
+        uint32_t end_id = 0;
+        {
+            std::lock_guard<std::mutex> lk(m->call_mu);
+            end_id = take_game_call_locked(*m);
+        }
+        if (end_id != 0 && m->host && m->host->calls.end) {
+            try {
+                m->host->calls.end(m->host->calls.ctx, end_id);
+            } catch (...) {
+            }
+        }
         try {
             game_notify_shutdown();
         } catch (...) {
@@ -753,8 +1399,8 @@ extern "C" PENGVIN_MOD_EXPORT bool pengvin_mod_entry(const pengvin_host_api_t* h
                                                       pengvin_mod_callbacks_t* callbacks) {
     if (!host || !callbacks) return false;
     if (host->abi_version != PENGVIN_MOD_ABI_VERSION) return false;
-    // Everything we use is covered by the ABI v1.7 phone table.
-    if (host->size < offsetof(pengvin_host_api_t, phone) + sizeof(pengvin_phone_api_t)) {
+    // We use the phone (ABI v1.7) tables and the native calls interface (ABI v1.9).
+    if (host->size < offsetof(pengvin_host_api_t, calls) + sizeof(pengvin_calls_api_t)) {
         return false;
     }
     if (callbacks->size < sizeof(pengvin_mod_callbacks_t)) return false;
@@ -827,6 +1473,18 @@ extern "C" PENGVIN_MOD_EXPORT bool pengvin_mod_entry(const pengvin_host_api_t* h
             }
         };
         cbs.on_image = [m](uint32_t id, uint16_t w, uint16_t h, std::vector<uint8_t>&& rgba) {
+            // Keep a bounded copy for calls.start caller pictures and register every image with
+            // the native notification feed (late images still resolve for queued notifications).
+            try {
+                m->store_image(id, w, h, rgba);
+            } catch (...) {
+                safe_log(m, PENGVIN_LOG_WARN, "image cache failed");
+            }
+            try {
+                game_notify_set_image(id, w, h, rgba);
+            } catch (...) {
+                safe_log(m, PENGVIN_LOG_WARN, "game notification image failed");
+            }
             try {
                 std::lock_guard<std::mutex> lk(m->mu);
                 if (m->ui_ready) {
@@ -845,6 +1503,7 @@ extern "C" PENGVIN_MOD_EXPORT bool pengvin_mod_entry(const pengvin_host_api_t* h
         callbacks->user = reinterpret_cast<uintptr_t>(m);
         callbacks->tick = &cb_tick;
         callbacks->on_key = &cb_on_key;
+        callbacks->on_gamepad = &cb_gamepad;
         callbacks->shutdown = &cb_shutdown;
 
         m->worker = std::thread(&Mod::worker_main, m);
@@ -879,6 +1538,17 @@ extern "C" PENGVIN_MOD_EXPORT bool pengvin_mod_entry(const pengvin_host_api_t* h
             try {
                 if (m->app_id != 0 && host->phone.remove) {
                     host->phone.remove(host->phone.ctx, m->app_id);
+                }
+            } catch (...) {
+            }
+            try {
+                uint32_t end_id = 0;
+                {
+                    std::lock_guard<std::mutex> lk(m->call_mu);
+                    end_id = take_game_call_locked(*m);
+                }
+                if (end_id != 0 && host->calls.end) {
+                    host->calls.end(host->calls.ctx, end_id);
                 }
             } catch (...) {
             }
