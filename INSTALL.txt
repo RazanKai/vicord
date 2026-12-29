@@ -1,9 +1,9 @@
-Vicord 0.2.7 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
+Vicord 0.2.8 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
 ====================================================================================
 
 WHAT IS IN THIS FOLDER
 - package/              the Vicord PengVIn mod: copy this folder into PengVIn's mods folder as "vicord"
-- Vicord-0.2.7.zip      the same package zipped
+- Vicord-0.2.8.zip      the same package zipped
 - INSTALL.txt           this file
 
 WHAT YOU NEED
@@ -49,8 +49,8 @@ USING VICORD IN GAME
   phone/controller SECOND / Y key). You can also use Vicord's on-screen keyboard.
 - Calls and server voice channels run in the background while you keep playing. Sound comes
   through the game audio (headphones or speakers), your PC microphone sends your voice.
-  Microphone noise suppression (RNNoise) is on; echo cancellation is not included, so headphones
-  are recommended.
+  Microphone audio is sent raw (use your mic or system noise reduction such as EasyEffects); echo
+  cancellation is not included, so headphones are recommended.
 - Incoming 1-to-1 and group calls ring on the game's own incoming-call screen and ringtone: press
   Up to answer, or decline/hang up with the game's call controls. The same call also shows
   Vicord's in-app Answer/Decline card; actions on either side stay synced with Discord. If the

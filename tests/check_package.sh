@@ -106,7 +106,6 @@ for f in \
   LICENSES/serein/vendor/hpke-rs/LICENSE-MPL-2.0.txt \
   LICENSES/twemoji/Twemoji-CC-BY-4.0.txt \
   LICENSES/twemoji/Twemoji-LICENSE-MIT.txt \
-  LICENSES/nnnoiseless-COPYING.txt \
   LICENSES/libopus-COPYING.txt \
   LICENSES/opus2-LICENSE-MIT.txt \
   LICENSES/BoringSSL-LICENSE.txt \
@@ -117,8 +116,6 @@ for f in \
 done
 
 # Spot-check that the added licence texts are the real ones.
-check_contains "$PKG/LICENSES/nnnoiseless-COPYING.txt" 'Neither the name of the Xiph.Org Foundation' "nnnoiseless BSD-3 clause"
-check_contains "$PKG/LICENSES/nnnoiseless-COPYING.txt" 'Joe Neeman' "nnnoiseless copyright"
 check_contains "$PKG/LICENSES/BoringSSL-LICENSE.txt" 'BoringSSL' "BoringSSL composite licence text"
 check_contains "$PKG/LICENSES/BoringSSL-LICENSE.txt" 'Apache License' "BoringSSL composite licence terms"
 check_contains "$PKG/LICENSES/BoringSSL-LICENSE.txt" 'Go license' "BoringSSL support-code licence section"
@@ -130,7 +127,6 @@ check_contains "$PKG/LICENSES/btls-sys-LICENSE-MIT.txt" 'Permission is hereby gr
 check_contains "$PKG/LICENSES/wreq-LICENSE.txt" 'Apache License' "wreq Apache licence"
 check_contains "$PKG/LICENSES/twemoji/Twemoji-CC-BY-4.0.txt" 'Attribution 4.0 International' "Twemoji CC-BY 4.0"
 check_contains "$PKG/LICENSES/twemoji/Twemoji-LICENSE-MIT.txt" 'MIT License' "Twemoji MIT"
-check_contains "$PKG/LICENSES/README.txt" 'nnnoiseless' "LICENSES README mentions nnnoiseless"
 check_contains "$PKG/LICENSES/README.txt" 'BoringSSL' "LICENSES README mentions BoringSSL"
 check_contains "$PKG/LICENSES/README.txt" 'libopus' "LICENSES README mentions libopus"
 
@@ -149,7 +145,7 @@ check_file "$ZIP"
 if [ -f "$ZIP" ] && command -v unzip >/dev/null 2>&1; then
   listing=$(unzip -Z1 "$ZIP" 2>/dev/null || true)
   for f in mod.toml libvicord.so vicord-helper icon.png README.md \
-    LICENSES/BoringSSL-LICENSE.txt LICENSES/nnnoiseless-COPYING.txt LICENSES/libopus-COPYING.txt \
+    LICENSES/BoringSSL-LICENSE.txt LICENSES/libopus-COPYING.txt \
     LICENSES/twemoji/Twemoji-CC-BY-4.0.txt assets/emoji/index.tsv assets/emoji/names.tsv; do
     # Use a here-string (not a pipe) so grep -q exiting early cannot SIGPIPE the writer
     # under `set -o pipefail` now that the zip listing includes thousands of emoji files.

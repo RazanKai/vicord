@@ -71,7 +71,7 @@ All JSON commands/events are documented in `specs/vicord/protocol.md`.
 | `src/images.rs` | Stable u32 image ids per CDN URL, tokio fetch worker (`wreq` + `image`), 48×48 RGBA downscale, 64 MiB LRU cache, `image_need` resend. |
 | `src/voice.rs` | Protocol `call` object (idle / ringing_in / ringing_out / connecting / connected) and local call bookkeeping. |
 | `src/voice_rt.rs` | Voice media runtime: at most one `discord_voice::run` task, `Controls` watch (mute/bitrate), playback thread forwarding `PlaybackFrame`s as kind-2 PCM, microphone thread. |
-| `src/mic.rs` | CPAL default-input capture → mono, linear resample to 48 kHz, 960-sample frames; frames run through RNNoise (`nnnoiseless` 0.5.2, two 10 ms hops per frame) on a small worker thread with raw-frame fallback; if no device opens, kind-3 PCM from the mod is used instead. |
+| `src/mic.rs` | CPAL default-input capture → mono, linear resample to 48 kHz, 960-sample frames; raw frames go straight to the voice engine (no helper-side noise suppression; system/mic noise reduction such as EasyEffects applies upstream); if no device opens, kind-3 PCM from the mod is used instead. |
 | `src/demo.rs` | Offline demo fixtures over the same protocol (`--demo`). |
 | `src/app.rs` | Internal messages between the controller thread and the runtime. |
 
@@ -168,10 +168,10 @@ closed; the mod only streams PCM. `PlaybackFrame`s (already mixed mono 48 kHz f3
 kind-2 frames; the PC default input device is captured through CPAL at 48 kHz mono (resampled if
 needed). If the microphone cannot be opened, kind-3 PCM frames from the mod are injected instead.
 
-**Audio processing:** RNNoise noise suppression is always on for the default-mic capture path
-(48 kHz mono, 10 ms hops, worker thread, raw fallback on fault). Acoustic echo cancellation and
-automatic gain control are not applied (the echo reference timing between the mod's game audio
-output and the helper is unverified). Live Discord voice interoperability is unproven upstream
+**Audio processing:** raw microphone capture (48 kHz mono) with no helper-side noise suppression —
+most microphones or desktop tools (e.g. EasyEffects) already provide noise reduction. Acoustic
+echo cancellation and automatic gain control are not applied (the echo reference timing between
+the mod's game audio output and the helper is unverified). Live Discord voice interoperability is unproven upstream
 (Serein notes synthetic tests only) — verify with a real call before relying on it.
 
 ## Demo mode (`--demo` / `VICORD_DEMO=1`)
@@ -220,8 +220,8 @@ previews and audio-path checks without Discord credentials:
 - DM list previews/timestamps are prefetched for the 25 most recent conversations without a
   cached preview (one attempt per channel per session); older or failed ones stay empty until a
   message arrives or the conversation is opened.
-- Voice uses CPAL capture with RNNoise noise suppression only; no acoustic echo cancellation or
-  automatic gain control.
+- Voice uses raw CPAL capture with no helper-side noise suppression (system/mic tools like
+  EasyEffects apply upstream); no acoustic echo cancellation or automatic gain control.
 - Graceful voice leave on helper shutdown waits up to 350 ms for the gateway write; if the network
   is stalled, runtime teardown still closes the gateway and voice sockets (the other side sees the
   disconnect). The real-mode leave-on-EOF path is not testable offline (demo EOF during a call is
@@ -233,5 +233,5 @@ previews and audio-path checks without Discord credentials:
 
 - Vicord helper code: MIT OR Apache-2.0.
 - Vendored Serein crates and patches: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`).
-- Third-party notices for davey, OpenMLS, Opus, HPKE, BoringSSL, wreq, sonora/nnnoiseless (unused
-  here), etc.: `THIRD_PARTY_NOTICES.md` and `third_party/serein/THIRD_PARTY_NOTICES.md`.
+- Third-party notices for davey, OpenMLS, Opus, HPKE, BoringSSL, wreq, etc.:
+  `THIRD_PARTY_NOTICES.md` and `third_party/serein/THIRD_PARTY_NOTICES.md`.

@@ -157,9 +157,10 @@ a controller, or the real keyboard:
   choose a voice channel in a server's channel list; the channel shows who is connected.
 - Other people's voice comes through the **game's audio output** (so headphones and game volume
   work as usual, mixed with game sound). Your **PC's default microphone** sends your voice; mic
-  mode is open mic with a mute toggle. Microphone **noise suppression (RNNoise) is on**; **echo
-  cancellation is not applied**, so headphones are recommended (speakers can echo back to the
-  other side).
+  mode is open mic with a mute toggle. Microphone audio is sent raw (no helper-side noise
+  suppression — keep your mic/system noise reduction such as EasyEffects on if you want it);
+  **echo cancellation is not applied**, so headphones are recommended (speakers can echo back to
+  the other side).
 - One voice connection at a time: starting or joining another leaves the previous one, like
   Discord.
 - **Incoming 1-to-1 and group calls** start the title's own incoming call (its ringtone, caller
@@ -249,9 +250,9 @@ In **Pause → Settings → PengVIn → Mods → Vicord**:
   Rich Presence/status editing, Nitro features, custom themes or light mode (Onyx dark only).
 - No notification/mute settings UI, per-server overrides or quiet hours; no push-to-talk and no
   audio device pickers (system default mic, game audio output only). Only English UI, Linux only.
-- Microphone noise suppression (RNNoise) is on; echo cancellation and automatic gain control are
-  not included in this version, so headphones are recommended for open-mic calls (with speakers
-  others may hear an echo).
+- Mic audio is passed through raw (use your mic or system noise reduction such as EasyEffects);
+  echo cancellation and automatic gain control are not included in this version, so headphones
+  are recommended for open-mic calls (with speakers others may hear an echo).
 - Messages are trimmed to Discord's 2000-character limit; recent history is loaded on demand and
   kept only in a bounded session cache (no offline message cache across restarts).
 - Avatars, server icons, chat photos/GIFs and the full bundled Twemoji set are cached with bounded
@@ -282,7 +283,6 @@ In **Pause → Settings → PengVIn → Mods → Vicord**:
 - Inter font: SIL Open Font License 1.1 (`LICENSES/Inter-OFL.txt`).
 - Phosphor icons: MIT (`LICENSES/Phosphor-LICENSE.txt`); Simple Icons: CC0 1.0.
 - Twemoji graphics: CC-BY 4.0; Twemoji code/Unicode mapping: MIT (`LICENSES/twemoji/`).
-- RNNoise denoiser via `nnnoiseless`: BSD-3-Clause style (`LICENSES/nnnoiseless-COPYING.txt`).
 - libopus (Opus codec): BSD-style with patent notes (`LICENSES/libopus-COPYING.txt`);
   `opus2` bindings: MIT (`LICENSES/opus2-LICENSE-MIT.txt`).
 - BoringSSL composite licence as bundled by the `btls` fork (`LICENSES/BoringSSL-LICENSE.txt`);
@@ -347,7 +347,7 @@ without a network account; used by tests).
   PengVIn's audio streams, native game notification feed (ported from VISE's MIT GTA VI 1.0.2.1
   implementation), title prompt guard.
 - `helper/` — Rust companion (`vicord-helper`): vendored Serein crates (Discord gateway, REST,
-  state, voice with Opus + DAVE v1, RNNoise) plus Vicord's bridge loop, local login page, view
+  state, voice with Opus + DAVE v1) plus Vicord's bridge loop, local login page, view
   model and image pipeline. Run only through PengVIn's network-enabled program runner.
 - `tests/`, `native/tests/` — offline verification suite (no Discord account needed).
 

@@ -78,9 +78,8 @@ for name in Twemoji-CC-BY-4.0.txt Twemoji-LICENSE-MIT.txt; do
   cp "licenses/$name" "$PKG/LICENSES/twemoji/$name"
 done
 # Native/helper dependency licence texts that are not vendored under helper/third_party:
-# RNNoise denoiser (nnnoiseless), BoringSSL composite + btls/wreq wrappers, Opus/libopus + opus2.
+# BoringSSL composite + btls/wreq wrappers, Opus/libopus + opus2.
 for name in \
-  nnnoiseless-COPYING.txt \
   libopus-COPYING.txt \
   opus2-LICENSE-MIT.txt \
   BoringSSL-LICENSE.txt \
@@ -106,8 +105,6 @@ Vicord third-party licences
 - Phosphor-LICENSE.txt: Phosphor icon set (MIT).
 - Phosphor-Simple-Icons-CC0.txt: Simple Icons (CC0 1.0) used for the Discord mark in the app icon.
 - twemoji/: Twemoji graphics (CC-BY 4.0) and code/Unicode mapping licence (MIT).
-- nnnoiseless-COPYING.txt: RNNoise denoiser crate (nnnoiseless 0.5.2) and RNNoise/Xiph components,
-  BSD-3-Clause style licence.
 - BoringSSL-LICENSE.txt: BoringSSL composite licence (as bundled by the btls 0.5.6 fork used by
   wreq for HTTPS).
 - btls-LICENSE.txt / btls-sys-LICENSE-MIT.txt: btls and btls-sys Rust crates (Apache-2.0 / MIT).
