@@ -31,6 +31,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <unordered_set>
 #include <mutex>
 #include <new>
 #include <set>
@@ -47,8 +48,8 @@ constexpr int kLoopIntervalMs = 16;    // ~60 Hz worker loop
 constexpr int kBridgePollMs = 8;       // poll timeout for helper pipes
 constexpr int64_t kPeriodicRenderMs = 250;
 constexpr int64_t kCallNotifyWaitMs = 300;  // notify-before-call-event grace period
-constexpr size_t kMaxCachedImages = 64;
-constexpr size_t kMaxCachedImageBytes = 4u * 1024u * 1024u;
+constexpr size_t kMaxCachedImages = 160;
+constexpr size_t kMaxCachedImageBytes = 8u * 1024u * 1024u;
 
 int64_t now_ms() {
     using namespace std::chrono;
@@ -156,6 +157,7 @@ struct Mod {
     std::mutex image_mu;
     std::map<uint32_t, CachedImage> image_cache;
     std::deque<uint32_t> image_order;
+    std::unordered_set<uint32_t> image_requested;
     size_t image_cache_bytes = 0;
 
     // Notification "Up" interception: pending conversation to open, cached phone-up state and
@@ -422,7 +424,35 @@ void end_game_call(Mod& m, uint32_t id, const char* why) {
 
 // Shows a call-style notification through the native feed + chime, falling back to host->toast
 // when the native feed is unavailable.
+// Make sure the native notification store has an avatar image before pushing a notification:
+// re-register it from the mod's image cache (refreshing its LRU slot) or ask the helper to resend
+// the cached frame / fetch it again. Also used before starting an incoming game call picture.
+void prime_notify_avatar(Mod& m, uint32_t avatar_id) {
+    if (avatar_id == 0) return;
+    CachedImage img;
+    if (m.get_image_copy(avatar_id, img)) {
+        try {
+            game_notify_set_image(avatar_id, img.w, img.h, img.rgba);
+        } catch (...) {
+        }
+        return;
+    }
+    bool request = false;
+    {
+        std::lock_guard<std::mutex> lk(m.image_mu);
+        request = m.image_requested.insert(avatar_id).second;
+    }
+    if (request) {
+        try {
+            m.bridge.send_json("{\"t\":\"image_need\",\"id\":" +
+                               std::to_string(avatar_id) + "}");
+        } catch (...) {
+        }
+    }
+}
+
 void deliver_call_notify(Mod& m, const CallNotifyPayload& p) {
+    prime_notify_avatar(m, p.avatar);
     bool queued = false;
     try {
         queued = game_notify_push(p.kind, p.header, p.body, p.duration_ms, p.channel, p.avatar);
@@ -511,6 +541,7 @@ void Mod::store_image(uint32_t id, uint16_t w, uint16_t h, const std::vector<uin
     if (rgba.size() != static_cast<size_t>(w) * h * 4u) return;
     if (rgba.size() > kMaxCachedImageBytes) return;
     std::lock_guard<std::mutex> lk(image_mu);
+    image_requested.erase(id);
     auto it = image_cache.find(id);
     if (it != image_cache.end()) {
         image_cache_bytes -= it->second.rgba.size();
@@ -574,6 +605,7 @@ bool Mod::ensure_game_call_started(const HelperCall& c, const std::string& key) 
     std::string name = sanitize_utf8_truncate(c.title, 128);
     if (name.empty()) name = "Incoming call";
     CachedImage pic;
+    if (c.avatar != 0 && !get_image_copy(c.avatar, pic)) prime_notify_avatar(*this, c.avatar);
     const bool have_pic = c.avatar != 0 && get_image_copy(c.avatar, pic) && pic.w > 0 &&
                           pic.h > 0 && pic.w <= PENGVIN_PHONE_ICON_MOST &&
                           pic.h <= PENGVIN_PHONE_ICON_MOST &&
@@ -829,6 +861,7 @@ void Mod::handle_event(const vicord::JsonValue& ev) {
                         avatar > 0
                             ? static_cast<uint32_t>(std::min<long long>(avatar, 0xFFFFFFFFLL))
                             : 0u;
+                    prime_notify_avatar(*this, avatar_id);
                     native_queued = game_notify_push(native_kind, native_header, native_body,
                                                      toast_ms, channel, avatar_id);
                 }
@@ -860,6 +893,10 @@ void Mod::handle_helper_down(const std::string& reason) {
             end_id = take_game_call_locked(*this);
         }
         if (end_id != 0) end_game_call(*this, end_id, "helper stopped");
+        {
+            std::lock_guard<std::mutex> lk(image_mu);
+            image_requested.clear();
+        }
         current_call = HelperCall{};
         incoming_ring_key.clear();
         incoming_start_failed = false;
