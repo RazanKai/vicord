@@ -118,6 +118,7 @@ std::atomic<bool> g_picture_warned{false};
 std::atomic<bool> g_avatar_image_logged{false};
 std::atomic<bool> g_picture_registered_logged{false};
 std::atomic<bool> g_avatar_timeout_warned{false};
+std::atomic<bool> g_override_warned{false};
 
 // The avatar picture key handed to GameFeedBackend::append for the notification being
 // published (FeedBackend::append's public signature is hashes-only).
@@ -266,6 +267,14 @@ constexpr uint32_t kPictureKeyExistsRva = 0x1D5A310u;
 constexpr uint32_t kPictureSlotHoldersRva = 0x503F4F0u;
 constexpr uint32_t kPictureRemoveSlotRva = 0x25EFAF0u;
 constexpr uint32_t kPictureReleaseTextureRva = 0x4FB0380u;
+constexpr uint32_t kPictureStoreLookupRva = 0x1A2FED0u;
+constexpr uint32_t kPictureAssetOverrideRva = 0x4037A10u;
+constexpr uint32_t kPictureReadyRva = 0x13B8A20u;
+constexpr uint32_t kPictureNaturalSizeRva = 0x15BE960u;
+constexpr uint32_t kPictureOverrideMaxSide = 2048u;
+constexpr uint64_t kStockWallpaperKey = 0xC58E8A5D46542B25ull;
+constexpr uint64_t kStockBlurredWallpaperKey = 0x54F160E4511CF7A3ull;
+constexpr std::size_t kPictureLookupEntries = 128u;
 
 constexpr std::size_t kMaxStoredImages = 32;
 constexpr std::size_t kMaxImageStoreBytes = 4u * 1024u * 1024u;
@@ -439,12 +448,316 @@ private:
     uint64_t clock_ = 0;
 };
 
+// --- Picture asset override hooks (VISE override_symbols port) ----------------
+
+struct OverrideTableEntry {
+    std::atomic<uint64_t> key{0};
+    uint32_t texture_hash = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+std::array<OverrideTableEntry, kPictureLookupEntries> g_override_pictures{};
+std::atomic<uint32_t> g_override_picture_count{0};
+
+alignas(8) uintptr_t g_override_asset_original = 0;
+alignas(8) uintptr_t g_override_ready_original = 0;
+alignas(8) uintptr_t g_override_size_original = 0;
+std::atomic<uint64_t> g_override_asset_handle{0};
+std::atomic<uint64_t> g_override_ready_handle{0};
+std::atomic<uint64_t> g_override_size_handle{0};
+std::atomic<bool> g_override_installed{false};
+std::atomic<uintptr_t> g_override_store_lookup{0};
+
+void clear_picture_override_table() noexcept {
+    for (auto& entry : g_override_pictures) {
+        entry.key.store(0u, std::memory_order_relaxed);
+    }
+    g_override_picture_count.store(0u, std::memory_order_release);
+}
+
+bool publish_picture_override_entry(uint64_t key, uint32_t texture_hash, uint32_t width,
+                                    uint32_t height) noexcept {
+    if (key == 0u) return false;
+    const uint32_t index = g_override_picture_count.load(std::memory_order_relaxed);
+    if (index >= kPictureLookupEntries) return false;
+    OverrideTableEntry& entry = g_override_pictures[index];
+    entry.texture_hash = texture_hash;
+    entry.width = width;
+    entry.height = height;
+    entry.key.store(key, std::memory_order_release);
+    g_override_picture_count.store(index + 1u, std::memory_order_release);
+    return true;
+}
+
+bool lookup_picture_override(uint64_t key, uint32_t& texture_hash, uint32_t& width,
+                             uint32_t& height) noexcept {
+    if (key == 0u) return false;
+    uint32_t count = g_override_picture_count.load(std::memory_order_acquire);
+    if (count > kPictureLookupEntries) count = static_cast<uint32_t>(kPictureLookupEntries);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t entry_key =
+            g_override_pictures[i].key.load(std::memory_order_acquire);
+        if (entry_key != key) continue;
+        texture_hash = g_override_pictures[i].texture_hash;
+        width = g_override_pictures[i].width;
+        height = g_override_pictures[i].height;
+        return true;
+    }
+    return false;
+}
+
+bool find_override_picture(uint64_t key, uint32_t& texture_hash, uint32_t& width,
+                           uint32_t& height) noexcept {
+    if (key == 0u || key == kStockWallpaperKey || key == kStockBlurredWallpaperKey)
+        return false;
+    if (!lookup_picture_override(key, texture_hash, width, height)) return false;
+    return width > 0u && height > 0u && width <= kPictureOverrideMaxSide &&
+           height <= kPictureOverrideMaxSide;
+}
+
+using AssetOverrideOriginalFn = void* (VICORD_MS_ABI*)(void*, void*, uint64_t, void*);
+using PictureReadyOriginalFn = uint8_t (VICORD_MS_ABI*)(const void*);
+using PictureSizeOriginalFn = void (VICORD_MS_ABI*)(float*, uint64_t);
+using StoreLookupFn = void* (VICORD_MS_ABI*)(void*, uint32_t, uint64_t, uint32_t, const void*);
+
+struct OverrideStoreCall {
+    StoreLookupFn fn = nullptr;
+    void* renderer = nullptr;
+    uint32_t flags = 0;
+    uint64_t key = 0;
+    uint32_t hash = 0;
+    const void* rect = nullptr;
+    void* result = nullptr;
+};
+
+void override_store_guarded_thunk(uintptr_t arg) {
+    auto* call = reinterpret_cast<OverrideStoreCall*>(arg);
+    if (call && call->fn) {
+        call->result =
+            call->fn(call->renderer, call->flags, call->key, call->hash, call->rect);
+    }
+}
+
+struct ReadyKeyReadCall {
+    const void* reference = nullptr;
+    uint64_t key = 0;
+    bool read = false;
+};
+
+void ready_key_read_guarded_thunk(uintptr_t arg) {
+    auto* call = reinterpret_cast<ReadyKeyReadCall*>(arg);
+    if (!call || !call->reference) return;
+    std::memcpy(&call->key, static_cast<const uint8_t*>(call->reference) + 8u,
+                sizeof(call->key));
+    call->read = true;
+}
+
+extern "C" VICORD_MS_ABI void* vicord_asset_override(void* context, void* data,
+                                                      uint64_t asset_key,
+                                                      void* place) noexcept {
+    uint32_t texture_hash = 0, width = 0, height = 0;
+    if (context && data && place &&
+        find_override_picture(asset_key, texture_hash, width, height)) {
+        const uintptr_t lookup = g_override_store_lookup.load(std::memory_order_acquire);
+        if (lookup != 0u) {
+            void* renderer = nullptr;
+            std::memcpy(&renderer, static_cast<const uint8_t*>(context) + 0x18u,
+                        sizeof(renderer));
+            uint32_t flags = 0;
+            std::memcpy(&flags, static_cast<const uint8_t*>(data) + 0x10u, sizeof(flags));
+            alignas(16) std::array<float, 4> rectangle{};
+            std::memcpy(rectangle.data(), place, sizeof(rectangle));
+            if (renderer) {
+                OverrideStoreCall call;
+                StoreLookupFn fn = nullptr;
+                static_assert(sizeof(fn) == sizeof(lookup), "function pointer size");
+                std::memcpy(&fn, &lookup, sizeof(fn));
+                call.fn = fn;
+                call.renderer = renderer;
+                call.flags = flags;
+                call.key = asset_key;
+                call.hash = texture_hash;
+                call.rect = rectangle.data();
+                const pengvin_host_api_t* host = g_host.load(std::memory_order_acquire);
+                bool ran = false;
+                if (host && host->memory_ext.run_guarded) {
+                    uint32_t signal = 0;
+                    uintptr_t fault_addr = 0;
+                    if (host->memory_ext.run_guarded(
+                            host->memory_ext.ctx, &override_store_guarded_thunk,
+                            reinterpret_cast<uintptr_t>(&call), &signal, &fault_addr)) {
+                        ran = true;
+                    }
+                } else {
+                    override_store_guarded_thunk(reinterpret_cast<uintptr_t>(&call));
+                    ran = true;
+                }
+                if (ran && call.result) return call.result;
+            }
+        }
+    }
+    const uintptr_t original =
+        __atomic_load_n(&g_override_asset_original, __ATOMIC_ACQUIRE);
+    if (original == 0u) return nullptr;
+    AssetOverrideOriginalFn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(original), "function pointer size");
+    std::memcpy(&fn, &original, sizeof(fn));
+    return fn(context, data, asset_key, place);
+}
+
+extern "C" VICORD_MS_ABI uint8_t vicord_picture_ready(const void* reference) noexcept {
+    if (reference) {
+        uint64_t key = 0;
+        bool have_key = false;
+        const pengvin_host_api_t* host = g_host.load(std::memory_order_acquire);
+        if (host && host->memory.read) {
+            have_key = host->memory.read(reinterpret_cast<uintptr_t>(reference) + 8u,
+                                         reinterpret_cast<uint8_t*>(&key), sizeof(key));
+        } else if (host && host->memory_ext.run_guarded) {
+            ReadyKeyReadCall call{reference, 0u, false};
+            uint32_t signal = 0;
+            uintptr_t fault_addr = 0;
+            if (host->memory_ext.run_guarded(
+                    host->memory_ext.ctx, &ready_key_read_guarded_thunk,
+                    reinterpret_cast<uintptr_t>(&call), &signal, &fault_addr)) {
+                key = call.key;
+                have_key = call.read;
+            }
+        }
+        uint32_t texture_hash = 0, width = 0, height = 0;
+        if (have_key && find_override_picture(key, texture_hash, width, height)) return 1u;
+    }
+    const uintptr_t original =
+        __atomic_load_n(&g_override_ready_original, __ATOMIC_ACQUIRE);
+    if (original == 0u) return 0u;
+    PictureReadyOriginalFn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(original), "function pointer size");
+    std::memcpy(&fn, &original, sizeof(fn));
+    return fn(reference);
+}
+
+extern "C" VICORD_MS_ABI void vicord_picture_size(float* out_size, uint64_t key) noexcept {
+    uint32_t texture_hash = 0, width = 0, height = 0;
+    if (out_size && find_override_picture(key, texture_hash, width, height)) {
+        out_size[0] = static_cast<float>(width);
+        out_size[1] = static_cast<float>(height);
+        return;
+    }
+    const uintptr_t original =
+        __atomic_load_n(&g_override_size_original, __ATOMIC_ACQUIRE);
+    if (original != 0u) {
+        PictureSizeOriginalFn fn = nullptr;
+        static_assert(sizeof(fn) == sizeof(original), "function pointer size");
+        std::memcpy(&fn, &original, sizeof(fn));
+        fn(out_size, key);
+    } else if (out_size) {
+        out_size[0] = 0.0f;
+        out_size[1] = 0.0f;
+    }
+}
+
+void disable_override_hooks(const pengvin_host_api_t* host) noexcept {
+    const uint64_t handles[3] = {
+        g_override_asset_handle.exchange(0u, std::memory_order_acq_rel),
+        g_override_ready_handle.exchange(0u, std::memory_order_acq_rel),
+        g_override_size_handle.exchange(0u, std::memory_order_acq_rel),
+    };
+    const bool any_handle = handles[0] != 0u || handles[1] != 0u || handles[2] != 0u;
+    if (any_handle && host && host->detours.set_enabled) {
+        for (const uint64_t handle : handles) {
+            if (handle != 0u) {
+                (void)host->detours.set_enabled(host->detours.ctx, handle, false);
+            }
+        }
+    }
+    g_override_installed.store(false, std::memory_order_release);
+    g_override_store_lookup.store(0u, std::memory_order_release);
+    clear_picture_override_table();
+}
+
+bool install_override_hooks(const pengvin_host_api_t* host, uint64_t image_base,
+                            uint32_t image_size, std::string& error) {
+    if (g_override_installed.load(std::memory_order_acquire)) return true;
+    if (!host || !host->detours.install) {
+        error = "host has no detour chains (mod ABI 1.6 or newer is needed)";
+        return false;
+    }
+    const uint32_t rvas[3] = {kPictureAssetOverrideRva, kPictureReadyRva,
+                               kPictureNaturalSizeRva};
+    for (const uint32_t rva : rvas) {
+        if (image_size != 0u && (rva >= image_size || image_size - rva < 16u)) {
+            error = "picture gate functions are outside the title image";
+            return false;
+        }
+    }
+    const uintptr_t targets[3] = {
+        static_cast<uintptr_t>(image_base + kPictureAssetOverrideRva),
+        static_cast<uintptr_t>(image_base + kPictureReadyRva),
+        static_cast<uintptr_t>(image_base + kPictureNaturalSizeRva),
+    };
+    uintptr_t detours[3] = {0, 0, 0};
+    {
+        const auto fn = &vicord_asset_override;
+        std::memcpy(&detours[0], &fn, sizeof(detours[0]));
+        const auto fn_ready = &vicord_picture_ready;
+        std::memcpy(&detours[1], &fn_ready, sizeof(detours[1]));
+        const auto fn_size = &vicord_picture_size;
+        std::memcpy(&detours[2], &fn_size, sizeof(detours[2]));
+    }
+    uintptr_t* const originals[3] = {&g_override_asset_original,
+                                      &g_override_ready_original,
+                                      &g_override_size_original};
+    std::atomic<uint64_t>* const handles[3] = {&g_override_asset_handle,
+                                               &g_override_ready_handle,
+                                               &g_override_size_handle};
+    const char* const names[3] = {"asset override", "picture ready", "natural size"};
+    g_override_store_lookup.store(
+        static_cast<uintptr_t>(image_base + kPictureStoreLookupRva),
+        std::memory_order_release);
+    uint64_t installed_handles[3] = {0, 0, 0};
+    for (int i = 0; i < 3; ++i) {
+        pengvin_detour_desc_t desc{};
+        desc.size = sizeof(desc);
+        desc.flags = 0;
+        desc.target = targets[i];
+        desc.expected = nullptr;
+        desc.expected_len = 0;
+        desc.detour = detours[i];
+        desc.out_original = originals[i];
+        uint64_t handle = 0;
+        const uint32_t code = host->detours.install(host->detours.ctx, &desc, &handle);
+        if (code != PENGVIN_HOOK_OK) {
+            if (host->detours.set_enabled) {
+                for (int j = 0; j < i; ++j) {
+                    if (installed_handles[j] != 0u) {
+                        (void)host->detours.set_enabled(host->detours.ctx,
+                                                        installed_handles[j], false);
+                    }
+                }
+            }
+            g_override_asset_handle.store(0u, std::memory_order_release);
+            g_override_ready_handle.store(0u, std::memory_order_release);
+            g_override_size_handle.store(0u, std::memory_order_release);
+            g_override_store_lookup.store(0u, std::memory_order_release);
+            error = std::string(names[i]) + " detour install failed (code " +
+                    std::to_string(code) + ")";
+            return false;
+        }
+        installed_handles[i] = handle;
+        handles[i]->store(handle, std::memory_order_release);
+    }
+    g_override_installed.store(true, std::memory_order_release);
+    return true;
+}
+
 enum class PictureResolveResult { ok, image_missing, failed };
 
 class PictureRegistry {
 public:
     void reset() noexcept {
         std::lock_guard<std::mutex> lock(mu_);
+        clear_picture_override_table();
         entries_.clear();
         failed_.clear();
         host_ = nullptr;
@@ -519,6 +832,13 @@ public:
             return PictureResolveResult::failed;
         }
         entries_[image_id] = entry;
+        if (!publish_picture_override_entry(key, entry.texture_hash, image->width,
+                                             image->height)) {
+            entries_.erase(image_id);
+            failed_.insert(image_id);
+            report_locked(host, "the picture lookup table is full");
+            return PictureResolveResult::failed;
+        }
         out_key = key;
         try {
             char line[160];
@@ -706,6 +1026,17 @@ private:
         lock_fn_ = image_base_ + kHudLockRva;
         unlock_fn_ = image_base_ + kHudUnlockRva;
         lock_obj_ = image_base_ + kHudLockObjectRva;
+        std::string override_error;
+        if (!install_override_hooks(host, image_base_, image_size_, override_error)) {
+            disabled_ = true;
+            try {
+                log_once(g_override_warned, host, PENGVIN_LOG_WARN,
+                         "native notification picture: picture override hooks unavailable: " +
+                             override_error);
+            } catch (...) {
+            }
+            return false;
+        }
         verified_ = true;
         return true;
     }
@@ -2294,6 +2625,13 @@ void Engine::shutdown() {
     for (auto& item : items_) item = Item{};
 }
 
+namespace testing {
+void publish_picture_for_tests(uint64_t key, uint32_t texture_hash, uint32_t width,
+                               uint32_t height) noexcept {
+    (void)publish_picture_override_entry(key, texture_hash, width, height);
+}
+}  // namespace testing
+
 }  // namespace game_notify
 
 // ---------------------------------------------------------------------------
@@ -2318,13 +2656,18 @@ extern "C" VICORD_MS_ABI const uint8_t* vicord_ctext_get(void* ctx, uint32_t has
 bool game_notify_init(const pengvin_host_api_t* host) {
     using namespace game_notify;
 
-    // Remove a prompt / detour link left over from a previous init in this process.
+    // Remove a prompt / detour links left over from a previous init in this process.
+    const pengvin_host_api_t* const old_host = g_host.load(std::memory_order_acquire);
     try {
-        delete_contextual_prompt(g_host.load(std::memory_order_acquire));
+        delete_contextual_prompt(old_host);
     } catch (...) {
     }
     try {
         disable_ctext_detour_best_effort();
+    } catch (...) {
+    }
+    try {
+        disable_override_hooks(old_host);
     } catch (...) {
     }
     g_tick_needed.store(0u, std::memory_order_release);
@@ -2336,6 +2679,7 @@ bool game_notify_init(const pengvin_host_api_t* host) {
     g_avatar_image_logged.store(false, std::memory_order_release);
     g_picture_registered_logged.store(false, std::memory_order_release);
     g_avatar_timeout_warned.store(false, std::memory_order_release);
+    g_override_warned.store(false, std::memory_order_release);
     g_prompt_warned.store(false, std::memory_order_release);
     g_prompt_disabled.store(false, std::memory_order_release);
     g_prompt_created.store(false, std::memory_order_release);
@@ -2491,6 +2835,13 @@ void game_notify_shutdown() {
     }
     try {
         g_pictures.release_all();
+    } catch (...) {
+    }
+    try {
+        disable_override_hooks(host);
+    } catch (...) {
+    }
+    try {
         g_pictures.reset();
     } catch (...) {
     }

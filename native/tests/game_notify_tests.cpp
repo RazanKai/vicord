@@ -36,6 +36,7 @@
 #include "game_notify.hpp"
 #include "pengvin_mod.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -60,6 +61,19 @@ static int g_failed = 0;
             ++g_failed;                                                                  \
         }                                                                                \
     } while (0)
+
+extern "C" VICORD_MS_ABI void* vicord_asset_override(void* context, void* data,
+                                                      uint64_t asset_key,
+                                                      void* place) noexcept;
+extern "C" VICORD_MS_ABI uint8_t vicord_picture_ready(const void* reference) noexcept;
+extern "C" VICORD_MS_ABI void vicord_picture_size(float* out_size, uint64_t key) noexcept;
+
+namespace game_notify {
+namespace testing {
+void publish_picture_for_tests(uint64_t key, uint32_t texture_hash, uint32_t width,
+                               uint32_t height) noexcept;
+}  // namespace testing
+}  // namespace game_notify
 
 namespace {
 
@@ -92,7 +106,19 @@ struct FakeHost {
     bool detour_last_disable_enabled = true;
     bool have_last_detour_desc = false;
     pengvin_detour_desc_t last_detour_desc{};
+    struct DetourInstallRec {
+        pengvin_detour_desc_t desc;
+        uint64_t handle;
+        uint32_t result;
+    };
+    std::vector<DetourInstallRec> detour_installs;
+    std::vector<uint64_t> detour_disabled_handles;
+    uintptr_t fail_detour_target = 0;
+    uintptr_t image_base_for_detours = 0;
     uintptr_t fake_original = 0;
+    uintptr_t fake_original_asset = 0;
+    uintptr_t fake_original_ready = 0;
+    uintptr_t fake_original_size = 0;
     uintptr_t tls_block = 0;
     std::function<bool(uintptr_t, const uint64_t*, size_t, uint64_t*, uint32_t*)> call_stub;
     int call_total = 0;
@@ -184,11 +210,31 @@ uint32_t f_detours_install(uintptr_t ctx, const pengvin_detour_desc_t* desc,
     ++f->detour_install_calls;
     f->have_last_detour_desc = true;
     f->last_detour_desc = *desc;
-    if (f->detour_result != PENGVIN_HOOK_OK) return f->detour_result;
-    if (desc->out_original && f->fake_original != 0)
-        *reinterpret_cast<uintptr_t*>(desc->out_original) = f->fake_original;
-    if (out_handle) *out_handle = f->detour_next_handle++;
-    return PENGVIN_HOOK_OK;
+    uint32_t result = PENGVIN_HOOK_OK;
+    if (f->detour_result != PENGVIN_HOOK_OK) {
+        result = f->detour_result;
+    } else if (f->fail_detour_target != 0 && desc->target == f->fail_detour_target) {
+        result = PENGVIN_HOOK_TAKEN;
+    }
+    uint64_t handle = 0;
+    if (result == PENGVIN_HOOK_OK) {
+        if (desc->out_original) {
+            uintptr_t orig = 0;
+            if (f->image_base_for_detours != 0 &&
+                desc->target >= f->image_base_for_detours) {
+                const uint64_t rva = desc->target - f->image_base_for_detours;
+                if (rva == 0x4037A10u) orig = f->fake_original_asset;
+                else if (rva == 0x13B8A20u) orig = f->fake_original_ready;
+                else if (rva == 0x15BE960u) orig = f->fake_original_size;
+            }
+            if (orig == 0) orig = f->fake_original;
+            *reinterpret_cast<uintptr_t*>(desc->out_original) = orig;
+        }
+        handle = f->detour_next_handle++;
+        if (out_handle) *out_handle = handle;
+    }
+    f->detour_installs.push_back({*desc, handle, result});
+    return result;
 }
 
 uint32_t f_detours_remove(uintptr_t ctx, uint64_t handle) {
@@ -205,6 +251,7 @@ uint32_t f_detours_set_enabled(uintptr_t ctx, uint64_t handle, bool enabled) {
     ++f->detour_disable_calls;
     f->detour_last_disable_handle = handle;
     f->detour_last_disable_enabled = enabled;
+    if (!enabled) f->detour_disabled_handles.push_back(handle);
     return PENGVIN_HOOK_OK;
 }
 
@@ -458,6 +505,50 @@ constexpr uint32_t kRvaPictureRemoveSlot = 0x25EFAF0u;
 constexpr uint32_t kRvaPictureReleaseTexture = 0x4FB0380u;
 constexpr uint32_t kRvaFakeDictDtor = 0x600000u;
 constexpr uint32_t kRvaPictureCreateTexture = 0x34BEB0u;
+constexpr uint32_t kRvaPictureStoreLookup = 0x1A2FED0u;
+constexpr uint32_t kRvaAssetOverride = 0x4037A10u;
+constexpr uint32_t kRvaPictureReady = 0x13B8A20u;
+constexpr uint32_t kRvaPictureSize = 0x15BE960u;
+constexpr uint64_t kStockWallpaperKey = 0xC58E8A5D46542B25ull;
+constexpr uint64_t kStockBlurredWallpaperKey = 0x54F160E4511CF7A3ull;
+
+struct OverrideOriginalRec {
+    int asset_calls = 0;
+    void* last_asset_context = nullptr;
+    void* last_asset_data = nullptr;
+    uint64_t last_asset_key = 0;
+    void* last_asset_place = nullptr;
+    int ready_calls = 0;
+    const void* last_ready_reference = nullptr;
+    int size_calls = 0;
+    uint64_t last_size_key = 0;
+};
+OverrideOriginalRec g_override_orig;
+
+extern "C" VICORD_MS_ABI void* fake_asset_override_original(void* context, void* data,
+                                                             uint64_t key, void* place) {
+    ++g_override_orig.asset_calls;
+    g_override_orig.last_asset_context = context;
+    g_override_orig.last_asset_data = data;
+    g_override_orig.last_asset_key = key;
+    g_override_orig.last_asset_place = place;
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(0x7777));
+}
+
+extern "C" VICORD_MS_ABI uint8_t fake_picture_ready_original(const void* reference) {
+    ++g_override_orig.ready_calls;
+    g_override_orig.last_ready_reference = reference;
+    return 7u;
+}
+
+extern "C" VICORD_MS_ABI void fake_picture_size_original(float* out_size, uint64_t key) {
+    ++g_override_orig.size_calls;
+    g_override_orig.last_size_key = key;
+    if (out_size) {
+        out_size[0] = 9.0f;
+        out_size[1] = 8.0f;
+    }
+}
 
 constexpr uint64_t kPromptRegisterBegin = 0xA5AE6BE6FB06821Bull;
 constexpr uint64_t kPromptSetType = 0x6406DC4E0B5A3BAFull;
@@ -492,6 +583,9 @@ extern "C" VICORD_MS_ABI void* fake_create_texture_impl(uint64_t a0, const void*
                                                         uint32_t a3, const void* a4, uint32_t a5,
                                                         uint8_t a6, void* a7, uint64_t a8,
                                                         void* a9);
+extern "C" VICORD_MS_ABI void* fake_store_lookup_impl(void* renderer, uint32_t flags,
+                                                       uint64_t key, uint32_t hash,
+                                                       const void* rect);
 
 constexpr uint32_t kProviderName = 0x82EA56E5u;
 constexpr uint32_t kProviderClassHash = 0x16978FA7u;
@@ -585,6 +679,15 @@ struct FakeGame {
     uint64_t last_dtor_dict = 0;
     int last_dtor_arg = 0;
 
+    // Asset override simulation.
+    int store_lookup_calls = 0;
+    void* last_store_renderer = nullptr;
+    uint32_t last_store_flags = 0;
+    uint64_t last_store_key = 0;
+    uint32_t last_store_hash = 0;
+    uint8_t last_store_rect[16] = {};
+    void* store_lookup_result = nullptr;
+
     bool ok() const { return image && heap && cards; }
 
     void destroy() {
@@ -639,7 +742,15 @@ struct FakeGame {
         fh.detour_last_disable_enabled = true;
         fh.have_last_detour_desc = false;
         fh.last_detour_desc = pengvin_detour_desc_t{};
+        fh.detour_installs.clear();
+        fh.detour_disabled_handles.clear();
+        fh.fail_detour_target = 0;
+        fh.image_base_for_detours = 0;
         fh.fake_original = 0;
+        fh.fake_original_asset = reinterpret_cast<uintptr_t>(&fake_asset_override_original);
+        fh.fake_original_ready = reinterpret_cast<uintptr_t>(&fake_picture_ready_original);
+        fh.fake_original_size = reinterpret_cast<uintptr_t>(&fake_picture_size_original);
+        g_override_orig = OverrideOriginalRec{};
         fh.include_memory_ext = true;
         fh.run_guarded_ok = true;
         fh.run_guarded_calls = 0;
@@ -665,8 +776,19 @@ struct FakeGame {
         heap_next = reinterpret_cast<uintptr_t>(heap) + 0x3B0000u;
         const uint64_t image_base = reinterpret_cast<uintptr_t>(image);
         const uint64_t heap_base = reinterpret_cast<uintptr_t>(heap);
+        fh.image_base_for_detours = image_base;
 
         for (const auto& pat : kPats) write_pattern(image, pat.rva, pat.pattern);
+        // Raw ms_abi trampoline for the picture store lookup (0x1A2FED0).
+        {
+            uint8_t* at = image + kRvaPictureStoreLookup;
+            at[0] = 0x48;
+            at[1] = 0xB8;
+            const uintptr_t target = reinterpret_cast<uintptr_t>(&fake_store_lookup_impl);
+            std::memcpy(at + 2, &target, sizeof(target));
+            at[10] = 0xFF;
+            at[11] = 0xE0;  // jmp rax
+        }
         // CText-like trampoline after CText::Get's 16-byte-equivalent prologue at create_texture.
         {
             uint8_t* at = image + kRvaPictureCreateTexture + 16u;
@@ -904,6 +1026,20 @@ struct FakeGame {
         return host->rd<uint64_t>(list_storage() + 0x28u + static_cast<uint64_t>(index) * 8u);
     }
 };
+
+extern "C" VICORD_MS_ABI void* fake_store_lookup_impl(void* renderer, uint32_t flags,
+                                                       uint64_t key, uint32_t hash,
+                                                       const void* rect) {
+    FakeGame* g = g_active_game;
+    if (!g) return nullptr;
+    ++g->store_lookup_calls;
+    g->last_store_renderer = renderer;
+    g->last_store_flags = flags;
+    g->last_store_key = key;
+    g->last_store_hash = hash;
+    if (rect) std::memcpy(g->last_store_rect, rect, 16);
+    return g->store_lookup_result;
+}
 
 extern "C" VICORD_MS_ABI void* fake_create_texture_impl(uint64_t a0, const void* a1, uint32_t a2,
                                                         uint32_t a3, const void* a4, uint32_t a5,
@@ -3031,6 +3167,328 @@ void test_avatar_publish_grace_and_diagnostics() {
     }
 }
 
+void test_picture_override_hooks() {
+    using namespace game_notify;
+    auto detour_ptr = [](auto fn) {
+        uintptr_t addr = 0;
+        std::memcpy(&addr, &fn, sizeof(addr));
+        return addr;
+    };
+    auto find_detour = [](const FakeHost& f, uintptr_t target)
+        -> const FakeHost::DetourInstallRec* {
+        for (const auto& rec : f.detour_installs) {
+            if (rec.desc.target == target) return &rec;
+        }
+        return nullptr;
+    };
+
+    // --- Installed on first picture resolve; hooks serve our keys and forward others ---
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        const uint64_t image_base = reinterpret_cast<uintptr_t>(game.image);
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 1900000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        CHECK(fake.detour_installs.size() == 1);  // CText detour only so far
+        CHECK(fake.detour_installs[0].desc.target == image_base + kCtextGetRva);
+
+        game_notify_set_image(42, 2, 2, make_rgba(2, 2));
+        CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000, std::string(), 42u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        const uint64_t key42 = picture_key_for_name("vicord_av_42");
+        CHECK(feed_picture(game, fake, 0) == key42);
+        CHECK(fake.warnings == 0);
+        CHECK(fake.detour_installs.size() == 4);
+        const auto* asset = find_detour(fake, image_base + kRvaAssetOverride);
+        const auto* ready = find_detour(fake, image_base + kRvaPictureReady);
+        const auto* size = find_detour(fake, image_base + kRvaPictureSize);
+        CHECK(asset != nullptr);
+        CHECK(ready != nullptr);
+        CHECK(size != nullptr);
+        if (!asset || !ready || !size) return;
+        CHECK(asset->result == PENGVIN_HOOK_OK);
+        CHECK(ready->result == PENGVIN_HOOK_OK);
+        CHECK(size->result == PENGVIN_HOOK_OK);
+        CHECK(asset->desc.size == sizeof(pengvin_detour_desc_t));
+        CHECK(asset->desc.flags == 0u);
+        CHECK(asset->desc.expected == nullptr);
+        CHECK(asset->desc.expected_len == 0u);
+        CHECK(asset->desc.detour == detour_ptr(&vicord_asset_override));
+        CHECK(ready->desc.size == sizeof(pengvin_detour_desc_t));
+        CHECK(ready->desc.flags == 0u);
+        CHECK(ready->desc.expected == nullptr);
+        CHECK(ready->desc.expected_len == 0u);
+        CHECK(ready->desc.detour == detour_ptr(&vicord_picture_ready));
+        CHECK(size->desc.size == sizeof(pengvin_detour_desc_t));
+        CHECK(size->desc.flags == 0u);
+        CHECK(size->desc.expected == nullptr);
+        CHECK(size->desc.expected_len == 0u);
+        CHECK(size->desc.detour == detour_ptr(&vicord_picture_size));
+        CHECK(asset->desc.target == image_base + kRvaAssetOverride);
+        CHECK(ready->desc.target == image_base + kRvaPictureReady);
+        CHECK(size->desc.target == image_base + kRvaPictureSize);
+        CHECK(asset->desc.out_original != nullptr);
+        CHECK(ready->desc.out_original != nullptr);
+        CHECK(size->desc.out_original != nullptr);
+        CHECK(asset->handle == 0x4243u);
+        CHECK(ready->handle == 0x4244u);
+        CHECK(size->handle == 0x4245u);
+        CHECK(*reinterpret_cast<uintptr_t*>(asset->desc.out_original) ==
+              reinterpret_cast<uintptr_t>(&fake_asset_override_original));
+        CHECK(*reinterpret_cast<uintptr_t*>(ready->desc.out_original) ==
+              reinterpret_cast<uintptr_t>(&fake_picture_ready_original));
+        CHECK(*reinterpret_cast<uintptr_t*>(size->desc.out_original) ==
+              reinterpret_cast<uintptr_t>(&fake_picture_size_original));
+
+        // Asset override with our key: copies renderer/flags/rect and calls store lookup.
+        const uint32_t expected_hash = joaat_ref("vicord_av_42");
+        alignas(16) uint8_t context[0x40] = {};
+        void* renderer = reinterpret_cast<void*>(static_cast<uintptr_t>(0xCAFE1234ull));
+        std::memcpy(context + 0x18u, &renderer, sizeof(renderer));
+        alignas(16) uint8_t data[0x20] = {};
+        const uint32_t flags = 5u;
+        std::memcpy(data + 0x10u, &flags, sizeof(flags));
+        alignas(16) float place[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        uint8_t rect_bytes[16];
+        std::memcpy(rect_bytes, place, 16);
+        game.store_lookup_result =
+            reinterpret_cast<void*>(static_cast<uintptr_t>(0x5555ull));
+        const int guard_before = fake.run_guarded_calls;
+        void* got = vicord_asset_override(context, data, key42, place);
+        CHECK(got == reinterpret_cast<void*>(static_cast<uintptr_t>(0x5555ull)));
+        CHECK(fake.run_guarded_calls == guard_before + 1);
+        CHECK(game.store_lookup_calls == 1);
+        CHECK(game.last_store_renderer == renderer);
+        CHECK(game.last_store_flags == flags);
+        CHECK(game.last_store_key == key42);
+        CHECK(game.last_store_hash == expected_hash);
+        CHECK(std::memcmp(game.last_store_rect, rect_bytes, 16) == 0);
+        CHECK(g_override_orig.asset_calls == 0);
+
+        // Non-our key and null store result both fall through to the chained original.
+        void* orig_result = vicord_asset_override(context, data, 0x50651234u, place);
+        CHECK(orig_result == reinterpret_cast<void*>(static_cast<uintptr_t>(0x7777ull)));
+        CHECK(game.store_lookup_calls == 1);
+        CHECK(g_override_orig.asset_calls == 1);
+        CHECK(g_override_orig.last_asset_context == context);
+        CHECK(g_override_orig.last_asset_data == data);
+        CHECK(g_override_orig.last_asset_key == 0x50651234u);
+        CHECK(g_override_orig.last_asset_place == place);
+
+        game.store_lookup_result = nullptr;
+        void* fall_result = vicord_asset_override(context, data, key42, place);
+        CHECK(game.store_lookup_calls == 2);
+        CHECK(fall_result == reinterpret_cast<void*>(static_cast<uintptr_t>(0x7777ull)));
+        CHECK(g_override_orig.asset_calls == 2);
+        CHECK(g_override_orig.last_asset_key == key42);
+
+        // Ready hook: our key -> 1; other keys -> original result.
+        alignas(16) uint8_t refbuf[16] = {};
+        fake.add_region(reinterpret_cast<uintptr_t>(refbuf), sizeof(refbuf));
+        std::memcpy(refbuf + 8u, &key42, sizeof(key42));
+        CHECK(vicord_picture_ready(refbuf) == 1u);
+        CHECK(g_override_orig.ready_calls == 0);
+        uint64_t other_key = 0x50651234u;
+        std::memcpy(refbuf + 8u, &other_key, sizeof(other_key));
+        CHECK(vicord_picture_ready(refbuf) == 7u);
+        CHECK(g_override_orig.ready_calls == 1);
+        CHECK(g_override_orig.last_ready_reference == refbuf);
+        CHECK(vicord_picture_ready(nullptr) == 7u);
+        CHECK(g_override_orig.ready_calls == 2);
+
+        // Ready hook guarded key-read fallback via run_guarded when memory.read is absent.
+        host.memory.read = nullptr;
+        const int guard_before_ready = fake.run_guarded_calls;
+        std::memcpy(refbuf + 8u, &key42, sizeof(key42));
+        CHECK(vicord_picture_ready(refbuf) == 1u);
+        CHECK(fake.run_guarded_calls == guard_before_ready + 1);
+        host.memory.read = &f_mem_read;
+
+        // Size hook: our key -> width/height floats; other keys -> original.
+        float dimension[2] = {0.0f, 0.0f};
+        vicord_picture_size(dimension, key42);
+        CHECK(dimension[0] == 2.0f);
+        CHECK(dimension[1] == 2.0f);
+        CHECK(g_override_orig.size_calls == 0);
+        vicord_picture_size(dimension, 0x50651234u);
+        CHECK(dimension[0] == 9.0f);
+        CHECK(dimension[1] == 8.0f);
+        CHECK(g_override_orig.size_calls == 1);
+        CHECK(g_override_orig.last_size_key == 0x50651234u);
+
+        // >2048-side picture is registered for the feed but excluded from the gate hooks.
+        game_notify_set_image(43, 3000, 2, make_rgba(3000, 2));
+        CHECK(game_notify_push(kKindSms, "Big", "wide", 4000, std::string(), 43u));
+        game_notify_tick(false);
+        CHECK(fake.detour_installs.size() == 4);  // hooks installed once only
+        const uint64_t key43 = picture_key_for_name("vicord_av_43");
+        CHECK(feed_picture(game, fake, 1) == key43);
+        std::memcpy(refbuf + 8u, &key43, sizeof(key43));
+        CHECK(vicord_picture_ready(refbuf) == 7u);
+        CHECK(g_override_orig.ready_calls == 3);
+        vicord_picture_size(dimension, key43);
+        CHECK(dimension[0] == 9.0f);
+        CHECK(dimension[1] == 8.0f);
+        CHECK(g_override_orig.size_calls == 2);
+        const int lookups_before = game.store_lookup_calls;
+        const int asset_calls_before = g_override_orig.asset_calls;
+        void* big_result = vicord_asset_override(context, data, key43, place);
+        CHECK(big_result == reinterpret_cast<void*>(static_cast<uintptr_t>(0x7777ull)));
+        CHECK(game.store_lookup_calls == lookups_before);
+        CHECK(g_override_orig.asset_calls == asset_calls_before + 1);
+
+        // Stock wallpaper keys are excluded even if a table entry exists for them.
+        testing::publish_picture_for_tests(kStockWallpaperKey, 0x1234u, 64u, 64u);
+        testing::publish_picture_for_tests(kStockBlurredWallpaperKey, 0x5678u, 64u, 64u);
+        uint64_t wallpaper = kStockWallpaperKey;
+        std::memcpy(refbuf + 8u, &wallpaper, sizeof(wallpaper));
+        const int ready_before_wp = g_override_orig.ready_calls;
+        CHECK(vicord_picture_ready(refbuf) == 7u);
+        CHECK(g_override_orig.ready_calls == ready_before_wp + 1);
+        vicord_picture_size(dimension, kStockWallpaperKey);
+        CHECK(dimension[0] == 9.0f);
+        CHECK(dimension[1] == 8.0f);
+        void* wp_result = vicord_asset_override(context, data, kStockWallpaperKey, place);
+        CHECK(wp_result == reinterpret_cast<void*>(static_cast<uintptr_t>(0x7777ull)));
+        CHECK(game.store_lookup_calls == lookups_before);
+        uint64_t blurred = kStockBlurredWallpaperKey;
+        std::memcpy(refbuf + 8u, &blurred, sizeof(blurred));
+        CHECK(vicord_picture_ready(refbuf) == 7u);
+
+        // Shutdown disables CText + all three override handles and clears the table.
+        const size_t installs_before_shutdown = fake.detour_installs.size();
+        game_notify_shutdown();
+        CHECK(fake.detour_remove_calls == 0);
+        CHECK(fake.detour_disable_calls == 4);
+        CHECK(fake.detour_disabled_handles.size() == 4);
+        auto disabled = [&](uint64_t handle) {
+            return std::find(fake.detour_disabled_handles.begin(),
+                             fake.detour_disabled_handles.end(),
+                             handle) != fake.detour_disabled_handles.end();
+        };
+        CHECK(disabled(0x4242u));
+        CHECK(disabled(0x4243u));
+        CHECK(disabled(0x4244u));
+        CHECK(disabled(0x4245u));
+        CHECK(fake.detour_installs.size() == installs_before_shutdown);
+        std::memcpy(refbuf + 8u, &key42, sizeof(key42));
+        CHECK(vicord_picture_ready(refbuf) == 7u);  // table cleared -> original
+        float dim_after[2] = {0.0f, 0.0f};
+        vicord_picture_size(dim_after, key42);
+        CHECK(dim_after[0] == 9.0f);
+        CHECK(dim_after[1] == 8.0f);
+
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- Override hook install failure -> fallback to stock picture, one warning -------
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        const uint64_t image_base = reinterpret_cast<uintptr_t>(game.image);
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 2000000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        CHECK(fake.detour_installs.size() == 1);
+        fake.fail_detour_target = image_base + kRvaPictureReady;
+
+        game_notify_set_image(50, 2, 2, make_rgba(2, 2));
+        CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000, std::string(), 50u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == kDefaultPictureKey);
+        CHECK(g_create_tex.calls == 0);
+        CHECK(game.key_exists_calls == 0);
+        CHECK(fake.warnings == 1);
+        CHECK(fake.logs.find("picture override hooks unavailable") != std::string::npos);
+        CHECK(fake.detour_installs.size() == 3);  // CText + asset + failed ready attempt
+        CHECK(fake.detour_installs[1].desc.target == image_base + kRvaAssetOverride);
+        CHECK(fake.detour_installs[1].result == PENGVIN_HOOK_OK);
+        CHECK(fake.detour_installs[2].desc.target == image_base + kRvaPictureReady);
+        CHECK(fake.detour_installs[2].result == PENGVIN_HOOK_TAKEN);
+        CHECK(fake.detour_disable_calls == 1);  // partial asset link disabled again
+        CHECK(fake.detour_disabled_handles.size() == 1);
+        CHECK(fake.detour_disabled_handles[0] == 0x4243u);
+
+        game_notify_set_image(51, 2, 2, make_rgba(2, 2));
+        CHECK(game_notify_push(kKindSms, "Sam", "hello2", 4000, std::string(), 51u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 2);
+        CHECK(feed_picture(game, fake, 1) == kDefaultPictureKey);
+        CHECK(fake.detour_installs.size() == 3);
+        CHECK(fake.warnings == 1);
+
+        const size_t disables_before_shutdown = fake.detour_disabled_handles.size();
+        game_notify_shutdown();
+        CHECK(game.list_count() == 0);
+        CHECK(fake.detour_disabled_handles.size() == disables_before_shutdown + 1);
+        CHECK(fake.detour_disabled_handles.back() == 0x4242u);
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+
+    // --- Missing detours.install when pictures are first needed -> fallback -----------
+    {
+        reset_global();
+        reset_text_pool_for_tests();
+        FakeHost fake;
+        FakeGame game;
+        CHECK(game.setup(fake));
+        if (!game.ok()) return;
+        pengvin_host_api_t host = make_host(fake);
+        host.title_base = reinterpret_cast<uintptr_t>(game.image);
+        host.title_image_size = static_cast<uint32_t>(game.image_size);
+        g_fake_host = &fake;
+        g_now = 2100000;
+        CHECK(game_notify_init(&host));
+        set_clock_for_tests(&fake_clock);
+        game_notify_tick(false);
+        CHECK(game_notify_available());
+        host.detours.install = nullptr;
+
+        game_notify_set_image(60, 2, 2, make_rgba(2, 2));
+        CHECK(game_notify_push(kKindSms, "Alex", "hello", 4000, std::string(), 60u));
+        game_notify_tick(false);
+        CHECK(game.list_count() == 1);
+        CHECK(feed_picture(game, fake, 0) == kDefaultPictureKey);
+        CHECK(g_create_tex.calls == 0);
+        CHECK(fake.warnings == 1);
+        CHECK(fake.logs.find("picture override hooks unavailable") != std::string::npos);
+        CHECK(fake.logs.find("detour chains") != std::string::npos);
+        CHECK(fake.detour_installs.size() == 1);
+        game_notify_shutdown();
+        CHECK(fake.detour_disable_calls == 1);  // CText detour only
+        g_fake_host = nullptr;
+        set_clock_for_tests(nullptr);
+        game.destroy();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3053,6 +3511,7 @@ int main() {
     test_avatar_picture_registration();
     test_avatar_picture_fallbacks_and_lru();
     test_avatar_publish_grace_and_diagnostics();
+    test_picture_override_hooks();
 
     std::printf("game_notify_tests: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
