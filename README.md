@@ -89,10 +89,12 @@ Open the **Vicord** tile on the phone home screen. The screen shows the Discord-
   under it with their avatars.
 - **Chat** — top bar with Back and Call buttons, grouped message rows (avatar, author, time,
   bold/italic/underline/strikethrough/code, links with long URLs wrapping across lines, highlighted
-  @mentions, reply reference, file/video placeholders), inline rounded **photo and animated GIF**
-  thumbnails (from image attachments and Discord GIF embeds), typing indicator, unread divider,
-  pill chat bar (`+`, input, keyboard, emoji, send), and the **call bar** while a call/voice
-  channel is active.
+  @mentions, reply preview with author + snippet, Forwarded label/origin, file/video placeholders),
+  reaction chips with counts and own-reaction highlight (Unicode and server custom emojis),
+  inline rounded **photo and animated GIF** thumbnails (from image attachments and Discord GIF
+  embeds), server custom emoji images in text/drafts, message action sheet (React/Reply/Forward),
+  reply banner, forward destination picker, typing indicator, unread divider, pill chat bar
+  (`+`, input, keyboard, emoji, send), and the **call bar** while a call/voice channel is active.
 - **Profile/settings** (from the You Bar) — your account name/avatar, connection state, and
   Reconnect / Sign in again / Sign out / Back.
 
@@ -133,9 +135,25 @@ a controller, or the real keyboard:
   closes and sends in one press). With an empty draft, Y starts a DM/group call (same as the Call
   button in the top bar) and does nothing in a server text channel. **UP** from the composer
   enters the message list; UP scrolls older messages and, once at the top, UP again moves to the
-  top bar (Call/Back); UP from there enters the call bar. Discord mention tags in messages
-  (`<@id>`, `<@!id>`, roles, channels) are shown as readable `@Name` / `@Role` / `#channel` and
-  highlighted as mentions.
+  top bar (Call/Back); UP from there enters the call bar. Inside the message list, **LEFT/RIGHT**
+  selects a message (highlighted), **ACCEPT** opens its action sheet:
+  - **Add reaction** opens the emoji picker in reaction mode; pick any Unicode emoji or switch to
+    the server's **Server** custom-emoji tab with **X** and press ACCEPT to add/remove your
+    reaction. Existing reactions show under each message with counts and a blurple highlight
+    when you reacted; live changes from other people update automatically.
+  - **Reply** shows a reply banner above the composer ("Replying to …"); type and send with
+    Enter/Y, or press **BACK** to cancel. Replies send a real Discord reply mentioning the author
+    and received replies show author + text snippet.
+  - **Forward** opens a destination picker with your DMs/group DMs and the current server's text
+    channels; UP/DOWN chooses, ACCEPT forwards through Discord ("Forwarded" flashes), BACK
+    cancels. Forwarded messages show a "Forwarded" label/origin with the original content/media.
+  In the emoji picker, **X** switches between the Unicode **Emoji** tab and the **Server** tab
+  listing the current server's usable custom emojis (inserted as `<:name:id>`/`<a:name:id>` in
+  messages or used as reactions in reaction mode). Server custom emojis in message text,
+  reactions and the picker are shown as their real Discord images (animated custom emojis show
+  their first frame; unknown/deleted ones fall back to `:name:`). Discord mention tags in
+  messages (`<@id>`, `<@!id>`, roles, channels) are shown as readable `@Name` / `@Role` /
+  `#channel` and highlighted as mentions.
 - **Guild**: channels are focusable (categories are skipped); ACCEPT opens a `#` text channel or
   joins a voice channel; BACK returns to Messages.
 - **Call bar** (while ringing out, connecting, connected, or in a server voice channel): focus it
@@ -263,10 +281,13 @@ In **Pause → Settings → PengVIn → Mods → Vicord**:
 ## Limits (v1 out of scope)
 
 - No video calls, screen sharing/Go Live, camera, voice messages, soundboard.
-- No stickers, reactions, threads, forums, polls, apps/slash commands, non-image file uploads,
-  video attachments, link embeds/previews, message editing/deleting, search or an in-app GIF
-  search picker (photos and GIFs are sent as files through the `+` PC picker page; receiving and
-  showing GIF attachments and Discord GIF embeds works).
+- No stickers, threads, forums, polls, apps/slash commands, non-image file uploads, video
+  attachments, link embeds/previews, message editing/deleting, search or an in-app GIF search
+  picker (photos and GIFs are sent as files through the `+` PC picker page; receiving and showing
+  GIF attachments and Discord GIF embeds works). Reactions (Unicode + server custom emojis),
+  replies and single-destination forwarding are supported; reaction user lists, reply mention
+  ping toggles, multi-destination forwarding UI and animated playback of animated custom emojis
+  (first frame shown) are not included.
 - No server administration, joining/leaving servers, friend-request management, profile editing,
   Rich Presence/status editing, Nitro features, custom themes or light mode (Onyx dark only).
 - No notification/mute settings UI, per-server overrides or quiet hours; no push-to-talk and no

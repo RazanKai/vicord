@@ -75,6 +75,7 @@ void apply_fixture_images(Ui& ui) {
     ui.apply_image(204, 64, 64, make_gradient_image(64, 64, rgb(235, 69, 158), rgb(120, 60, 200), 1));
     // Synthetic chat photo + 3-frame animated GIF (stand-ins for helper image/animation frames).
     ui.apply_image(701, 240, 180, make_gradient_image(240, 180, rgb(240, 130, 60), rgb(60, 140, 220), 1));
+    ui.apply_image(703, 48, 48, make_gradient_image(48, 48, rgb(240, 180, 40), rgb(240, 90, 60), 0));
     {
         const int w = 160, h = 120, fc = 3;
         std::vector<uint16_t> durations = {350, 350, 350};
@@ -196,6 +197,20 @@ std::string call_dm_json(int64_t now_ms, bool muted) {
                   static_cast<long long>(now_ms - 252000), muted ? "true" : "false");
     return buf;
 }
+
+const char* kChannelSocial = R"({"t":"channel","kind":"text","id":"ch1","title":"general","subtitle":"Vice City","icon":0,"color":0,
+  "voice_members":[],"can_call":false,"has_more":false,"unread":0,"typing":[],
+  "emojis":[{"id":"9001","name":"party","animated":false,"image":703},{"id":"9002","name":"wave","animated":false,"image":703}],
+  "messages":[
+    {"id":"s1","author":"Alex","author_id":"u1","avatar":201,"color":5797106,"time":"Today at 4:02 PM","text":"server is up, hop in **Lobby** <:party:9001> 🎧","own":false,"system":false,"mentions":[],"reply":"","attachment":"","edited":false,
+     "custom_emojis":[{"id":"9001","name":"party","animated":false,"image":703}],
+     "reactions":[{"emoji":{"name":"👍"},"count":2,"me":true,"me_burst":false,"image":0,"animated":false},{"emoji":{"id":"9001","name":"party"},"count":1,"me":false,"me_burst":false,"image":703,"animated":false}]},
+    {"id":"s2","author":"Maya","author_id":"u3","avatar":0,"color":15774258,"time":"Today at 4:03 PM","text":"omw!","own":false,"system":false,"mentions":[],"reply":"Alex","reply_id":"s1","reply_text":"server is up, hop in Lobby","attachment":"","edited":false,
+     "reactions":[{"emoji":{"name":"🔥"},"count":1,"me":false,"me_burst":false,"image":0,"animated":false}]},
+    {"id":"s3","author":"Nazar","author_id":"1001","avatar":0,"color":5797106,"time":"Today at 4:04 PM","text":"joining now <:wave:9002>","own":true,"system":false,"mentions":[],"reply":"","attachment":"","edited":true,
+     "forwarded":true,"forwarded_from":"#lobby",
+     "custom_emojis":[{"id":"9002","name":"wave","animated":false,"image":703}]}
+  ]})";
 
 const char* kCallIncomingGroup = R"({"t":"call","state":"ringing_in","kind":"group","id":"c3","title":"Design Squad","subtitle":"3 people","guild":"","channel":"","participants":["Alex","Sam","Jo"],"avatar":204,"started_at":0,"muted":false,"privacy_code":""})";
 
@@ -386,6 +401,88 @@ int main(int argc, char** argv) {
         ui->on_press(PRESS_ACCEPT, false, now);  // open Alex
         send_event(*ui, kChannelMedia);
         save(*ui, "15_chat_media");
+    }
+
+    // 16 Chat with reactions, reply preview, forwarded message and server custom emojis
+    {
+        auto ui = make_ui();
+        send_event(*ui, status_online().c_str());
+        send_event(*ui, kDmsHome);
+        ui->on_press(PRESS_UP, false, now);      // pane -> rail
+        ui->on_press(PRESS_DOWN, false, now);    // g1
+        ui->on_press(PRESS_ACCEPT, false, now);  // open guild
+        send_event(*ui, kGuild);
+        ui->on_press(PRESS_ACCEPT, false, now);  // general channel
+        send_event(*ui, kChannelSocial);
+        save(*ui, "16_chat_reactions_custom");
+    }
+    // 17 Message action sheet over the chat
+    {
+        auto ui = make_ui();
+        send_event(*ui, status_online().c_str());
+        send_event(*ui, kDmsHome);
+        ui->on_press(PRESS_UP, false, now);
+        ui->on_press(PRESS_DOWN, false, now);
+        ui->on_press(PRESS_ACCEPT, false, now);
+        send_event(*ui, kGuild);
+        ui->on_press(PRESS_ACCEPT, false, now);
+        send_event(*ui, kChannelSocial);
+        ui->on_press(PRESS_UP, false, now);   // composer -> messages
+        ui->on_press(PRESS_RIGHT, false, now);  // select newest
+        ui->on_press(PRESS_ACCEPT, false, now); // action sheet
+        save(*ui, "17_message_actions");
+    }
+    // 18 Reply banner above the composer
+    {
+        auto ui = make_ui();
+        send_event(*ui, status_online().c_str());
+        send_event(*ui, kDmsHome);
+        ui->on_press(PRESS_UP, false, now);
+        ui->on_press(PRESS_DOWN, false, now);
+        ui->on_press(PRESS_ACCEPT, false, now);
+        send_event(*ui, kGuild);
+        ui->on_press(PRESS_ACCEPT, false, now);
+        send_event(*ui, kChannelSocial);
+        ui->on_press(PRESS_UP, false, now);
+        ui->on_press(PRESS_RIGHT, false, now);
+        ui->on_press(PRESS_ACCEPT, false, now);
+        ui->on_press(PRESS_RIGHT, false, now);   // Reply
+        ui->on_press(PRESS_ACCEPT, false, now);
+        save(*ui, "18_reply_banner");
+    }
+    // 19 Forward destination picker
+    {
+        auto ui = make_ui();
+        send_event(*ui, status_online().c_str());
+        send_event(*ui, kDmsHome);
+        ui->on_press(PRESS_UP, false, now);
+        ui->on_press(PRESS_DOWN, false, now);
+        ui->on_press(PRESS_ACCEPT, false, now);
+        send_event(*ui, kGuild);
+        ui->on_press(PRESS_ACCEPT, false, now);
+        send_event(*ui, kChannelSocial);
+        ui->on_press(PRESS_UP, false, now);
+        ui->on_press(PRESS_RIGHT, false, now);
+        ui->on_press(PRESS_ACCEPT, false, now);
+        ui->on_press(PRESS_RIGHT, false, now);
+        ui->on_press(PRESS_RIGHT, false, now);   // Forward
+        ui->on_press(PRESS_ACCEPT, false, now);
+        save(*ui, "19_forward_picker");
+    }
+    // 20 Emoji picker on the Server tab (custom server emojis)
+    {
+        auto ui = make_ui();
+        send_event(*ui, status_online().c_str());
+        send_event(*ui, kDmsHome);
+        ui->on_press(PRESS_UP, false, now);
+        ui->on_press(PRESS_DOWN, false, now);
+        ui->on_press(PRESS_ACCEPT, false, now);
+        send_event(*ui, kGuild);
+        ui->on_press(PRESS_ACCEPT, false, now);
+        send_event(*ui, kChannelSocial);
+        ui->on_press(PRESS_FIRST, false, now);  // picker Insert
+        ui->on_press(PRESS_FIRST, false, now);  // Server tab
+        save(*ui, "20_picker_server_emojis");
     }
 
     // App icon (256x256) -> out_dir/icon.png and mod_dir/icon.png

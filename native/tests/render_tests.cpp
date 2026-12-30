@@ -715,6 +715,61 @@ static void test_media_render(const std::string& mod_dir) {
     }
 }
 
+// AC28-AC30: custom emoji image in chat + reaction pill, action sheet, reply banner and the
+// picker's Server tab render.
+static void test_reactions_reply_forward_custom_render(const std::string& mod_dir) {
+    Rig h;
+    CHECK(h.init(mod_dir));
+    setup_online(h);
+    h.press(PRESS_DOWN);
+    h.press(PRESS_ACCEPT);
+    h.ev(R"({"t":"channel","kind":"dm","id":"c1","title":"Alex","subtitle":"online","icon":0,"color":0,
+      "voice_members":[],"can_call":true,"has_more":false,"unread":0,"typing":[],
+      "emojis":[{"id":"9001","name":"party","animated":false,"image":701}],
+      "messages":[
+        {"id":"m1","author":"Alex","author_id":"u1","avatar":0,"color":0,"time":"Today at 2:12 PM",
+         "text":"hi <:party:9001>","own":false,"system":false,"mentions":[],"reply":"",
+         "attachment":"","edited":false,
+         "custom_emojis":[{"id":"9001","name":"party","animated":false,"image":701}],
+         "reactions":[{"emoji":{"id":"9001","name":"party"},"count":1,"me":true,"me_burst":false,
+                       "image":701,"animated":false}]}
+      ]})");
+    h.ui->apply_image(701, 4, 4, solid_image(4, 4, 150, 60, 220));
+    h.render(T0 + 1000);
+    auto purple = [](Px p) { return near(p, 150, 60, 220, 40); };
+    // Chat body custom emoji (top line) and the reaction pill below it both use image 701.
+    CHECK(count_if(*h.ui, Rect{88, 850, 170, 884}, purple) > 40);
+    CHECK(count_if(*h.ui, Rect{70, 884, 190, 912}, purple) > 25);
+
+    // Message action sheet overlay.
+    h.snapshot();
+    h.press(PRESS_UP);     // composer -> messages
+    h.press(PRESS_RIGHT);  // select message
+    h.press(PRESS_ACCEPT); // action sheet
+    h.render(T0 + 1100);
+    CHECK(h.diff_with_snapshot() > 150);
+
+    // Reply action -> cancellable reply banner above composer.
+    h.snapshot();
+    h.press(PRESS_RIGHT);  // Reply
+    h.press(PRESS_ACCEPT);
+    h.render(T0 + 1200);
+    CHECK(h.diff_with_snapshot() > 100);
+    CHECK(count_if(*h.ui, Rect{12, 882, 500, 918}, [](Px p) { return p.r + p.g + p.b > 90; }) > 200);
+
+    // Picker Server tab shows the server custom emoji image.
+    h.snapshot();
+    h.ui->apply_image(701, 4, 4, solid_image(4, 4, 150, 60, 220));
+    h.press(PRESS_BACK);   // cancel reply
+    h.press(PRESS_DOWN);   // messages -> composer
+    h.press(PRESS_FIRST);  // picker Insert (Unicode tab)
+    h.press(PRESS_FIRST);  // X -> Server tab
+    h.render(T0 + 1300);
+    CHECK(h.diff_with_snapshot() > 100);
+    // Picker overlay top = 600, server grid starts 674; first cell image (19..59, 682..722).
+    CHECK(near(pixel(*h.ui, 39, 702), 150, 60, 220, 40));
+}
+
 int main(int argc, char** argv) {
     std::string mod_dir = argc > 1 ? argv[1] : ".";
     test_assets_and_png(mod_dir);
@@ -725,6 +780,7 @@ int main(int argc, char** argv) {
     test_flash_and_misc_render(mod_dir);
     test_extra_events_render(mod_dir);
     test_media_render(mod_dir);
+    test_reactions_reply_forward_custom_render(mod_dir);
     if (g_failed) {
         std::fprintf(stderr, "render_tests: %d/%d checks failed\n", g_failed, g_checks);
         return 1;

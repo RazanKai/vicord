@@ -42,6 +42,13 @@ const IMG_OWLS: u32 = 8;
 const IMG_GROUP: u32 = 9;
 const IMG_PHOTO: u32 = 10;
 const IMG_GIF: u32 = 11;
+// Lazy server custom emoji image ids, served only on `image_need` (never at startup).
+const IMG_EMOJI_NEON_PARTY: u32 = 12;
+const IMG_EMOJI_NEON_WAVE: u32 = 13;
+const IMG_EMOJI_OWLS_HOOT: u32 = 14;
+const EMOJI_NEON_PARTY_ID: &str = "900000000000000001";
+const EMOJI_NEON_WAVE_ID: &str = "900000000000000002";
+const EMOJI_OWLS_HOOT_ID: &str = "900000000000000003";
 const PHOTO_W: u16 = 240;
 const PHOTO_H: u16 = 160;
 const GIF_W: u16 = 120;
@@ -81,6 +88,201 @@ fn user_by_name(name: &str) -> DemoUser {
 		.unwrap_or_else(|| USERS[0].clone())
 }
 
+#[derive(Clone, Copy)]
+struct DemoEmoji {
+	id: &'static str,
+	name: &'static str,
+	animated: bool,
+	image: u32,
+}
+
+const NEON_EMOJIS: &[DemoEmoji] = &[
+	DemoEmoji {
+		id: EMOJI_NEON_PARTY_ID,
+		name: "neon_party",
+		animated: true,
+		image: IMG_EMOJI_NEON_PARTY,
+	},
+	DemoEmoji {
+		id: EMOJI_NEON_WAVE_ID,
+		name: "neon_wave",
+		animated: false,
+		image: IMG_EMOJI_NEON_WAVE,
+	},
+];
+
+const OWLS_EMOJIS: &[DemoEmoji] = &[DemoEmoji {
+	id: EMOJI_OWLS_HOOT_ID,
+	name: "owl_hoot",
+	animated: false,
+	image: IMG_EMOJI_OWLS_HOOT,
+}];
+
+fn demo_guild_emojis(guild_id: &str) -> &'static [DemoEmoji] {
+	match guild_id {
+		GUILD_NEON => NEON_EMOJIS,
+		GUILD_OWLS => OWLS_EMOJIS,
+		_ => &[],
+	}
+}
+
+fn demo_find_emoji(id: &str) -> Option<&'static DemoEmoji> {
+	NEON_EMOJIS
+		.iter()
+		.chain(OWLS_EMOJIS.iter())
+		.find(|emoji| emoji.id == id)
+}
+
+fn demo_emoji_json(emoji: &DemoEmoji) -> Value {
+	json!({
+		"id": emoji.id,
+		"name": emoji.name,
+		"animated": emoji.animated,
+		"image": emoji.image,
+	})
+}
+
+fn demo_guild_emoji_list(guild_id: &str) -> Vec<Value> {
+	demo_guild_emojis(guild_id)
+		.iter()
+		.map(demo_emoji_json)
+		.collect()
+}
+
+fn demo_custom_emojis(text: &str) -> Vec<Value> {
+	let mut seen: Vec<String> = Vec::new();
+	let mut out = Vec::new();
+	for tag in crate::viewmodel::parse_custom_emoji_tags(text) {
+		let id = tag.id.to_string();
+		if seen.contains(&id) {
+			continue;
+		}
+		seen.push(id.clone());
+		let catalog = demo_find_emoji(&id);
+		let animated = tag.animated || catalog.is_some_and(|emoji| emoji.animated);
+		let image = catalog.map(|emoji| emoji.image).unwrap_or(0);
+		out.push(json!({
+			"id": id,
+			"name": tag.name,
+			"animated": animated,
+			"image": image,
+		}));
+	}
+	out
+}
+
+fn demo_preview_text(text: &str, max: usize) -> String {
+	let stripped = strip_custom_emoji(text);
+	let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+	crate::viewmodel::truncate_chars(&collapsed, max)
+}
+
+fn parse_demo_id(value: &Value) -> Option<u64> {
+	match value {
+		Value::String(text) => text.trim().parse::<u64>().ok().filter(|id| *id != 0),
+		Value::Number(number) => number.as_u64().filter(|id| *id != 0),
+		_ => None,
+	}
+}
+
+#[derive(Clone)]
+struct DemoReaction {
+	emoji_id: Option<String>,
+	emoji_name: Option<String>,
+	count: u32,
+	me: bool,
+	me_burst: bool,
+	image: u32,
+	animated: bool,
+}
+
+impl DemoReaction {
+	fn json(&self) -> Value {
+		json!({
+			"emoji": {
+				"id": self.emoji_id.as_deref(),
+				"name": self.emoji_name.as_deref(),
+			},
+			"count": self.count,
+			"me": self.me,
+			"me_burst": self.me_burst,
+			"image": self.image,
+			"animated": self.animated,
+		})
+	}
+}
+
+fn unicode_reaction(name: &str, count: u32, me: bool) -> DemoReaction {
+	DemoReaction {
+		emoji_id: None,
+		emoji_name: Some(name.to_owned()),
+		count,
+		me,
+		me_burst: false,
+		image: 0,
+		animated: false,
+	}
+}
+
+fn custom_demo_reaction(emoji: &DemoEmoji, count: u32, me: bool) -> DemoReaction {
+	DemoReaction {
+		emoji_id: Some(emoji.id.to_owned()),
+		emoji_name: Some(emoji.name.to_owned()),
+		count,
+		me,
+		me_burst: false,
+		image: emoji.image,
+		animated: emoji.animated,
+	}
+}
+
+fn toggle_demo_reaction(
+	message: &mut DemoMessage,
+	emoji_id: Option<&str>,
+	name: &str,
+	add: bool,
+	catalog: Option<&DemoEmoji>,
+) {
+	let matches = |reaction: &DemoReaction| match emoji_id {
+		Some(id) => reaction.emoji_id.as_deref() == Some(id),
+		None => reaction.emoji_id.is_none() && reaction.emoji_name.as_deref() == Some(name),
+	};
+	if let Some(index) = message.reactions.iter().position(matches) {
+		let remove = {
+			let reaction = &mut message.reactions[index];
+			if add {
+				if !reaction.me {
+					reaction.count = reaction.count.saturating_add(1);
+					reaction.me = true;
+				}
+				if reaction.emoji_name.is_none() {
+					reaction.emoji_name = Some(name.to_owned());
+				}
+			} else if reaction.me {
+				reaction.count = reaction.count.saturating_sub(1);
+				reaction.me = false;
+			}
+			reaction.count == 0
+		};
+		if remove {
+			message.reactions.remove(index);
+		}
+	} else if add {
+		let (image, animated) = catalog
+			.map(|emoji| (emoji.image, emoji.animated))
+			.unwrap_or((0, false));
+		message.reactions.push(DemoReaction {
+			emoji_id: emoji_id.map(str::to_owned),
+			emoji_name: Some(name.to_owned()),
+			count: 1,
+			me: true,
+			me_burst: false,
+			image,
+			animated,
+		});
+	}
+}
+
 #[derive(Clone)]
 struct DemoMessage {
 	id: u64,
@@ -96,6 +298,13 @@ struct DemoMessage {
 	attachment: String,
 	media: Vec<Value>,
 	edited: bool,
+	reactions: Vec<DemoReaction>,
+	reply_id: Option<String>,
+	reply_text: String,
+	reply_deleted: bool,
+	forwarded: bool,
+	forwarded_from: String,
+	custom_emojis: Vec<Value>,
 }
 
 impl DemoMessage {
@@ -112,9 +321,16 @@ impl DemoMessage {
 			"system": self.system,
 			"mentions": self.mentions,
 			"reply": self.reply,
+			"reply_id": self.reply_id,
+			"reply_text": self.reply_text,
+			"reply_deleted": self.reply_deleted,
 			"attachment": self.attachment,
 			"media": self.media,
 			"edited": self.edited,
+			"reactions": self.reactions.iter().map(DemoReaction::json).collect::<Vec<_>>(),
+			"forwarded": self.forwarded,
+			"forwarded_from": self.forwarded_from,
+			"custom_emojis": self.custom_emojis,
 		})
 	}
 }
@@ -230,6 +446,7 @@ pub struct Demo {
 	view: View,
 	images: Vec<(u32, u16, u16, Vec<u8>)>,
 	animations: Vec<(u32, u16, u16, Vec<u16>, Vec<u8>)>,
+	emoji_images: Vec<(u32, u16, u16, Vec<u8>)>,
 	next_message: u64,
 	started: Instant,
 	timed_dm: bool,
@@ -280,6 +497,13 @@ fn message(
 		attachment: attachment.to_owned(),
 		media: Vec::new(),
 		edited: false,
+		reactions: Vec::new(),
+		reply_id: None,
+		reply_text: String::new(),
+		reply_deleted: false,
+		forwarded: false,
+		forwarded_from: String::new(),
+		custom_emojis: demo_custom_emojis(text),
 	}
 }
 
@@ -300,7 +524,7 @@ fn seed_messages(base: u64, peer: &str) -> Vec<DemoMessage> {
 		"width": GIF_W,
 		"height": GIF_H,
 	}));
-	vec![
+	let mut messages = vec![
 		message(base + 1, peer, 46, "hey! are you free tonight? 🎮", false, vec![], "", ""),
 		message(base + 2, OWN_NAME, 45, "yeah, after 8", true, vec![], "", ""),
 		message(base + 3, peer, 42, "**perfect** — I'll set up the lobby", false, vec![], "", ""),
@@ -321,7 +545,56 @@ fn seed_messages(base: u64, peer: &str) -> Vec<DemoMessage> {
 		gif,
 		message(base + 10, peer, 24, "", false, vec![], "", "[video]"),
 		message(base + 11, peer, 22, "", false, vec![], "", "[file]"),
-	]
+	];
+	// Revision 18 fixtures: Unicode + custom reactions, reply preview, forwarded origin,
+	// and custom emoji tags with lazy image metadata.
+	if let Some(first) = messages.get_mut(0) {
+		first.reactions = vec![
+			unicode_reaction("👍", 2, true),
+			unicode_reaction("🔥", 1, false),
+		];
+	}
+	if let Some(third) = messages.get_mut(2) {
+		third.reactions = vec![
+			custom_demo_reaction(&NEON_EMOJIS[0], 3, false),
+			unicode_reaction("😂", 1, true),
+		];
+	}
+	if let Some(reply) = messages.get_mut(5) {
+		reply.reply_id = Some((base + 5).to_string());
+		reply.reply_text = demo_preview_text(
+			"try `/join` in the console, then `ready`",
+			crate::viewmodel::REPLY_PREVIEW_MAX_CHARS,
+		);
+		reply.reply_deleted = false;
+	}
+	let custom_text = format!(
+		"server emoji test <:neon_wave:{EMOJI_NEON_WAVE_ID}> and <a:neon_party:{EMOJI_NEON_PARTY_ID}>"
+	);
+	messages.push(message(
+		base + 12,
+		peer,
+		20,
+		&custom_text,
+		false,
+		vec![],
+		"",
+		"",
+	));
+	let mut forwarded = message(
+		base + 13,
+		peer,
+		18,
+		"Forwarded: race night starts at 9 🏁",
+		false,
+		vec![],
+		"",
+		"",
+	);
+	forwarded.forwarded = true;
+	forwarded.forwarded_from = "#announcements".into();
+	messages.push(forwarded);
+	messages
 }
 
 fn seed_older(base: u64, peer: &str) -> Vec<DemoMessage> {
@@ -412,6 +685,41 @@ fn demo_animation() -> (u32, u16, u16, Vec<u16>, Vec<u8>) {
 		vec![GIF_DELAY_MS; GIF_FRAME_COLORS.len()],
 		frames_rgba,
 	)
+}
+
+/// Deterministic 48x48 static frames for the demo custom emojis (also the first frame for the
+/// animated demo emoji). They are served lazily on `image_need`, never in the startup burst.
+fn demo_emoji_frames() -> Vec<(u32, u16, u16, Vec<u8>)> {
+	let palette = [
+		(IMG_EMOJI_NEON_PARTY, [0xf2, 0x3f, 0x43]),
+		(IMG_EMOJI_NEON_WAVE, [0x58, 0x65, 0xf2]),
+		(IMG_EMOJI_OWLS_HOOT, [0x14, 0xb8, 0xa6]),
+	];
+	palette
+		.into_iter()
+		.map(|(id, color)| {
+			let size = 48u32;
+			let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+			for y in 0..size {
+				for x in 0..size {
+					let dx = x as i32 - 24;
+					let dy = y as i32 - 24;
+					if dx * dx + dy * dy <= 22 * 22 {
+						let shade = 180 + ((x + y) % 48) as u8 * 75 / 48;
+						rgba.extend_from_slice(&[
+							(color[0] as u16 * shade as u16 / 255) as u8,
+							(color[1] as u16 * shade as u16 / 255) as u8,
+							(color[2] as u16 * shade as u16 / 255) as u8,
+							255,
+						]);
+					} else {
+						rgba.extend_from_slice(&[0, 0, 0, 0]);
+					}
+				}
+			}
+			(id, size as u16, size as u16, rgba)
+		})
+		.collect()
 }
 
 impl Demo {
@@ -535,6 +843,7 @@ impl Demo {
 			view: View::Dms,
 			images,
 			animations: vec![demo_animation()],
+			emoji_images: demo_emoji_frames(),
 			next_message: snowflake(now_ms, 1),
 			started: now,
 			timed_dm: false,
@@ -804,6 +1113,7 @@ impl Demo {
 			"typing": [],
 			"has_more": !dm.older_loaded && !dm.older.is_empty(),
 			"unread": dm.unread,
+			"emojis": [],
 		});
 		if let Some(call) = self.channel_call_json(dm.id) {
 			value["call"] = call;
@@ -821,6 +1131,11 @@ impl Demo {
 		} else {
 			Vec::new()
 		};
+		let emojis = if matches!(channel.kind, "text" | "voice") {
+			demo_guild_emoji_list(guild.id)
+		} else {
+			Vec::new()
+		};
 		let mut value = json!({
 			"t": "channel",
 			"kind": if channel.kind == "voice" { "voice" } else { "text" },
@@ -835,6 +1150,7 @@ impl Demo {
 			"typing": typing,
 			"has_more": channel.has_older,
 			"unread": channel.unread,
+			"emojis": emojis,
 		});
 		if let Some(call) = self.channel_call_json(channel.id) {
 			value["call"] = call;
@@ -938,6 +1254,8 @@ impl Demo {
 				self.emit_unread();
 			}
 			"send" => self.handle_send(&value),
+			"react" => self.handle_react(&value),
+			"forward" => self.handle_forward(&value),
 			"mark_read" => {
 				if let Some(channel) = value["channel"].as_str() {
 					self.mark_channel_read(channel);
@@ -1025,6 +1343,10 @@ impl Demo {
 				{
 					self.output
 						.send_animation(*id, *width, *height, durations, frames_rgba);
+				} else if let Some((id, width, height, rgba)) =
+					self.emoji_images.iter().find(|(img, ..)| *img == id)
+				{
+					self.output.send_image(*id, *width, *height, rgba);
 				}
 			}
 			"demo_incoming" => {
@@ -1033,6 +1355,226 @@ impl Demo {
 			}
 			other => self.emit_error(&format!("Unknown command: {other}")),
 		}
+	}
+
+	fn channel_exists(&self, channel: &str) -> bool {
+		self.dms.iter().any(|dm| dm.id == channel)
+			|| self
+				.guilds
+				.iter()
+				.any(|guild| guild.channels.iter().any(|c| c.id == channel))
+	}
+
+	fn find_message(&self, channel: &str, id: u64) -> Option<DemoMessage> {
+		if let Some(dm) = self.dms.iter().find(|dm| dm.id == channel) {
+			return dm.messages.iter().find(|message| message.id == id).cloned();
+		}
+		for guild in &self.guilds {
+			if let Some(found) = guild.channels.iter().find(|c| c.id == channel) {
+				return found.messages.iter().find(|message| message.id == id).cloned();
+			}
+		}
+		None
+	}
+
+	fn is_text_destination(&self, channel: &str) -> bool {
+		if self.dms.iter().any(|dm| dm.id == channel) {
+			return true;
+		}
+		self.guilds
+			.iter()
+			.any(|guild| guild.channels.iter().any(|c| c.id == channel && c.kind == "text"))
+	}
+
+	fn apply_demo_reaction(
+		&mut self,
+		channel: &str,
+		message_id: u64,
+		emoji_id: Option<&str>,
+		name: &str,
+		add: bool,
+		catalog: Option<&DemoEmoji>,
+	) -> Option<Value> {
+		if let Some(dm) = self.dms.iter_mut().find(|dm| dm.id == channel) {
+			let message = dm.messages.iter_mut().find(|m| m.id == message_id)?;
+			toggle_demo_reaction(message, emoji_id, name, add, catalog);
+			return Some(message.json());
+		}
+		for guild in &mut self.guilds {
+			if let Some(found) = guild.channels.iter_mut().find(|c| c.id == channel) {
+				let message = found.messages.iter_mut().find(|m| m.id == message_id)?;
+				toggle_demo_reaction(message, emoji_id, name, add, catalog);
+				return Some(message.json());
+			}
+		}
+		None
+	}
+
+	fn handle_react(&mut self, value: &Value) {
+		if !self.online {
+			self.emit_error("Not connected to Discord.");
+			return;
+		}
+		let channel = value["channel"].as_str().unwrap_or("");
+		if !self.channel_exists(channel) {
+			self.emit_error("That conversation is not available.");
+			return;
+		}
+		if !matches!(&self.view, View::Channel(id) if id == channel) {
+			self.emit_error("Open the conversation before reacting.");
+			return;
+		}
+		let Some(message_id) = parse_demo_id(&value["message"]) else {
+			self.emit_error("react needs a message id.");
+			return;
+		};
+		let Some(add) = value["add"].as_bool() else {
+			self.emit_error("react needs add: true or false.");
+			return;
+		};
+		let Some(target) = self.find_message(channel, message_id) else {
+			self.emit_error("That message is not available.");
+			return;
+		};
+		let raw_id = &value["emoji"]["id"];
+		let emoji_id = match raw_id {
+			Value::Null => None,
+			Value::String(text) if text.trim().is_empty() => None,
+			Value::String(text) => {
+				let id = text.trim();
+				if id.parse::<u64>().ok().filter(|id| *id != 0).is_none() {
+					self.emit_error("Could not update reaction.");
+					return;
+				}
+				Some(id.to_owned())
+			}
+			Value::Number(number) => match number.as_u64().filter(|id| *id != 0) {
+				Some(id) => Some(id.to_string()),
+				None => {
+					self.emit_error("Could not update reaction.");
+					return;
+				}
+			},
+			_ => {
+				self.emit_error("Could not update reaction.");
+				return;
+			}
+		};
+		let catalog = emoji_id.as_deref().and_then(demo_find_emoji);
+		let name_given = value["emoji"]["name"]
+			.as_str()
+			.map(str::trim)
+			.filter(|name| !name.is_empty())
+			.map(str::to_owned);
+		let name = match (&emoji_id, name_given) {
+			(Some(_), Some(name)) => name,
+			(Some(_), None) => match catalog {
+				Some(emoji) => emoji.name.to_owned(),
+				None => {
+					self.emit_error("Could not update reaction.");
+					return;
+				}
+			},
+			(None, Some(name)) => name,
+			(None, None) => {
+				self.emit_error("react needs an emoji.");
+				return;
+			}
+		};
+		if name.chars().any(char::is_control) || name.len() > 128 {
+			self.emit_error("Could not update reaction.");
+			return;
+		}
+		let existing = target.reactions.iter().any(|reaction| match emoji_id.as_deref() {
+			Some(id) => reaction.emoji_id.as_deref() == Some(id),
+			None => {
+				reaction.emoji_id.is_none()
+					&& reaction.emoji_name.as_deref() == Some(name.as_str())
+			}
+		});
+		if emoji_id.is_some() && catalog.is_none() && (add || !existing) {
+			self.emit_error("Could not update reaction.");
+			return;
+		}
+		match self.apply_demo_reaction(
+			channel,
+			message_id,
+			emoji_id.as_deref(),
+			&name,
+			add,
+			catalog,
+		) {
+			Some(updated) => {
+				self.output.send_json(&json!({
+					"t": "message",
+					"channel": channel,
+					"message": updated,
+				}));
+			}
+			None => self.emit_error("That message is not available."),
+		}
+	}
+
+	fn handle_forward(&mut self, value: &Value) {
+		if !self.online {
+			self.emit_error("Not connected to Discord.");
+			return;
+		}
+		let channel = value["channel"].as_str().unwrap_or("");
+		if !self.channel_exists(channel) {
+			self.emit_error("That conversation is not available.");
+			return;
+		}
+		if !matches!(&self.view, View::Channel(id) if id == channel) {
+			self.emit_error("Open the conversation before forwarding.");
+			return;
+		}
+		let Some(message_id) = parse_demo_id(&value["message"]) else {
+			self.emit_error("forward needs a message id.");
+			return;
+		};
+		if self.find_message(channel, message_id).is_none() {
+			self.emit_error("Could not forward that message.");
+			return;
+		}
+		let Some(raw_targets) = value["targets"].as_array() else {
+			self.emit_error("forward needs 1 to 5 destination channels.");
+			return;
+		};
+		let mut targets: Vec<String> = Vec::new();
+		for raw in raw_targets {
+			let id = match raw {
+				Value::String(text) if !text.trim().is_empty() => text.trim().to_owned(),
+				Value::Number(number) => number.as_u64().map(|id| id.to_string()).unwrap_or_default(),
+				_ => String::new(),
+			};
+			if id.parse::<u64>().ok().filter(|id| *id != 0).is_none() {
+				self.emit_error("forward needs 1 to 5 destination channels.");
+				return;
+			}
+			if !targets.contains(&id) {
+				targets.push(id);
+			}
+		}
+		if targets.is_empty() || targets.len() > 5 {
+			self.emit_error("forward needs 1 to 5 destination channels.");
+			return;
+		}
+		for target in &targets {
+			if !self.is_text_destination(target) {
+				self.emit_error("That destination is not available.");
+				return;
+			}
+		}
+		if let Some(note) = value.get("note")
+			&& let Some(text) = note.as_str()
+			&& text.chars().count() > 2000
+		{
+			self.emit_error("Could not forward that message.");
+			return;
+		}
+		self.output
+			.send_json(&json!({"t": "toast", "text": "Forwarded", "duration_ms": 1600}));
 	}
 
 	fn handle_send(&mut self, value: &Value) {
@@ -1051,26 +1593,62 @@ impl Demo {
 			self.emit_error("Message is empty.");
 			return;
 		}
+		let reply_target_id = match value.get("reply_to") {
+			None | Some(Value::Null) => None,
+			Some(Value::String(raw)) if raw.trim().is_empty() => None,
+			Some(raw) => match parse_demo_id(raw) {
+				Some(id) => Some(id),
+				None => {
+					self.emit_error("Could not reply to that message.");
+					return;
+				}
+			},
+		};
+		let reply_target = match reply_target_id {
+			Some(id) => match self.find_message(&channel, id) {
+				Some(target) => Some(target),
+				None => {
+					self.emit_error("Could not reply to that message.");
+					return;
+				}
+			},
+			None => None,
+		};
 		self.next_message = self.next_message.saturating_add(1);
 		let id = (self.next_message << 22) | 7;
 		self.next_message = self.next_message.saturating_add(1);
 		let time = format_now(0);
+		let (reply_author, reply_id, reply_text) = match &reply_target {
+			Some(target) => (
+				target.author.clone(),
+				Some(target.id.to_string()),
+				demo_preview_text(&target.text, crate::viewmodel::REPLY_PREVIEW_MAX_CHARS),
+			),
+			None => (String::new(), None, String::new()),
+		};
 		let own = DemoMessage {
 			id,
 			author: OWN_NAME.to_owned(),
 			author_id: OWN_ID.to_owned(),
 			image: IMG_NAZAR,
 			time: time.clone(),
-			text: strip_custom_emoji(&trimmed),
+			text: trimmed.clone(),
 			own: true,
 			system: false,
 			mentions: Vec::new(),
-			reply: String::new(),
+			reply: reply_author,
+			reply_id,
+			reply_text,
+			reply_deleted: false,
 			attachment: String::new(),
 			media: Vec::new(),
 			edited: false,
+			reactions: Vec::new(),
+			forwarded: false,
+			forwarded_from: String::new(),
+			custom_emojis: demo_custom_emojis(&trimmed),
 		};
-		let preview = trimmed.chars().take(120).collect::<String>();
+		let preview = demo_preview_text(&trimmed, 120);
 		if let Some(dm) = self.dms.iter_mut().find(|dm| dm.id == channel) {
 			dm.messages.push(own.clone());
 			dm.preview = format!("You: {preview}");
@@ -1098,9 +1676,16 @@ impl Demo {
 				system: false,
 				mentions: vec![OWN_NAME.to_owned()],
 				reply: String::new(),
+				reply_id: None,
+				reply_text: String::new(),
+				reply_deleted: false,
 				attachment: String::new(),
 				media: Vec::new(),
 				edited: false,
+				reactions: Vec::new(),
+				forwarded: false,
+				forwarded_from: String::new(),
+				custom_emojis: Vec::new(),
 			};
 			self.auto_replies
 				.push((Instant::now() + Duration::from_millis(1200), dm.id.to_owned(), reply));
@@ -1524,9 +2109,16 @@ impl Demo {
 			system: false,
 			mentions: Vec::new(),
 			reply: String::new(),
+			reply_id: None,
+			reply_text: String::new(),
+			reply_deleted: false,
 			attachment: String::new(),
 			media: Vec::new(),
 			edited: false,
+			reactions: Vec::new(),
+			forwarded: false,
+			forwarded_from: String::new(),
+			custom_emojis: Vec::new(),
 		};
 		let channel = dm.id.to_owned();
 		if matches!(&self.view, View::Channel(id) if *id == channel) {
@@ -1579,9 +2171,16 @@ impl Demo {
 			system: false,
 			mentions: vec![OWN_NAME.to_owned()],
 			reply: String::new(),
+			reply_id: None,
+			reply_text: String::new(),
+			reply_deleted: false,
 			attachment: String::new(),
 			media: Vec::new(),
 			edited: false,
+			reactions: Vec::new(),
+			forwarded: false,
+			forwarded_from: String::new(),
+			custom_emojis: Vec::new(),
 		};
 		let channel_id = channel.id.to_owned();
 		let open = matches!(&self.view, View::Channel(id) if *id == channel_id);
@@ -1942,6 +2541,383 @@ mod tests {
 			.unwrap()
 			.iter()
 			.any(|m| m["text"].as_str().is_some_and(|text| text.contains("sounds good"))));
+	}
+
+	#[test]
+	fn demo_fixtures_cover_reactions_reply_forwarded_custom_emojis_and_channel_catalogs() {
+		let mut h = Harness::new();
+		let _ = h.drain();
+		let events = h.send(json!({"t": "open", "view": "channel", "id": DM_ALEX}));
+		let channel = events.iter().find(|e| e["t"] == "channel").unwrap();
+		assert_eq!(channel["emojis"], json!([]), "DMs have no server emoji catalog");
+		let messages = channel["messages"].as_array().unwrap();
+
+		// Unicode reaction fixture with count/me highlight.
+		let unicode = messages
+			.iter()
+			.find(|m| {
+				m["reactions"].as_array().is_some_and(|reactions| {
+					reactions.iter().any(|r| {
+						r["emoji"]["name"] == "👍"
+							&& r["count"] == 2
+							&& r["me"] == true
+							&& r["image"] == 0
+							&& r["animated"] == false
+					})
+				})
+			})
+			.expect("Unicode reaction fixture");
+		assert!(unicode["reactions"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|r| r["emoji"]["name"] == "🔥" && r["count"] == 1 && r["me"] == false));
+
+		// Custom emoji reaction fixture uses the demo catalog metadata/image id.
+		let custom = messages
+			.iter()
+			.find_map(|m| {
+				m["reactions"].as_array().unwrap().iter().find(|r| {
+					r["emoji"]["id"] == EMOJI_NEON_PARTY_ID
+				})
+			})
+			.expect("custom emoji reaction fixture");
+		assert_eq!(custom["emoji"]["name"], "neon_party");
+		assert_eq!(custom["count"], 3);
+		assert_eq!(custom["me"], false);
+		assert_eq!(custom["image"], IMG_EMOJI_NEON_PARTY);
+		assert_eq!(custom["animated"], true);
+
+		// Reply fixture carries reply_id + bounded reply_text while keeping the author name.
+		let reply = messages
+			.iter()
+			.find(|m| m["reply_id"].as_str().is_some())
+			.expect("reply fixture");
+		assert!(!reply["reply"].as_str().unwrap().is_empty());
+		let reply_text = reply["reply_text"].as_str().unwrap();
+		assert!(!reply_text.is_empty() && reply_text.chars().count() <= 80);
+		assert!(reply_text.contains("/join"));
+		assert_eq!(reply["reply_deleted"], false);
+
+		// Forwarded fixture carries forwarded + best-effort origin.
+		let forwarded = messages
+			.iter()
+			.find(|m| m["forwarded"] == true)
+			.expect("forwarded fixture");
+		assert_eq!(forwarded["forwarded_from"], "#announcements");
+		assert!(forwarded["text"].as_str().unwrap().contains("race night"));
+
+		// Custom emoji tag in message text is preserved for chat and projected in metadata.
+		let emoji_message = messages
+			.iter()
+			.find(|m| {
+				m["text"].as_str().is_some_and(|text| {
+					text.contains(&format!("<:neon_wave:{EMOJI_NEON_WAVE_ID}>"))
+						&& text.contains(&format!("<a:neon_party:{EMOJI_NEON_PARTY_ID}>"))
+				})
+			})
+			.expect("custom emoji tag fixture");
+		let custom_emojis = emoji_message["custom_emojis"].as_array().unwrap();
+		assert_eq!(custom_emojis.len(), 2);
+		let wave = custom_emojis
+			.iter()
+			.find(|e| e["id"] == EMOJI_NEON_WAVE_ID)
+			.unwrap();
+		assert_eq!(wave["name"], "neon_wave");
+		assert_eq!(wave["animated"], false);
+		assert_eq!(wave["image"], IMG_EMOJI_NEON_WAVE);
+		let party = custom_emojis
+			.iter()
+			.find(|e| e["id"] == EMOJI_NEON_PARTY_ID)
+			.unwrap();
+		assert_eq!(party["name"], "neon_party");
+		assert_eq!(party["animated"], true);
+		assert_eq!(party["image"], IMG_EMOJI_NEON_PARTY);
+		assert_eq!(emoji_message["text"].as_str().unwrap(), format!(
+			"server emoji test <:neon_wave:{EMOJI_NEON_WAVE_ID}> and <a:neon_party:{EMOJI_NEON_PARTY_ID}>"
+		));
+
+		// Guild text/voice channel snapshots expose that server's emoji catalog.
+		let events = h.send(json!({"t": "open", "view": "channel", "id": CH_GENERAL}));
+		let channel = events.iter().find(|e| e["t"] == "channel").unwrap();
+		let emojis = channel["emojis"].as_array().unwrap();
+		assert_eq!(emojis.len(), 2);
+		assert!(emojis.iter().any(|e| e["id"] == EMOJI_NEON_PARTY_ID
+			&& e["name"] == "neon_party"
+			&& e["animated"] == true
+			&& e["image"] == IMG_EMOJI_NEON_PARTY));
+		assert!(emojis.iter().any(|e| e["id"] == EMOJI_NEON_WAVE_ID
+			&& e["name"] == "neon_wave"
+			&& e["animated"] == false
+			&& e["image"] == IMG_EMOJI_NEON_WAVE));
+
+		let events = h.send(json!({"t": "open", "view": "channel", "id": CH_WELCOME}));
+		let channel = events.iter().find(|e| e["t"] == "channel").unwrap();
+		let emojis = channel["emojis"].as_array().unwrap();
+		assert_eq!(emojis.len(), 1);
+		assert_eq!(emojis[0]["id"], EMOJI_OWLS_HOOT_ID);
+		assert_eq!(emojis[0]["image"], IMG_EMOJI_OWLS_HOOT);
+
+		let events = h.send(json!({"t": "open", "view": "channel", "id": DM_GROUP}));
+		let channel = events.iter().find(|e| e["t"] == "channel").unwrap();
+		assert_eq!(channel["emojis"], json!([]));
+	}
+
+	#[test]
+	fn demo_react_toggles_unicode_and_custom_reactions_and_rejects_invalid() {
+		let mut h = Harness::new();
+		let _ = h.drain();
+		let events = h.send(json!({"t": "open", "view": "channel", "id": DM_ALEX}));
+		let channel = events.iter().find(|e| e["t"] == "channel").unwrap();
+		let message_id = channel["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|m| {
+				m["reactions"].as_array().is_some_and(|reactions| {
+					reactions.iter().any(|r| r["emoji"]["name"] == "👍")
+				})
+			})
+			.unwrap()["id"]
+			.as_str()
+			.unwrap()
+			.to_owned();
+
+		// Remove the player's 👍 reaction: me flips false and count drops by one.
+		let events = h.send(json!({
+			"t": "react",
+			"channel": DM_ALEX,
+			"message": message_id,
+			"emoji": {"name": "👍"},
+			"add": false
+		}));
+		let message = events.iter().find(|e| e["t"] == "message").unwrap();
+		let thumbs = message["message"]["reactions"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|r| r["emoji"]["name"] == "👍")
+			.unwrap();
+		assert_eq!(thumbs["me"], false);
+		assert_eq!(thumbs["count"], 1);
+
+		// Add it back: me true and count restored.
+		let events = h.send(json!({
+			"t": "react",
+			"channel": DM_ALEX,
+			"message": message_id,
+			"emoji": {"name": "👍"},
+			"add": true
+		}));
+		let message = events.iter().find(|e| e["t"] == "message").unwrap();
+		let thumbs = message["message"]["reactions"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|r| r["emoji"]["name"] == "👍")
+			.unwrap();
+		assert_eq!(thumbs["me"], true);
+		assert_eq!(thumbs["count"], 2);
+
+		// Add a new Unicode reaction.
+		let events = h.send(json!({
+			"t": "react",
+			"channel": DM_ALEX,
+			"message": message_id,
+			"emoji": {"name": "😂"},
+			"add": true
+		}));
+		let message = events.iter().find(|e| e["t"] == "message").unwrap();
+		let laugh = message["message"]["reactions"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|r| r["emoji"]["name"] == "😂")
+			.unwrap();
+		assert_eq!(laugh["count"], 1);
+		assert_eq!(laugh["me"], true);
+		assert_eq!(laugh["image"], 0);
+		assert_eq!(laugh["animated"], false);
+
+		// Add a custom emoji reaction by id (name/catalog metadata resolved by demo).
+		let events = h.send(json!({
+			"t": "react",
+			"channel": DM_ALEX,
+			"message": message_id,
+			"emoji": {"id": EMOJI_NEON_PARTY_ID},
+			"add": true
+		}));
+		let message = events.iter().find(|e| e["t"] == "message").unwrap();
+		let custom = message["message"]["reactions"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|r| r["emoji"]["id"] == EMOJI_NEON_PARTY_ID)
+			.unwrap();
+		assert_eq!(custom["emoji"]["name"], "neon_party");
+		assert_eq!(custom["count"], 1);
+		assert_eq!(custom["me"], true);
+		assert_eq!(custom["image"], IMG_EMOJI_NEON_PARTY);
+		assert_eq!(custom["animated"], true);
+
+		// Remove the custom reaction again: it disappears when the count reaches zero.
+		let events = h.send(json!({
+			"t": "react",
+			"channel": DM_ALEX,
+			"message": message_id,
+			"emoji": {"id": EMOJI_NEON_PARTY_ID},
+			"add": false
+		}));
+		let message = events.iter().find(|e| e["t"] == "message").unwrap();
+		assert!(!message["message"]["reactions"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|r| r["emoji"]["id"] == EMOJI_NEON_PARTY_ID));
+
+		// Unknown custom emoji id / unknown message / missing add emit errors.
+		for value in [
+			json!({"t": "react", "channel": DM_ALEX, "message": message_id,
+				"emoji": {"id": "999999999"}, "add": true}),
+			json!({"t": "react", "channel": DM_ALEX, "message": "999999999",
+				"emoji": {"name": "👍"}, "add": true}),
+			json!({"t": "react", "channel": DM_ALEX, "message": message_id,
+				"emoji": {"name": "👍"}}),
+			json!({"t": "react", "channel": DM_ALEX, "message": message_id,
+				"emoji": {}, "add": true}),
+		] {
+			let events = h.send(value);
+			assert!(events.iter().any(|e| e["t"] == "error"), "{events:?}");
+		}
+	}
+
+	#[test]
+	fn demo_send_reply_sets_reply_fields_and_preserves_custom_emoji_tags() {
+		let mut h = Harness::new();
+		let _ = h.drain();
+		let events = h.send(json!({"t": "open", "view": "channel", "id": DM_ALEX}));
+		let channel = events.iter().find(|e| e["t"] == "channel").unwrap();
+		let target = channel["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|m| {
+				m["text"]
+					.as_str()
+					.is_some_and(|text| text.contains("try `/join`"))
+			})
+			.unwrap();
+		let target_id = target["id"].as_str().unwrap().to_owned();
+		let target_author = target["author"].as_str().unwrap().to_owned();
+
+		let events = h.send(json!({
+			"t": "send",
+			"channel": DM_ALEX,
+			"text": "my reply",
+			"reply_to": target_id
+		}));
+		let message = events.iter().find(|e| e["t"] == "message").unwrap()["message"].clone();
+		assert_eq!(message["text"], "my reply");
+		assert_eq!(message["reply"], target_author);
+		assert_eq!(message["reply_id"], target_id);
+		let reply_text = message["reply_text"].as_str().unwrap();
+		assert!(!reply_text.is_empty() && reply_text.chars().count() <= 80);
+		assert!(reply_text.contains("/join"));
+		assert_eq!(message["reply_deleted"], false);
+
+		// Custom emoji tags stay raw in message text and carry lazy metadata.
+		let text = format!("look <:neon_wave:{EMOJI_NEON_WAVE_ID}>");
+		let events = h.send(json!({
+			"t": "send",
+			"channel": DM_ALEX,
+			"text": text
+		}));
+		let message = events.iter().find(|e| e["t"] == "message").unwrap()["message"].clone();
+		assert_eq!(message["text"], text);
+		let custom_emojis = message["custom_emojis"].as_array().unwrap();
+		assert_eq!(custom_emojis.len(), 1);
+		assert_eq!(custom_emojis[0]["id"], EMOJI_NEON_WAVE_ID);
+		assert_eq!(custom_emojis[0]["name"], "neon_wave");
+		assert_eq!(custom_emojis[0]["animated"], false);
+		assert_eq!(custom_emojis[0]["image"], IMG_EMOJI_NEON_WAVE);
+		// DM row preview still strips custom emoji tags to readable :name:.
+		let dm = h.demo.dms.iter().find(|dm| dm.id == DM_ALEX).unwrap();
+		assert!(dm.preview.contains("look :neon_wave:"));
+		assert!(!dm.preview.contains("<:neon_wave:"));
+
+		// Unknown reply target is rejected with an error.
+		let events = h.send(json!({
+			"t": "send",
+			"channel": DM_ALEX,
+			"text": "nope",
+			"reply_to": "999999999"
+		}));
+		assert!(events.iter().any(|e| e["t"] == "error"));
+	}
+
+	#[test]
+	fn demo_forward_validates_and_emits_forwarded_toast() {
+		let mut h = Harness::new();
+		let _ = h.drain();
+		let events = h.send(json!({"t": "open", "view": "channel", "id": DM_ALEX}));
+		let channel = events.iter().find(|e| e["t"] == "channel").unwrap();
+		let message_id = channel["messages"][0]["id"].as_str().unwrap().to_owned();
+
+		for target in [DM_GROUP, CH_GENERAL] {
+			let events = h.send(json!({
+				"t": "forward",
+				"channel": DM_ALEX,
+				"message": message_id,
+				"targets": [target]
+			}));
+			let toast = events
+				.iter()
+				.find(|e| e["t"] == "toast")
+				.expect("forward ack toast");
+			assert_eq!(toast["text"], "Forwarded");
+			assert_eq!(toast["duration_ms"], 1600);
+			assert!(!events.iter().any(|e| e["t"] == "error"), "{events:?}");
+		}
+
+		// Invalid source selection, message, targets, or destination emit errors, no toast.
+		for value in [
+			json!({"t": "forward", "channel": CH_GENERAL, "message": message_id,
+				"targets": [DM_GROUP]}),
+			json!({"t": "forward", "channel": DM_ALEX, "message": "999999999",
+				"targets": [DM_GROUP]}),
+			json!({"t": "forward", "channel": DM_ALEX, "message": message_id,
+				"targets": []}),
+			json!({"t": "forward", "channel": DM_ALEX, "message": message_id,
+				"targets": ["999999999"]}),
+			json!({"t": "forward", "channel": DM_ALEX, "message": message_id,
+				"targets": [DM_ALEX, DM_GROUP, DM_SAM, DM_MIA, DM_WORK, CH_GENERAL]}),
+		] {
+			let events = h.send(value);
+			assert!(events.iter().any(|e| e["t"] == "error"), "{events:?}");
+			assert!(!events.iter().any(|e| e["t"] == "toast"));
+		}
+	}
+
+	#[test]
+	fn demo_image_need_serves_lazy_custom_emoji_frames() {
+		let mut h = Harness::new();
+		let _ = h.drain();
+		for (image_id, width, expected_height) in [
+			(IMG_EMOJI_NEON_PARTY, 48, 48),
+			(IMG_EMOJI_NEON_WAVE, 48, 48),
+			(IMG_EMOJI_OWLS_HOOT, 48, 48),
+		] {
+			h.demo.handle(json!({"t": "image_need", "id": image_id}));
+			let (kind, payload) = h.rx.try_recv().unwrap();
+			assert_eq!(kind, KIND_IMAGE);
+			let (id, w, height, rgba) = protocol::decode_image_frame(&payload).unwrap();
+			assert_eq!((id, w, height), (image_id, width, expected_height));
+			assert_eq!(rgba.len(), usize::from(width) * usize::from(height) * 4);
+			// Rounded transparent corners plus an opaque centre pixel.
+			assert_eq!(rgba[3], 0);
+			let centre = (usize::from(height) / 2 * usize::from(width) + usize::from(width) / 2) * 4;
+			assert_eq!(rgba[centre + 3], 255);
+		}
 	}
 
 	#[test]

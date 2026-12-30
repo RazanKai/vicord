@@ -359,6 +359,122 @@ def main():
                   and len(anim[1]) == 12 + fc * 2 + fc * w * hgt * 4,
                   "resent animation frame has 4 frames 120x90 RGBA and 120ms delays")
 
+        # --- Revision 18: reactions, replies, forwards, custom emojis (AC28-AC30) ------
+        check(isinstance(channel.get("emojis"), list) and channel.get("emojis") == [],
+              "DM channel snapshot has empty server emoji catalog")
+        first_m = msgs[0] if msgs else {}
+        check(isinstance(first_m.get("reactions"), list) and
+              any(r.get("emoji", {}).get("name") == "👍" and r.get("count") == 2 and
+                  r.get("me") is True and r.get("image") == 0 and r.get("animated") is False
+                  for r in first_m.get("reactions", [])),
+              "message reactions project Unicode emoji, count and me")
+        check(any(r.get("emoji", {}).get("id") == "900000000000000001" and
+                  r.get("emoji", {}).get("name") == "neon_party" and
+                  r.get("count") == 3 and r.get("me") is False and
+                  r.get("image") == 12 and r.get("animated") is True
+                  for m in msgs for r in (m.get("reactions") or [])),
+              "reaction projection carries custom emoji id/name/image/animated")
+        reply_msg = next((m for m in msgs if m.get("reply_id")), None)
+        check(reply_msg is not None and isinstance(reply_msg.get("reply_text"), str) and
+              reply_msg.get("reply_text") != "" and reply_msg.get("reply_deleted") is False,
+              "reply message projects reply_id, reply_text and reply_deleted")
+        forwarded_msg = next((m for m in msgs if m.get("forwarded") is True), None)
+        check(forwarded_msg is not None and forwarded_msg.get("forwarded_from") == "#announcements",
+              "forwarded message projects forwarded + forwarded_from")
+        custom_msg = next((m for m in msgs
+                           if "<:neon_wave:900000000000000002>" in str(m.get("text", ""))), None)
+        check(custom_msg is not None, "message text preserves custom emoji tags")
+        custom_meta = custom_msg.get("custom_emojis", []) if custom_msg else []
+        check(any(c.get("id") == "900000000000000002" and c.get("name") == "neon_wave" and
+                  c.get("animated") is False and c.get("image") == 13 for c in custom_meta) and
+              any(c.get("id") == "900000000000000001" and c.get("name") == "neon_party" and
+                  c.get("animated") is True and c.get("image") == 12 for c in custom_meta),
+              "message custom_emojis lists id/name/animated/lazy image ids")
+
+        # Lazy custom emoji image: only fetched on image_need, served in the demo at 48x48.
+        h.clear_stream_state()
+        h.send_json({"t": "image_need", "id": 13})
+        emoji_frame = h.wait(lambda k, p: k == KIND_IMAGE and len(p) >= 8
+                             and struct.unpack_from("<I", p, 0)[0] == 13, 2.0)
+        check(emoji_frame is not None, "image_need custom emoji id -> kind-4 frame")
+        if emoji_frame is not None:
+            _, ew, eh = struct.unpack_from("<IHH", emoji_frame[1], 0)
+            check((ew, eh) == (48, 48) and len(emoji_frame[1]) == 8 + 48 * 48 * 4,
+                  "custom emoji frame is 48x48 RGBA")
+
+        # React toggle (explicit add/remove) on the first message's Unicode reaction.
+        h.clear_stream_state()
+        h.send_json({"t": "react", "channel": dm_id, "message": first_m.get("id"),
+                     "emoji": {"name": "👍"}, "add": False})
+        reacted = h.wait_json(lambda o: is_json(o, "message") and o.get("channel") == dm_id and
+                              any(r.get("emoji", {}).get("name") == "👍" and
+                                  r.get("count") == 1 and r.get("me") is False
+                                  for r in (o.get("message", {}).get("reactions") or [])), 3.0)
+        check(reacted is not None, "react add=false removes player's reaction and re-emits message")
+        h.clear_stream_state()
+        h.send_json({"t": "react", "channel": dm_id, "message": first_m.get("id"),
+                     "emoji": {"name": "👍"}, "add": True})
+        reacted = h.wait_json(lambda o: is_json(o, "message") and o.get("channel") == dm_id and
+                              any(r.get("emoji", {}).get("name") == "👍" and
+                                  r.get("count") == 2 and r.get("me") is True
+                                  for r in (o.get("message", {}).get("reactions") or [])), 3.0)
+        check(reacted is not None, "react add=true restores player's reaction count/me")
+
+        # Reply send carries reply_to and echoes reply metadata.
+        h.clear_stream_state()
+        reply_text = "reply from bridge protocol test"
+        h.send_json({"t": "send", "channel": dm_id, "text": reply_text,
+                     "reply_to": reply_msg.get("id") if reply_msg else "1"})
+        sent_reply = h.wait_json(lambda o: is_json(o, "message") and o.get("channel") == dm_id and
+                                 o.get("message", {}).get("text") == reply_text, 3.0)
+        check(sent_reply is not None and sent_reply["message"].get("reply_id") ==
+              (reply_msg.get("id") if reply_msg else None) and
+              sent_reply["message"].get("reply_text", "") != "",
+              "send with reply_to echoes a reply message with reply_id/reply_text")
+
+        # Forward command acknowledges and raises no error.
+        h.clear_stream_state()
+        target_id = items[1]["id"] if len(items) > 1 else dm_id
+        h.send_json({"t": "forward", "channel": dm_id,
+                     "message": first_m.get("id") if first_m else "1", "targets": [target_id]})
+        fwd_toast = h.wait_json(lambda o: is_json(o, "toast") and o.get("text") == "Forwarded", 3.0)
+        check(fwd_toast is not None, "forward -> Forwarded toast acknowledgement")
+        frames = h.collect(0.25)
+        errs = [json.loads(p.decode()) for k, p in frames
+                if k == KIND_JSON and json.loads(p.decode()).get("t") == "error"]
+        check(not errs, "forward -> no error event")
+
+        # Guild text channel exposes usable server emoji catalog and accepts custom react.
+        h.clear_stream_state()
+        h.send_json({"t": "open", "view": "channel", "id": text_ch["id"] if text_ch else "ch1"})
+        gch = h.wait_json(lambda o: is_json(o, "channel") and o.get("id") == (text_ch["id"] if text_ch else "ch1"), 3.0)
+        check(gch is not None and any(e.get("id") == "900000000000000001" and
+                                      e.get("name") == "neon_party" and
+                                      e.get("animated") is True and e.get("image") == 12
+                                      for e in (gch.get("emojis") or [])),
+              "guild channel snapshot includes server custom emoji catalog")
+        check(gch is not None and any(e.get("id") == "900000000000000002" and
+                                      e.get("name") == "neon_wave" and e.get("image") == 13
+                                      for e in (gch.get("emojis") or [])),
+              "guild channel emoji catalog has static and animated entries")
+        if gch and gch.get("messages"):
+            gm0 = gch["messages"][0]
+            h.clear_stream_state()
+            h.send_json({"t": "react", "channel": gch["id"], "message": gm0["id"],
+                         "emoji": {"id": "900000000000000001", "name": "neon_party"}, "add": True})
+            greacted = h.wait_json(lambda o: is_json(o, "message") and o.get("channel") == gch["id"] and
+                                   any(r.get("emoji", {}).get("id") == "900000000000000001" and
+                                       r.get("me") is True and r.get("image") == 12
+                                       for r in (o.get("message", {}).get("reactions") or [])), 3.0)
+            check(greacted is not None, "custom emoji react adds reaction with image id")
+        else:
+            check(False, "guild text channel has a message to react to")
+
+        # Restore the DM channel as the open conversation for the following tests.
+        h.clear_stream_state()
+        h.send_json({"t": "open", "view": "channel", "id": dm_id})
+        h.wait_json(lambda o: is_json(o, "channel") and o.get("id") == dm_id, 3.0)
+
         # --- send / mark_read / ping ---------------------------------------------------
         text = "hello from bridge protocol test"
         h.clear_stream_state()

@@ -1551,6 +1551,136 @@ static void test_rail_components_navigation(const std::string& mod_dir) {
     CHECK(p.last("reconnect") == "{\"t\":\"reconnect\"}");
 }
 
+// AC28-AC30: reactions toggle, reply banner/send/cancel, forward picker/send, custom emoji
+// insertion + Server tab in the picker.
+static void test_reactions_reply_forward_custom_emoji(const std::string& mod_dir) {
+    Rig r;
+    CHECK(r.init(mod_dir));
+    status_online(r);
+    r.ev(kDmsHome2);
+    r.press(PRESS_DOWN);  // c1
+    r.press(PRESS_ACCEPT);
+    const std::string rich_channel =
+        R"({"t":"channel","kind":"dm","id":"c1","title":"Alex","subtitle":"online","icon":0,"color":0,)"
+        R"("voice_members":[],"can_call":true,"has_more":false,"unread":0,"typing":[],)"
+        R"("emojis":[{"id":"9001","name":"party","animated":true,"image":701}],)"
+        R"("messages":[)"
+        R"({"id":"m1","author":"Alex","author_id":"u1","avatar":0,"color":0,"time":"Today at 2:12 PM",)"
+        R"("text":"hello <a:party:9001> there","own":false,"system":false,"mentions":[],"reply":"",)"
+        R"("reply_id":"","reply_text":"","attachment":"","edited":false,)"
+        R"("custom_emojis":[{"id":"9001","name":"party","animated":true,"image":701}],)"
+        R"("reactions":[{"emoji":{"name":"👍"},"count":2,"me":false,"me_burst":false,"image":0,"animated":false}]},)"
+        R"({"id":"m2","author":"Alex","author_id":"u1","avatar":0,"color":0,"time":"Today at 2:13 PM",)"
+        R"("text":"second <a:party:9001>","own":false,"system":false,"mentions":[],"reply":"Alex",)"
+        R"("reply_id":"m1","reply_text":"hello","attachment":"","edited":false,)"
+        R"("reactions":[{"emoji":{"id":"9001","name":"party"},"count":1,"me":true,"me_burst":false,"image":701,"animated":true}],)"
+        R"("forwarded":true,"forwarded_from":"#general"})"
+        R"(]})";
+    r.ev(rich_channel);
+    r.clear();
+    r.render();
+    // Custom emoji images in the chat/reaction are requested lazily via image_need.
+    CHECK(count_substr(r.sent, "\"t\":\"image_need\",\"id\":701") == 1);
+
+    // Reply: UP -> message list, RIGHT selects newest (m2), ACCEPT opens actions, RIGHT=Reply.
+    r.press(PRESS_UP);
+    r.press(PRESS_RIGHT);
+    r.press(PRESS_ACCEPT);          // message actions (default React)
+    r.press(PRESS_RIGHT);           // Reply
+    r.press(PRESS_ACCEPT);          // start reply
+    r.text("my reply");
+    r.press(PRESS_SECOND);          // Y sends draft directly
+    CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"c1\",\"text\":\"my reply\",\"reply_to\":\"m2\"}");
+
+    // Reply cancel: BACK on the composer cancels the reply, leaving a plain send.
+    r.press(PRESS_UP);
+    r.press(PRESS_RIGHT);          // select newest m2
+    r.press(PRESS_ACCEPT);
+    r.press(PRESS_RIGHT);
+    r.press(PRESS_ACCEPT);          // start reply
+    r.press(PRESS_BACK);            // cancel reply (stay in chat)
+    r.text("plain");
+    r.press(PRESS_SECOND);
+    CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"c1\",\"text\":\"plain\"}");
+
+    // React with a server custom emoji: picker React mode -> X switches to Server tab ->
+    // ACCEPT toggles m2's existing 'party' reaction off (add=false because me=true).
+    r.press(PRESS_UP);
+    r.press(PRESS_RIGHT);
+    r.press(PRESS_ACCEPT);          // actions
+    r.press(PRESS_ACCEPT);          // React -> picker React mode
+    r.press(PRESS_FIRST);           // X -> Server tab
+    r.clear();
+    r.press(PRESS_ACCEPT);
+    CHECK(r.last("react") ==
+          "{\"t\":\"react\",\"channel\":\"c1\",\"message\":\"m2\",\"emoji\":{\"id\":\"9001\",\"name\":\"party\"},\"add\":false}");
+
+    // React with a Unicode emoji on m1: picker React mode default Unicode tab.
+    r.press(PRESS_LEFT);            // selection m2 -> m1
+    r.press(PRESS_ACCEPT);          // actions
+    r.press(PRESS_ACCEPT);          // React
+    r.clear();
+    r.press(PRESS_ACCEPT);          // first Unicode emoji
+    {
+        std::string cmd = r.last("react");
+        CHECK(!cmd.empty());
+        JsonValue v = Rig::parse(cmd);
+        CHECK(v.str("t") == "react");
+        CHECK(v.str("channel") == "c1");
+        CHECK(v.str("message") == "m1");
+        const JsonValue* em = v.get("emoji");
+        CHECK(em && em->is_object() && !em->str("name").empty());
+        CHECK(v.flag("add", false) == true);
+    }
+
+    // Insert a server custom emoji from the picker's Server tab (X toggles tab).
+    r.press(PRESS_DOWN);            // messages -> composer
+    r.press(PRESS_FIRST);           // picker Insert (Unicode tab)
+    r.press(PRESS_FIRST);           // Server tab
+    r.press(PRESS_ACCEPT);          // append <a:party:9001>
+    r.press(PRESS_SECOND);          // close picker
+    r.press(PRESS_SECOND);          // send draft
+    CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"c1\",\"text\":\"<a:party:9001>\"}");
+
+    // Forward m2 to the second DM in the destination picker.
+    r.press(PRESS_UP);              // messages
+    r.press(PRESS_RIGHT);           // select newest m2
+    r.press(PRESS_ACCEPT);          // actions
+    r.press(PRESS_RIGHT);           // Reply
+    r.press(PRESS_RIGHT);           // Forward
+    r.press(PRESS_ACCEPT);          // forward picker
+    r.press(PRESS_DOWN);            // target 0 (c1) -> 1 (c2)
+    r.clear();
+    r.press(PRESS_ACCEPT);
+    CHECK(r.last("forward") == "{\"t\":\"forward\",\"channel\":\"c1\",\"message\":\"m2\",\"targets\":[\"c2\"]}");
+
+    // Forward picker cancel with BACK does not emit.
+    r.clear();
+    r.press(PRESS_UP);
+    r.press(PRESS_RIGHT);
+    r.press(PRESS_ACCEPT);
+    r.press(PRESS_RIGHT);
+    r.press(PRESS_RIGHT);
+    r.press(PRESS_ACCEPT);
+    r.press(PRESS_BACK);
+    CHECK(r.count("forward") == 0);
+    // Picker Server tab is unavailable in a DM without emojis (X does nothing, stays Unicode).
+    Rig d;
+    CHECK(d.init(mod_dir));
+    status_online(d);
+    d.ev(kDmsHome2);
+    d.press(PRESS_DOWN);
+    d.press(PRESS_ACCEPT);
+    d.ev(channel_c1_json());
+    d.press(PRESS_FIRST);           // picker Insert
+    d.press(PRESS_FIRST);           // no server emojis -> still Unicode tab
+    d.press(PRESS_ACCEPT);
+    d.press(PRESS_SECOND);          // close picker
+    d.press(PRESS_SECOND);          // send inserted Unicode emoji
+    CHECK(d.count("send") == 1);
+    CHECK(d.last("send").find("\"t\":\"send\"") != std::string::npos);
+}
+
 int main(int argc, char** argv) {
     std::string mod_dir = argc > 1 ? argv[1] : ".";
     test_signin_flow(mod_dir);
@@ -1569,6 +1699,7 @@ int main(int argc, char** argv) {
     test_image_cache_and_image_need(mod_dir);
     test_media_messages_and_animations(mod_dir);
     test_rail_components_navigation(mod_dir);
+    test_reactions_reply_forward_custom_emoji(mod_dir);
 
     if (g_failed) {
         std::fprintf(stderr, "ui_tests: %d/%d checks failed\n", g_failed, g_checks);

@@ -11,7 +11,7 @@ use std::{
 };
 
 pub const AVATAR_SIZE: u32 = 48;
-pub const EMOJI_SIZE: u32 = 24;
+pub const EMOJI_SIZE: u32 = 48;
 pub const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_AVATAR_DOWNLOAD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MEDIA_DOWNLOAD_BYTES: usize = 24 * 1024 * 1024;
@@ -67,6 +67,19 @@ pub fn group_icon_url(channel_id: model::Id, hash: &str) -> Option<String> {
 			channel_id.0
 		)
 	})
+}
+
+/// Discord CDN URL for a server custom emoji (48 px, first frame for animated `.gif`).
+pub fn custom_emoji_url(id: model::Id, animated: bool) -> Option<String> {
+	if id.0 == 0 {
+		return None;
+	}
+	let extension = if animated { "gif" } else { "png" };
+	let url = format!(
+		"https://cdn.discordapp.com/emojis/{}.{extension}?size={EMOJI_SIZE}",
+		id.0
+	);
+	valid_media_url(&url).then_some(url)
 }
 
 fn valid_hash(hash: &str) -> bool {
@@ -622,6 +635,34 @@ impl Registry {
 				mode: JobMode::Avatar,
 			});
 		}
+		id
+	}
+
+	/// Stable helper image id for a server custom emoji, reserved lazily without sending a
+	/// fetch job. Projecting a server catalog of up to 1000 emojis therefore costs no network
+	/// work; the UI triggers the 48 px fetch (first frame for animated `.gif`) via
+	/// `image_need` and [`Self::resend`]. Invalid/zero ids return 0.
+	pub fn emoji_id_lazy(&self, id: model::Id, animated: bool) -> u32 {
+		let Some(url) = custom_emoji_url(id, animated) else {
+			return 0;
+		};
+		let Ok(mut inner) = self.inner.lock() else {
+			return 0;
+		};
+		if let Some(existing) = inner.avatar_keys.get(&url) {
+			return *existing;
+		}
+		let id = inner.allocate();
+		inner.avatar_keys.insert(url.clone(), id);
+		inner.by_id.insert(
+			id,
+			Entry {
+				url,
+				// Custom emojis are square 48 px frames, same as avatars; `fetch_image` decodes
+				// the first frame of an animated GIF to static RGBA (kind 4).
+				mode: JobMode::Avatar,
+			},
+		);
 		id
 	}
 
@@ -1230,6 +1271,79 @@ mod tests {
 		);
 		// The extra frame stayed cached.
 		assert!(matches!(registry.resend(extra_info.id), Some(Resend::Static { .. })));
+	}
+
+	#[test]
+	fn custom_emoji_urls_are_static_or_gif_and_allowlisted() {
+		let png = custom_emoji_url(model::Id(123456789), false).unwrap();
+		assert_eq!(png, "https://cdn.discordapp.com/emojis/123456789.png?size=48");
+		let gif = custom_emoji_url(model::Id(123456789), true).unwrap();
+		assert_eq!(gif, "https://cdn.discordapp.com/emojis/123456789.gif?size=48");
+		assert!(valid_media_url(&png) && valid_media_url(&gif));
+		assert_eq!(custom_emoji_url(model::Id(0), false), None);
+		assert_eq!(custom_emoji_url(model::Id(0), true), None);
+	}
+
+	#[test]
+	fn lazy_emoji_ids_reserve_without_fetch_and_resend_queues_fetch() {
+		let (store, mut jobs) = registry(1024 * 1024);
+		let static_id = store.emoji_id_lazy(model::Id(77), false);
+		let gif_id = store.emoji_id_lazy(model::Id(77), true);
+		assert_ne!(static_id, 0);
+		assert_ne!(gif_id, 0);
+		assert_ne!(static_id, gif_id, "static png and animated gif are distinct URLs");
+		// Same emoji/animated pair always maps to the same image id and never fetches eagerly.
+		assert_eq!(store.emoji_id_lazy(model::Id(77), false), static_id);
+		assert_eq!(store.emoji_id_lazy(model::Id(77), true), gif_id);
+		assert_eq!(store.emoji_id_lazy(model::Id(0), false), 0);
+		assert!(jobs.try_recv().is_err(), "lazy emoji ids must not spawn jobs");
+
+		// A later image_need (`resend`) queues the 48px fetch for lazy ids.
+		assert!(store.resend(static_id).is_none());
+		let job = jobs.try_recv().unwrap();
+		assert_eq!(job.url, "https://cdn.discordapp.com/emojis/77.png?size=48");
+		assert_eq!(job.mode, JobMode::Avatar);
+		assert!(jobs.try_recv().is_err());
+
+		assert!(store.resend(gif_id).is_none());
+		let job = jobs.try_recv().unwrap();
+		assert_eq!(job.url, "https://cdn.discordapp.com/emojis/77.gif?size=48");
+		assert_eq!(job.mode, JobMode::Avatar);
+
+		// The fetched static frame (first GIF frame is decoded as static RGBA too) caches under
+		// the lazy id and is re-sent without another fetch.
+		let png_url = "https://cdn.discordapp.com/emojis/77.png?size=48";
+		let stored = store.store_static(result(png_url, 48, 5)).unwrap();
+		assert_eq!(stored.0, static_id);
+		assert_eq!((stored.1, stored.2), (48, 48));
+		assert_eq!(stored.3.len(), 48 * 48 * 4);
+		match store.resend(static_id).unwrap() {
+			Resend::Static {
+				id,
+				width,
+				height,
+				rgba,
+			} => {
+				assert_eq!((id, width, height), (static_id, 48, 48));
+				assert_eq!(rgba.len(), 48 * 48 * 4);
+				assert_eq!(rgba[0], 5);
+			}
+			_ => panic!("expected cached static emoji frame"),
+		}
+		assert!(jobs.try_recv().is_err(), "cached image_need must not refetch");
+
+		// Lazy emoji ids share the bounded LRU with every other image.
+		let (small_registry, _small_jobs) = registry(48 * 48 * 4);
+		let first = small_registry.emoji_id_lazy(model::Id(1), false);
+		let second = small_registry.emoji_id_lazy(model::Id(2), false);
+		assert!(small_registry
+			.store_static(result("https://cdn.discordapp.com/emojis/1.png?size=48", 48, 1))
+			.is_some());
+		assert!(small_registry
+			.store_static(result("https://cdn.discordapp.com/emojis/2.png?size=48", 48, 2))
+			.is_some());
+		assert!(small_registry.resend(first).is_none(), "oldest emoji frame was evicted");
+		assert!(matches!(small_registry.resend(second), Some(Resend::Static { .. })));
 	}
 
 	#[test]

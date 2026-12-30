@@ -35,6 +35,9 @@ mod images {
         pub fn id_for(&self, _url: Option<String>) -> u32 {
             0
         }
+        pub fn emoji_id_lazy(&self, _id: Id, _animated: bool) -> u32 {
+            0
+        }
         pub fn media_id(
             &self,
             _url: &str,

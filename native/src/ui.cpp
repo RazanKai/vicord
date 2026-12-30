@@ -32,13 +32,15 @@
 //               it has text (closing the on-screen keyboard if open); with an empty draft it
 //               starts a DM/group call (can_call) and does nothing in a server text channel.
 //               Arrows move through the chat bar [ + | input | keyboard | emoji | send ] and the
-//               top bar [ back | call ]; UP enters the message list (scroll + history at top),
-//               UP again reaches the top bar / call bar.
+//               top bar [ back | call ]; UP enters the message list (scroll + history at top;
+//               LEFT/RIGHT selects a message, ACCEPT opens actions React/Reply/Forward), UP again
+//               reaches the top bar / call bar. Reply banner: BACK cancels.
 //   OSK:        arrows move keys, ACCEPT types, FIRST deletes, DONE / BACK closes. SECOND in a
 //               chat with draft text sends it directly and closes the keyboard; otherwise SECOND
 //               closes the keyboard. The number row includes the @ key ("1234567890@").
 //               Real keyboard typing works in parallel.
-//   Emoji:      arrows move, ACCEPT inserts into the draft, BACK (or SECOND) closes.
+//   Emoji:      arrows move, ACCEPT inserts (or reacts in React mode), X switches Unicode/Server
+//               custom emoji tab, BACK (or SECOND) closes.
 //   Calls:      call bar focus via UP from the top of a screen; LEFT/RIGHT picks mute/hang-up,
 //               ACCEPT toggles mute / hangs up, DOWN/BACK leaves the call bar.
 //   Incoming:   LEFT/RIGHT picks Answer/Decline, ACCEPT confirms, FIRST=Answer, SECOND=Decline.
@@ -348,11 +350,32 @@ enum : uint8_t {
 
 struct RichItem {
     bool emoji = false;
+    bool custom_emoji = false;
     std::string text;
     std::string key;
+    std::string custom_id;
+    std::string custom_name;
+    bool custom_animated = false;
     uint8_t flags = 0;
     float x = 0.0f;
     float w = 0.0f;
+};
+
+struct CustomEmojiInfo {
+    std::string id;
+    std::string name;
+    bool animated = false;
+    uint32_t image = 0;
+};
+
+struct ReactionInfo {
+    std::string emoji_id;    // empty for Unicode emoji
+    std::string emoji_name;  // raw Unicode char or custom emoji name
+    int count = 0;
+    bool me = false;
+    bool me_burst = false;
+    uint32_t image = 0;
+    bool animated = false;
 };
 
 struct RichRow {
@@ -375,6 +398,11 @@ struct MessageLayout {
     bool has_reply = false;
     std::string reply_text;
     float reply_h = 0.0f;
+    bool has_forwarded = false;
+    std::string forwarded_from;
+    float forwarded_h = 0.0f;
+    bool has_reactions = false;
+    float reactions_h = 0.0f;
     std::vector<RichRow> rows;
     std::vector<std::string> sys_lines;
     float sys_h = 0.0f;
@@ -389,6 +417,12 @@ struct Message {
         int height = 0;  // display height hint
     };
     std::string id, author, author_id, time, text, reply, attachment;
+    std::string reply_id, reply_text;
+    bool reply_deleted = false;
+    bool forwarded = false;
+    std::string forwarded_from;
+    std::vector<ReactionInfo> reactions;
+    std::vector<CustomEmojiInfo> custom_emojis;
     uint32_t avatar = 0;
     int color = 0;
     bool own = false;
@@ -406,7 +440,9 @@ struct Conversation {
     std::vector<std::string> voice_members;
     bool can_call = false;
     std::vector<Message> messages;
+    std::vector<CustomEmojiInfo> emojis;
     std::vector<std::string> typing;
+    std::string reply_id, reply_author, reply_preview;
     bool has_more = false;
     int unread = 0;
     int unread_divider = -1;
@@ -419,14 +455,54 @@ struct Conversation {
 struct MdRun {
     std::string text;
     uint8_t flags = 0;
+    bool custom_emoji = false;
+    std::string custom_id;
+    std::string custom_name;
+    bool custom_animated = false;
 };
+
+// Parses a Discord custom emoji tag <:name:id> / <a:name:id> at s[i..e). Returns true and
+// advances tag_end past '>' on success.
+bool parse_custom_tag_at(const std::string& s, size_t i, size_t e, size_t& tag_end,
+                         std::string& id, std::string& name, bool& animated) {
+    if (i + 4 >= e || s[i] != '<') return false;
+    size_t p = i + 1;
+    bool anim = false;
+    if (p < e && s[p] == 'a') {
+        anim = true;
+        ++p;
+    }
+    if (p >= e || s[p] != ':') return false;
+    ++p;
+    size_t name_start = p;
+    while (p < e && s[p] != ':' && s[p] != '>' && s[p] != 10) ++p;
+    if (p >= e || s[p] != ':' || p == name_start) return false;
+    size_t name_end = p;
+    ++p;
+    size_t id_start = p;
+    while (p < e && s[p] >= '0' && s[p] <= '9') ++p;
+    if (p == id_start || p >= e || s[p] != '>') return false;
+    std::string nm = s.substr(name_start, name_end - name_start);
+    if (nm.size() > 64) return false;
+    id = s.substr(id_start, p - id_start);
+    if (id.size() > 24) return false;
+    name = nm;
+    animated = anim;
+    tag_end = p + 1;
+    return true;
+}
 
 void append_run(std::vector<MdRun>& out, const std::string& text, uint8_t flags) {
     if (text.empty()) return;
     if (!out.empty() && out.back().flags == flags) {
         out.back().text += text;
     } else {
-        out.push_back(MdRun{text, flags});
+        {
+            MdRun run;
+            run.text = text;
+            run.flags = flags;
+            out.push_back(std::move(run));
+        }
     }
 }
 
@@ -571,25 +647,20 @@ void parse_inline(const std::string& s, size_t b, size_t e, const std::vector<st
                 continue;
             }
         }
-        if (c == '<' && i + 2 < e &&
-            (s[i + 1] == ':' || (s[i + 1] == 'a' && i + 3 < e && s[i + 2] == ':'))) {
-            size_t gt = s.find('>', i + 2);
-            if (gt != std::string::npos && gt < e) {
-                size_t colon1 = s.find(':', i + (s[i + 1] == 'a' ? 3 : 2));
-                if (colon1 != std::string::npos && colon1 < gt) {
-                    std::string name = s.substr(i + (s[i + 1] == 'a' ? 3 : 2), colon1 - (i + (s[i + 1] == 'a' ? 3 : 2)));
-                    size_t colon2 = s.find(':', colon1 + 1);
-                    if (colon2 != std::string::npos && colon2 < gt && colon2 > colon1 + 1 && !name.empty()) {
-                        bool digits = true;
-                        for (size_t k = colon1 + 1; k < colon2; ++k)
-                            if (s[k] < '0' || s[k] > '9') digits = false;
-                        if (digits) {
-                            append_run(out, ":" + name + ":", flags);
-                            i = gt + 1;
-                            continue;
-                        }
-                    }
-                }
+        if (c == '<') {
+            size_t tag_end = 0;
+            std::string cid, cname;
+            bool canim = false;
+            if (parse_custom_tag_at(s, i, e, tag_end, cid, cname, canim)) {
+                MdRun run;
+                run.custom_emoji = true;
+                run.custom_id = cid;
+                run.custom_name = cname;
+                run.custom_animated = canim;
+                run.flags = flags;
+                out.push_back(std::move(run));
+                i = tag_end;
+                continue;
             }
         }
         if ((c == 'h' && (starts_with_at(s, i, e, "http://") || starts_with_at(s, i, e, "https://"))) ||
@@ -606,9 +677,12 @@ void parse_inline(const std::string& s, size_t b, size_t e, const std::vector<st
 }
 
 struct MdToken {
-    enum Kind { Word, Space, Newline, Emoji } kind = Word;
+    enum Kind { Word, Space, Newline, Emoji, CustomEmoji } kind = Word;
     std::string text;
     std::string key;
+    std::string custom_id;
+    std::string custom_name;
+    bool custom_animated = false;
     uint8_t flags = 0;
     float w = 0.0f;
 };
@@ -639,9 +713,21 @@ void layout_inline(const std::string& text, const std::vector<std::string>& ment
         tokens.push_back(std::move(tok));
         word.clear();
     };
+    std::string word;
     for (const MdRun& run : runs) {
+        if (run.custom_emoji) {
+            flush_word(word, run.flags);
+            MdToken tok;
+            tok.kind = MdToken::CustomEmoji;
+            tok.custom_id = run.custom_id;
+            tok.custom_name = run.custom_name;
+            tok.custom_animated = run.custom_animated;
+            tok.flags = run.flags;
+            tok.w = EMOJI_SIZE + 2.0f;
+            tokens.push_back(std::move(tok));
+            continue;
+        }
         std::vector<uint32_t> cps = decode_utf8(run.text);
-        std::string word;
         size_t j = 0;
         while (j < cps.size()) {
             uint32_t cp = cps[j];
@@ -753,6 +839,21 @@ void layout_inline(const std::string& text, const std::vector<std::string>& ment
             add_item(std::move(item));
             continue;
         }
+        if (tok.kind == MdToken::CustomEmoji) {
+            float need = tok.w + (pending_space ? space_w : 0.0f);
+            if (!cur.empty() && cur_w + need > max_w) flush_line();
+            RichItem item;
+            item.emoji = true;
+            item.custom_emoji = true;
+            item.custom_id = tok.custom_id;
+            item.custom_name = tok.custom_name;
+            item.custom_animated = tok.custom_animated;
+            item.flags = tok.flags;
+            item.w = tok.w;
+            item.x = 0.0f;
+            add_item(std::move(item));
+            continue;
+        }
         // Word token
         float need = tok.w + (pending_space ? space_w : 0.0f);
         if (!cur.empty() && cur_w + need > max_w) flush_line();
@@ -798,8 +899,13 @@ void build_message_layout(Message& m, const TextRenderer& tr, EmojiStore& emojis
     auto lay = std::make_shared<MessageLayout>();
     lay->system = m.system;
     lay->reply_text = m.reply;
-    lay->has_reply = !trim_copy(m.reply).empty();
+    lay->has_reply = !trim_copy(m.reply).empty() || !m.reply_id.empty() || m.reply_deleted;
     lay->reply_h = lay->has_reply ? 26.0f : 0.0f;
+    lay->has_forwarded = m.forwarded;
+    lay->forwarded_from = m.forwarded_from;
+    lay->forwarded_h = m.forwarded ? 22.0f : 0.0f;
+    lay->has_reactions = !m.reactions.empty();
+    lay->reactions_h = lay->has_reactions ? 32.0f : 0.0f;
     if (m.system) {
         lay->sys_lines = tr.wrap(TextRenderer::MEDIUM, 16.0f, m.text.empty() ? " " : m.text, max_w - 24.0f);
         lay->sys_h = static_cast<float>(lay->sys_lines.size()) * 21.0f;
@@ -892,7 +998,8 @@ void build_message_layout(Message& m, const TextRenderer& tr, EmojiStore& emojis
 }
 
 bool group_break(const Message& prev, const Message& cur) {
-    if (!trim_copy(cur.reply).empty()) return true;
+    if (!trim_copy(cur.reply).empty() || !cur.reply_id.empty() || cur.reply_deleted) return true;
+    if (cur.forwarded) return true;
     if (prev.system || cur.system) return true;
     if (prev.author_id != cur.author_id || prev.author != cur.author) return true;
     bool py = prev.time.find("Yesterday") != std::string::npos;
@@ -1039,6 +1146,8 @@ struct Ui::Impl {
     std::unordered_map<uint32_t, AnimEntry> anims_;
     std::deque<uint32_t> anim_order_;  // least-recently-used at front
     size_t anim_bytes_ = 0;
+    // Custom server emoji metadata learned from channel/message/reaction projections (id -> info).
+    std::unordered_map<std::string, CustomEmojiInfo> custom_emoji_index_;
     Canvas canvas_;
     Image app_icon_;
     bool inited_ = false;
@@ -1100,8 +1209,27 @@ struct Ui::Impl {
     int kb_row_ = 1, kb_col_ = 0;
     bool kb_shift_ = false;
     bool picker_open_ = false;
+    enum class PickerMode { Insert, React };
+    PickerMode picker_mode_ = PickerMode::Insert;
+    int picker_tab_ = 0;  // 0 = Unicode/Twemoji, 1 = server custom emojis
     int picker_sel_ = 0;
     int picker_scroll_row_ = 0;
+    std::string react_msg_id_;  // target message id while picker_mode_ == React
+    // Message selection + action sheet / forward picker inside Chat.
+    int chat_msg_sel_ = -1;  // index into current conversation's messages, -1 none
+    bool msg_actions_open_ = false;
+    int msg_action_sel_ = 0;  // 0 React, 1 Reply, 2 Forward
+    struct ForwardTarget {
+        std::string id, name, subtitle, guild_id;
+        bool is_channel = false;
+        uint32_t icon = 0;
+        int color = 0;
+    };
+    bool forward_open_ = false;
+    int forward_sel_ = 0;
+    int forward_scroll_ = 0;
+    std::string forward_msg_id_;
+    std::vector<ForwardTarget> forward_targets_;
     std::deque<Flash> flashes_;
 
     // -----------------------------------------------------------------------
@@ -1146,7 +1274,14 @@ struct Ui::Impl {
         const Conversation* c = find_conv(current_conv_id_);
         return (c && !c->typing.empty() && !c->messages.empty()) ? 26 : 0;
     }
-    int chat_msgs_bottom() const { return chat_composer_y() - 8 - chat_typing_h(); }
+    int chat_reply_h() const {
+        const Conversation* c = find_conv(current_conv_id_);
+        return (screen_ == Screen::Chat && c && !c->reply_id.empty()) ? 38 : 0;
+    }
+    int chat_msgs_bottom() const {
+        return chat_composer_y() - 8 - chat_typing_h() - chat_reply_h();
+    }
+    int forward_visible_rows() const { return 12; }
     int friends_list_top() const { return inset_height() + 108; }
     int friends_list_bottom() const { return SCREEN_H - FOOTER_H - 4; }
     int picker_visible_rows() const { return 6; }
@@ -1213,6 +1348,24 @@ struct Ui::Impl {
     void emit_send(const std::string& channel, const std::string& text) {
         emit("{\"t\":\"send\",\"channel\":" + jstr(channel) + ",\"text\":" + jstr(text) + "}");
     }
+    void emit_send_reply(const std::string& channel, const std::string& text,
+                         const std::string& reply_to) {
+        emit("{\"t\":\"send\",\"channel\":" + jstr(channel) + ",\"text\":" + jstr(text) +
+             ",\"reply_to\":" + jstr(reply_to) + "}");
+    }
+    void emit_react(const std::string& channel, const std::string& message,
+                    const std::string& emoji_id, const std::string& emoji_name, bool add) {
+        std::string emoji = "{\"name\":" + jstr(emoji_name);
+        if (!emoji_id.empty()) emoji = "{\"id\":" + jstr(emoji_id) + ",\"name\":" + jstr(emoji_name);
+        emoji += "}";
+        emit("{\"t\":\"react\",\"channel\":" + jstr(channel) + ",\"message\":" + jstr(message) +
+             ",\"emoji\":" + emoji + ",\"add\":" + (add ? "true" : "false") + "}");
+    }
+    void emit_forward(const std::string& channel, const std::string& message,
+                      const std::string& target) {
+        emit("{\"t\":\"forward\",\"channel\":" + jstr(channel) + ",\"message\":" + jstr(message) +
+             ",\"targets\":[" + jstr(target) + "]}");
+    }
     void emit_cmd(const char* t) { emit(std::string("{\"t\":\"") + t + "\"}"); }
     void emit_call_start(const std::string& channel) {
         emit("{\"t\":\"call_start\",\"channel\":" + jstr(channel) + "}");
@@ -1236,6 +1389,201 @@ struct Ui::Impl {
     // -----------------------------------------------------------------------
     // UI action helpers
     // -----------------------------------------------------------------------
+    static bool is_custom_emoji_match(const ReactionInfo& r, const std::string& emoji_id,
+                                      const std::string& emoji_name) {
+        if (!emoji_id.empty()) return r.emoji_id == emoji_id;
+        return r.emoji_id.empty() && r.emoji_name == emoji_name;
+    }
+
+    static bool message_has_my_reaction(const Message& m, const std::string& emoji_id,
+                                        const std::string& emoji_name) {
+        for (const auto& r : m.reactions) {
+            if (r.me && is_custom_emoji_match(r, emoji_id, emoji_name)) return true;
+        }
+        return false;
+    }
+
+    static std::string custom_markup(const std::string& id, const std::string& name, bool animated) {
+        return std::string(animated ? "<a:" : "<:") + name + ":" + id + ">";
+    }
+
+    // Plain one-line snippet for reply banners and local reply previews (custom emoji tags become
+    // readable :name:, newlines/spaces collapsed, bounded codepoints).
+    static std::string plain_snippet(const std::string& text, size_t max_cp = 70) {
+        std::string out;
+        size_t i = 0;
+        while (i < text.size()) {
+            size_t tag_end = 0, j = 0;
+            std::string id, name;
+            bool anim = false;
+            if (parse_custom_tag_at(text, i, text.size(), tag_end, id, name, anim)) {
+                out += ":" + name + ":";
+                i = tag_end;
+                continue;
+            }
+            char c = text[i];
+            if (c == '\n' || c == '\r' || c == '\t') {
+                if (!out.empty() && out.back() != ' ') out.push_back(' ');
+                ++i;
+                continue;
+            }
+            out.push_back(c);
+            ++i;
+            (void)j;
+        }
+        while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+        std::vector<uint32_t> cps = decode_utf8(out);
+        if (cps.size() > max_cp) {
+            cps.resize(max_cp);
+            out.clear();
+            for (uint32_t cp : cps) out += encode_utf8(cp);
+            out += "…";
+        }
+        return out;
+    }
+
+    Message* selected_message() {
+        Conversation* c = current_conv();
+        if (!c || chat_msg_sel_ < 0 || chat_msg_sel_ >= static_cast<int>(c->messages.size())) return nullptr;
+        return &c->messages[static_cast<size_t>(chat_msg_sel_)];
+    }
+    const Message* selected_message_const() const {
+        const Conversation* c = current_conv();
+        if (!c || chat_msg_sel_ < 0 || chat_msg_sel_ >= static_cast<int>(c->messages.size())) return nullptr;
+        return &c->messages[static_cast<size_t>(chat_msg_sel_)];
+    }
+    Message* find_message_by_id(Conversation* c, const std::string& id) {
+        if (!c || id.empty()) return nullptr;
+        for (auto& m : c->messages)
+            if (m.id == id) return &m;
+        return nullptr;
+    }
+
+    void clamp_chat_selection() {
+        Conversation* c = current_conv();
+        if (!c || c->messages.empty()) {
+            chat_msg_sel_ = -1;
+            return;
+        }
+        if (chat_msg_sel_ < 0) return;
+        if (chat_msg_sel_ >= static_cast<int>(c->messages.size()))
+            chat_msg_sel_ = static_cast<int>(c->messages.size()) - 1;
+    }
+
+    void open_picker_insert() {
+        if (emojis_.count() == 0) {
+            flash("No emoji available.", 0);
+            return;
+        }
+        picker_open_ = true;
+        picker_mode_ = PickerMode::Insert;
+        picker_tab_ = 0;
+        react_msg_id_.clear();
+        picker_sel_ = std::max(0, std::min(picker_sel_, static_cast<int>(emojis_.count()) - 1));
+    }
+
+    void open_reaction_picker() {
+        Message* m = selected_message();
+        if (!m) return;
+        if (emojis_.count() == 0) {
+            flash("No emoji available.", 0);
+            return;
+        }
+        msg_actions_open_ = false;
+        picker_open_ = true;
+        picker_mode_ = PickerMode::React;
+        picker_tab_ = 0;
+        react_msg_id_ = m->id;
+        picker_sel_ = 0;
+        picker_scroll_row_ = 0;
+    }
+
+    void start_reply_to_selected() {
+        Conversation* c = current_conv();
+        Message* m = selected_message();
+        if (!c || !m) return;
+        c->reply_id = m->id;
+        c->reply_author = m->author.empty() ? "Unknown" : m->author;
+        c->reply_preview = plain_snippet(m->text);
+        msg_actions_open_ = false;
+        chat_msg_sel_ = -1;
+        chat_focus_ = CF_Input;
+        last_chat_focus_ = CF_Input;
+        scroll_chat_to_bottom();
+        flash("Replying to " + c->reply_author, 0, 1800);
+    }
+
+    void cancel_reply() {
+        Conversation* c = current_conv();
+        if (!c) return;
+        c->reply_id.clear();
+        c->reply_author.clear();
+        c->reply_preview.clear();
+        dirty_ = true;
+    }
+
+    void open_forward_picker() {
+        Message* m = selected_message();
+        if (!m) return;
+        forward_targets_.clear();
+        for (const auto& dm : dms_) {
+            ForwardTarget t;
+            t.id = dm.id;
+            t.name = dm.name;
+            t.subtitle = dm.is_group ? "Group DM" : "Direct message";
+            t.is_channel = false;
+            t.icon = dm.icon;
+            t.color = dm.color;
+            if (!t.id.empty()) forward_targets_.push_back(std::move(t));
+        }
+        if (const GuildView* g = current_guild()) {
+            for (const auto& ch : g->channels) {
+                if (ch.type != "text") continue;
+                ForwardTarget t;
+                t.id = ch.id;
+                t.name = "#" + ch.name;
+                t.subtitle = g->name;
+                t.is_channel = true;
+                t.guild_id = g->id;
+                if (!t.id.empty()) forward_targets_.push_back(std::move(t));
+            }
+        }
+        if (forward_targets_.empty()) {
+            flash("No destinations to forward to.", 1, 2200);
+            return;
+        }
+        forward_msg_id_ = m->id;
+        forward_sel_ = 0;
+        forward_scroll_ = 0;
+        forward_open_ = true;
+        msg_actions_open_ = false;
+    }
+
+    void confirm_forward() {
+        Conversation* c = current_conv();
+        if (!c || forward_msg_id_.empty() || forward_sel_ < 0 ||
+            forward_sel_ >= static_cast<int>(forward_targets_.size())) {
+            forward_open_ = false;
+            return;
+        }
+        const ForwardTarget& target = forward_targets_[static_cast<size_t>(forward_sel_)];
+        emit_forward(c->id, forward_msg_id_, target.id);
+        forward_open_ = false;
+        forward_msg_id_.clear();
+        flash("Forwarded", 2, 1800);
+    }
+
+    void ensure_forward_visible() {
+        int n = static_cast<int>(forward_targets_.size());
+        int vis = forward_visible_rows();
+        if (forward_sel_ < 0) forward_sel_ = 0;
+        if (forward_sel_ >= n) forward_sel_ = std::max(0, n - 1);
+        if (forward_sel_ < forward_scroll_) forward_scroll_ = forward_sel_;
+        if (forward_sel_ >= forward_scroll_ + vis) forward_scroll_ = forward_sel_ - vis + 1;
+        forward_scroll_ = std::max(0, std::min(forward_scroll_, std::max(0, n - vis)));
+    }
+
     void flash(const std::string& text, int kind = 0, int64_t dur = 3000) {
         if (text.empty()) return;
         Flash f;
@@ -1280,6 +1628,15 @@ struct Ui::Impl {
         unread_total_ = 0;
         osk_open_ = false;
         picker_open_ = false;
+        picker_mode_ = PickerMode::Insert;
+        picker_tab_ = 0;
+        react_msg_id_.clear();
+        chat_msg_sel_ = -1;
+        msg_actions_open_ = false;
+        forward_open_ = false;
+        forward_targets_.clear();
+        forward_msg_id_.clear();
+        custom_emoji_index_.clear();
         token_.clear();
         token_pending_ = false;
         login_ = LoginInfo{};
@@ -1358,9 +1715,27 @@ struct Ui::Impl {
         }
     }
 
-    void leave_chat() {
+    void clear_chat_overlays() {
         osk_open_ = false;
         picker_open_ = false;
+        picker_mode_ = PickerMode::Insert;
+        picker_tab_ = 0;
+        react_msg_id_.clear();
+        chat_msg_sel_ = -1;
+        msg_actions_open_ = false;
+        forward_open_ = false;
+        forward_msg_id_.clear();
+    }
+
+    void leave_chat() {
+        if (Conversation* c = current_conv()) {
+            if (!c->reply_id.empty()) {
+                c->reply_id.clear();
+                c->reply_author.clear();
+                c->reply_preview.clear();
+            }
+        }
+        clear_chat_overlays();
         chat_focus_ = CF_Input;
         if (chat_origin_ == Screen::Guild && current_guild()) {
             screen_ = Screen::Guild;
@@ -1564,8 +1939,12 @@ struct Ui::Impl {
         screen_ = Screen::Chat;
         chat_focus_ = CF_Input;
         last_chat_focus_ = CF_Input;
-        osk_open_ = false;
-        picker_open_ = false;
+        clear_chat_overlays();
+        if (Conversation* cc = current_conv()) {
+            cc->reply_id.clear();
+            cc->reply_author.clear();
+            cc->reply_preview.clear();
+        }
         callbar_focus_ = -1;
         emit_open("channel", id);
         emit_mark_read(id);
@@ -1615,8 +1994,7 @@ struct Ui::Impl {
         screen_ = Screen::Chat;
         chat_focus_ = CF_Input;
         last_chat_focus_ = CF_Input;
-        osk_open_ = false;
-        picker_open_ = false;
+        clear_chat_overlays();
         callbar_focus_ = -1;
         dirty_ = true;
         if (conn_state_ == "online") {
@@ -1722,7 +2100,8 @@ struct Ui::Impl {
             } else {
                 y += (i == 0) ? 6.0f : (start ? 16.0f : 3.0f);
                 box.y = y;
-                box.h = m.layout->reply_h + (start ? 26.0f : 0.0f) + m.layout->body_h;
+                box.h = m.layout->reply_h + (start ? 26.0f : 0.0f) +
+                        m.layout->forwarded_h + m.layout->body_h + m.layout->reactions_h;
                 y += box.h;
             }
             boxes[static_cast<size_t>(i)] = box;
@@ -1773,7 +2152,14 @@ struct Ui::Impl {
         std::string text = trim_copy(d);
         if (text.empty()) return;
         text = truncate_codepoints(text, 2000);
-        emit_send(c->id, text);
+        if (!c->reply_id.empty()) {
+            emit_send_reply(c->id, text, c->reply_id);
+            c->reply_id.clear();
+            c->reply_author.clear();
+            c->reply_preview.clear();
+        } else {
+            emit_send(c->id, text);
+        }
         d.clear();
         c->scroll_bottom = 0.0;
         flush_focus_for_send();
@@ -1947,8 +2333,45 @@ struct Ui::Impl {
                 if (n.is_string()) m.mentions.push_back(n.string);
         }
         m.reply = v.str("reply");
+        m.reply_id = v.str("reply_id");
+        m.reply_text = v.str("reply_text");
+        m.reply_deleted = v.flag("reply_deleted", false);
+        m.forwarded = v.flag("forwarded", false);
+        m.forwarded_from = v.str("forwarded_from");
         m.attachment = v.str("attachment");
         m.edited = v.flag("edited", false);
+        if (const JsonValue* rxs = v.get("reactions"); rxs && rxs->is_array()) {
+            for (const auto& rv : rxs->array) {
+                if (m.reactions.size() >= 64) break;
+                if (!rv.is_object()) continue;
+                ReactionInfo r;
+                if (const JsonValue* em = rv.get("emoji"); em && em->is_object()) {
+                    r.emoji_id = em->str("id");
+                    r.emoji_name = em->str("name");
+                }
+                r.count = static_cast<int>(rv.integer("count", 0));
+                r.me = rv.flag("me", false);
+                r.me_burst = rv.flag("me_burst", false);
+                r.animated = rv.flag("animated", false);
+                const long long img = rv.integer("image", 0);
+                if (img > 0 && img <= 0xFFFFFFFFll) r.image = static_cast<uint32_t>(img);
+                if (r.emoji_id.empty() && r.emoji_name.empty()) continue;
+                m.reactions.push_back(std::move(r));
+            }
+        }
+        if (const JsonValue* ces = v.get("custom_emojis"); ces && ces->is_array()) {
+            for (const auto& cv : ces->array) {
+                if (m.custom_emojis.size() >= 64) break;
+                if (!cv.is_object()) continue;
+                CustomEmojiInfo ce;
+                ce.id = cv.str("id");
+                ce.name = cv.str("name");
+                ce.animated = cv.flag("animated", false);
+                const long long img = cv.integer("image", 0);
+                if (img > 0 && img <= 0xFFFFFFFFll) ce.image = static_cast<uint32_t>(img);
+                if (!ce.id.empty()) m.custom_emojis.push_back(std::move(ce));
+            }
+        }
         if (const JsonValue* media = v.get("media"); media && media->is_array()) {
             for (const auto& item : media->array) {
                 if (m.media.size() >= 4) break;  // layout/render show at most 4 media items
@@ -1972,6 +2395,49 @@ struct Ui::Impl {
             }
         }
         return m;
+    }
+
+    void index_custom_emoji(const CustomEmojiInfo& ce) {
+        if (ce.id.empty()) return;
+        auto it = custom_emoji_index_.find(ce.id);
+        if (it == custom_emoji_index_.end()) {
+            if (custom_emoji_index_.size() >= 4096) return;
+            custom_emoji_index_.emplace(ce.id, ce);
+            return;
+        }
+        CustomEmojiInfo& cur = it->second;
+        if (cur.name.empty() && !ce.name.empty()) cur.name = ce.name;
+        if (cur.image == 0 && ce.image != 0) cur.image = ce.image;
+        cur.animated = cur.animated || ce.animated;
+    }
+    void index_message_custom(const Message& m) {
+        for (const auto& ce : m.custom_emojis) index_custom_emoji(ce);
+        for (const auto& r : m.reactions) {
+            if (!r.emoji_id.empty()) {
+                CustomEmojiInfo ce;
+                ce.id = r.emoji_id;
+                ce.name = r.emoji_name;
+                ce.animated = r.animated;
+                ce.image = r.image;
+                index_custom_emoji(ce);
+            }
+        }
+    }
+    static std::vector<CustomEmojiInfo> parse_custom_emoji_array(const JsonValue* arr) {
+        std::vector<CustomEmojiInfo> out;
+        if (!arr || !arr->is_array()) return out;
+        for (const auto& cv : arr->array) {
+            if (out.size() >= 1000) break;
+            if (!cv.is_object()) continue;
+            CustomEmojiInfo ce;
+            ce.id = cv.str("id");
+            ce.name = cv.str("name");
+            ce.animated = cv.flag("animated", false);
+            const long long img = cv.integer("image", 0);
+            if (img > 0 && img <= 0xFFFFFFFFll) ce.image = static_cast<uint32_t>(img);
+            if (!ce.id.empty() && !ce.name.empty()) out.push_back(std::move(ce));
+        }
+        return out;
     }
 
     void apply_status(const JsonValue& ev) {
@@ -2189,9 +2655,14 @@ struct Ui::Impl {
                 for (const auto& n : vm->array)
                     if (n.is_string()) c.voice_members.push_back(n.string);
             }
+            c.emojis = parse_custom_emoji_array(ev.get("emojis"));
+            for (const auto& ce : c.emojis) index_custom_emoji(ce);
             if (const JsonValue* msgs = ev.get("messages"); msgs && msgs->is_array()) {
                 for (const auto& m : msgs->array)
-                    if (m.is_object()) c.messages.push_back(parse_message(m));
+                    if (m.is_object()) {
+                        c.messages.push_back(parse_message(m));
+                        index_message_custom(c.messages.back());
+                    }
             }
             if (const JsonValue* ty = ev.get("typing"); ty && ty->is_array()) {
                 for (const auto& n : ty->array)
@@ -2211,6 +2682,7 @@ struct Ui::Impl {
             const JsonValue* mv = ev.get("message");
             if (mv && mv->is_object()) {
                 Message m = parse_message(*mv);
+                index_message_custom(m);
                 Conversation* c = find_conv(ch_id);
                 if (c) {
                     bool updated = false;
@@ -2245,7 +2717,10 @@ struct Ui::Impl {
             if (c && mv && mv->is_array()) {
                 std::vector<Message> older;
                 for (const auto& m : mv->array)
-                    if (m.is_object()) older.push_back(parse_message(m));
+                    if (m.is_object()) {
+                        older.push_back(parse_message(m));
+                        index_message_custom(older.back());
+                    }
                 std::set<std::string> have;
                 for (const auto& m : c->messages)
                     if (!m.id.empty()) have.insert(m.id);
@@ -2427,6 +2902,44 @@ struct Ui::Impl {
             }
         }
 
+        // 2b. Chat overlays: forward destination picker and message action sheet.
+        if (forward_open_) {
+            int n = static_cast<int>(forward_targets_.size());
+            if (press == PRESS_UP) {
+                if (forward_sel_ > 0) --forward_sel_;
+                ensure_forward_visible();
+            } else if (press == PRESS_DOWN) {
+                if (forward_sel_ + 1 < n) ++forward_sel_;
+                ensure_forward_visible();
+            } else if (press == PRESS_ACCEPT) {
+                confirm_forward();
+            } else if (press == PRESS_BACK || press == PRESS_SECOND) {
+                forward_open_ = false;
+                forward_msg_id_.clear();
+            }
+            dirty_ = true;
+            return;
+        }
+        if (msg_actions_open_) {
+            if (press == PRESS_LEFT) {
+                msg_action_sel_ = (msg_action_sel_ + 2) % 3;
+            } else if (press == PRESS_RIGHT) {
+                msg_action_sel_ = (msg_action_sel_ + 1) % 3;
+            } else if (press == PRESS_UP) {
+                msg_action_sel_ = (msg_action_sel_ + 2) % 3;
+            } else if (press == PRESS_DOWN) {
+                msg_action_sel_ = (msg_action_sel_ + 1) % 3;
+            } else if (press == PRESS_ACCEPT) {
+                if (msg_action_sel_ == 0) open_reaction_picker();
+                else if (msg_action_sel_ == 1) start_reply_to_selected();
+                else if (msg_action_sel_ == 2) open_forward_picker();
+            } else if (press == PRESS_BACK || press == PRESS_SECOND) {
+                msg_actions_open_ = false;
+            }
+            dirty_ = true;
+            return;
+        }
+
         // 3. Overlays (on-screen keyboard / emoji picker) capture input.
         if (osk_open_) {
             if (press == PRESS_UP) osk_move(-1, 0);
@@ -2459,7 +2972,19 @@ struct Ui::Impl {
             return;
         }
         if (picker_open_) {
-            int n = static_cast<int>(emojis_.count());
+            Conversation* c = current_conv();
+            const bool has_server = c && !c->emojis.empty();
+            if (picker_tab_ == 1 && !has_server) picker_tab_ = 0;
+            if (press == PRESS_FIRST && has_server) {
+                picker_tab_ = 1 - picker_tab_;
+                picker_sel_ = 0;
+                picker_scroll_row_ = 0;
+                dirty_ = true;
+                return;
+            }
+            const bool server_tab = picker_tab_ == 1 && has_server;
+            int n = server_tab ? static_cast<int>(c->emojis.size())
+                               : static_cast<int>(emojis_.count());
             if (n > 0) {
                 int cols = 8;
                 int sel = std::max(0, std::min(picker_sel_, n - 1));
@@ -2472,11 +2997,39 @@ struct Ui::Impl {
                 } else if (press == PRESS_DOWN) {
                     if (sel + cols < n) sel += cols;
                 } else if (press == PRESS_ACCEPT) {
+                    if (picker_mode_ == PickerMode::React) {
+                        Message* m = c ? find_message_by_id(c, react_msg_id_) : nullptr;
+                        if (m && server_tab) {
+                            const CustomEmojiInfo& e = c->emojis[static_cast<size_t>(sel)];
+                            bool add = !message_has_my_reaction(*m, e.id, e.name);
+                            emit_react(c->id, m->id, e.id, e.name, add);
+                            flash(add ? "Reaction added" : "Reaction removed", 0, 1500);
+                        } else if (m) {
+                            const std::string seq = emojis_.entries()[static_cast<size_t>(sel)].seq;
+                            bool add = !message_has_my_reaction(*m, "", seq);
+                            emit_react(c->id, m->id, "", seq, add);
+                            flash(add ? "Reaction added" : "Reaction removed", 0, 1500);
+                        }
+                        picker_open_ = false;
+                        picker_mode_ = PickerMode::Insert;
+                        picker_tab_ = 0;
+                        react_msg_id_.clear();
+                        dirty_ = true;
+                        return;
+                    }
                     std::string& d = active_field();
-                    if (sel < n) d += emojis_.entries()[static_cast<size_t>(sel)].seq;
+                    if (server_tab) {
+                        const CustomEmojiInfo& e = c->emojis[static_cast<size_t>(sel)];
+                        d += custom_markup(e.id, e.name, e.animated);
+                    } else if (sel < n) {
+                        d += emojis_.entries()[static_cast<size_t>(sel)].seq;
+                    }
                 } else if (press == PRESS_BACK || press == PRESS_SECOND) {
                     picker_open_ = false;
                     picker_sel_ = sel;
+                    picker_mode_ = PickerMode::Insert;
+                    picker_tab_ = 0;
+                    react_msg_id_.clear();
                     dirty_ = true;
                     return;
                 }
@@ -2488,6 +3041,9 @@ struct Ui::Impl {
                 picker_scroll_row_ = std::max(0, picker_scroll_row_);
             } else if (press == PRESS_BACK || press == PRESS_SECOND) {
                 picker_open_ = false;
+                picker_mode_ = PickerMode::Insert;
+                picker_tab_ = 0;
+                react_msg_id_.clear();
             }
             dirty_ = true;
             return;
@@ -2789,6 +3345,17 @@ struct Ui::Impl {
         }
 
         if (chat_focus_ == CF_Messages) {
+            clamp_chat_selection();
+            int nmsg = c ? static_cast<int>(c->messages.size()) : 0;
+            if (press == PRESS_LEFT || press == PRESS_RIGHT) {
+                if (nmsg > 0) {
+                    if (chat_msg_sel_ < 0) chat_msg_sel_ = nmsg - 1;
+                    else if (press == PRESS_LEFT && chat_msg_sel_ > 0) --chat_msg_sel_;
+                    else if (press == PRESS_RIGHT && chat_msg_sel_ + 1 < nmsg) ++chat_msg_sel_;
+                }
+                dirty_ = true;
+                return;
+            }
             if (press == PRESS_UP) {
                 bool can_top_bar = true;
                 if (c) {
@@ -2803,21 +3370,30 @@ struct Ui::Impl {
                     }
                 }
                 if (can_top_bar) {
+                    chat_msg_sel_ = -1;
                     chat_focus_ = has_call_btn ? CF_Call : CF_Back;
                 }
             } else if (press == PRESS_DOWN) {
                 if (c) {
                     c->scroll_bottom = std::max<double>(0.0, c->scroll_bottom - 92.0);
                     if (c->scroll_bottom <= 0.5) {
+                        chat_msg_sel_ = -1;
                         chat_focus_ = last_chat_focus_;
                     }
                 } else {
+                    chat_msg_sel_ = -1;
                     chat_focus_ = last_chat_focus_;
                 }
             } else if (press == PRESS_BACK) {
+                chat_msg_sel_ = -1;
                 chat_focus_ = last_chat_focus_;
             } else if (press == PRESS_ACCEPT) {
-                chat_focus_ = last_chat_focus_;
+                if (chat_msg_sel_ >= 0 && chat_msg_sel_ < nmsg) {
+                    msg_actions_open_ = true;
+                    msg_action_sel_ = 0;
+                } else {
+                    chat_focus_ = last_chat_focus_;
+                }
             }
             return;
         }
@@ -2876,6 +3452,10 @@ struct Ui::Impl {
             return;
         }
         if (press == PRESS_BACK) {
+            if (c && !c->reply_id.empty()) {
+                cancel_reply();
+                return;
+            }
             leave_chat();
             return;
         }
@@ -2898,12 +3478,7 @@ struct Ui::Impl {
                     if (osk_open_) osk_open_ = false; else open_osk();
                     break;
                 case CF_Emoji:
-                    if (emojis_.count() > 0) {
-                        picker_open_ = true;
-                        picker_sel_ = std::min(picker_sel_, static_cast<int>(emojis_.count()) - 1);
-                    } else {
-                        flash("No emoji available.", 0);
-                    }
+                    open_picker_insert();
                     break;
                 case CF_Send:
                     send_draft();
@@ -2918,7 +3493,9 @@ struct Ui::Impl {
     // Input: real keyboard
     // -----------------------------------------------------------------------
     bool wants_text() const {
-        if (screen_ == Screen::Chat && !picker_open_ && !incoming_visible() && callbar_focus_ < 0) return true;
+        if (screen_ == Screen::Chat && !picker_open_ && !msg_actions_open_ && !forward_open_ &&
+            !incoming_visible() && callbar_focus_ < 0)
+            return true;
         if (screen_ == Screen::SignIn && (signin_sel_ == 1 || osk_open_)) return true;
         return false;
     }
@@ -2955,6 +3532,17 @@ struct Ui::Impl {
         const bool is_arrow = vk == 0x25 || vk == 0x26 || vk == 0x27 || vk == 0x28;
         if (vk == 0x1B) {
             // Esc always closes transient overlays, even when they suppress text input.
+            if (msg_actions_open_) {
+                msg_actions_open_ = false;
+                dirty_ = true;
+                return true;
+            }
+            if (forward_open_) {
+                forward_open_ = false;
+                forward_msg_id_.clear();
+                dirty_ = true;
+                return true;
+            }
             if (osk_open_) {
                 osk_open_ = false;
                 dirty_ = true;
@@ -2962,6 +3550,9 @@ struct Ui::Impl {
             }
             if (picker_open_) {
                 picker_open_ = false;
+                picker_mode_ = PickerMode::Insert;
+                picker_tab_ = 0;
+                react_msg_id_.clear();
                 dirty_ = true;
                 return true;
             }
@@ -3016,10 +3607,18 @@ struct Ui::Impl {
             }
             if (picker_open_) {
                 picker_open_ = false;
+                picker_mode_ = PickerMode::Insert;
+                picker_tab_ = 0;
+                react_msg_id_.clear();
                 dirty_ = true;
                 return true;
             }
             if (screen_ == Screen::Chat) {
+                Conversation* c = current_conv();
+                if (c && !c->reply_id.empty()) {
+                    cancel_reply();
+                    return true;
+                }
                 leave_chat();
                 return true;
             }
@@ -3173,6 +3772,84 @@ struct Ui::Impl {
         fill_rounded(canvas_, 504.0f, y, 3.0f, thumb_h, 1.5f, rgb(255, 255, 255, 40));
     }
 
+    // ---- custom emoji / reaction helpers ----
+    bool draw_unicode_emoji_at(const std::string& seq, float x, float y, float size) {
+        std::vector<uint32_t> cps = decode_utf8(seq);
+        if (cps.empty()) return false;
+        std::string key = normalize_emoji_key(cps, 0, cps.size());
+        const Image* im = emojis_.lookup_key(key);
+        if (!im) return false;
+        blit_image(canvas_, *im, x, y, size, size, -1.0f);
+        return true;
+    }
+
+    bool draw_custom_emoji_image_at(uint32_t image, const std::string& id, const std::string& name,
+                                    float x, float y, float size,
+                                    const ClipRect* clip = nullptr) {
+        uint32_t img = image;
+        std::string nm = name;
+        if (!id.empty()) {
+            auto it = custom_emoji_index_.find(id);
+            if (it != custom_emoji_index_.end()) {
+                if (img == 0) img = it->second.image;
+                if (nm.empty()) nm = it->second.name;
+            }
+        }
+        (void)nm;
+        if (img == 0) return false;
+        const Image* im = image_for(img);
+        if (!im) return false;
+        blit_image(canvas_, *im, x, y, size, size, -1.0f, 1.0f, clip);
+        return true;
+    }
+
+    void draw_reactions(const Message& m, float x, float top) {
+        if (m.reactions.empty()) return;
+        const int kMaxChips = 4;
+        float xcur = x;
+        int shown = 0;
+        for (const auto& r : m.reactions) {
+            if (shown >= kMaxChips) break;
+            std::string cnt = std::to_string(std::max(1, r.count));
+            float cw = tr_.width(TextRenderer::BOLD, 13.5f, cnt);
+            float w = 7.0f + 18.0f + 5.0f + cw + 9.0f;
+            if (xcur + w > x + CHAT_TEXT_W) break;
+            fill_rounded(canvas_, xcur, top, w, 24.0f, 12.0f, r.me ? C_MENTION_BG : C_ELEV);
+            if (r.me) outline_rounded(canvas_, xcur, top, w, 24.0f, 12.0f, 1.2f, C_BLURPLE);
+            bool drawn = false;
+            if (!r.emoji_id.empty()) {
+                drawn = draw_custom_emoji_image_at(r.image, r.emoji_id, r.emoji_name, xcur + 7.0f,
+                                                   top + 3.0f, 18.0f);
+            } else {
+                drawn = draw_unicode_emoji_at(r.emoji_name, xcur + 7.0f, top + 3.0f, 18.0f);
+            }
+            if (!drawn) {
+                std::string fb = !r.emoji_id.empty()
+                                     ? (r.emoji_name.empty() ? "?" : ":" + r.emoji_name + ":")
+                                     : (r.emoji_name.empty() ? "?" : r.emoji_name);
+                fb = tr_.ellipsize(TextRenderer::REGULAR, 11.5f, fb, 16.0f);
+                tr_.draw(canvas_, TextRenderer::REGULAR, 11.5f, fb, xcur + 6.0f, top + 16.5f, C_MUTED);
+            }
+            tr_.draw(canvas_, TextRenderer::BOLD, 13.5f, cnt, xcur + 7.0f + 18.0f + 5.0f, top + 17.0f,
+                     r.me ? C_MENTION_TEXT : C_BODY);
+            xcur += w + 6.0f;
+            ++shown;
+        }
+        if (shown < static_cast<int>(m.reactions.size())) {
+            std::string more = "+" + std::to_string(m.reactions.size() - shown);
+            tr_.draw(canvas_, TextRenderer::MEDIUM, 13.5f, more, xcur + 2.0f, top + 17.0f, C_MUTED);
+        }
+    }
+
+    void draw_forwarded_label(const Message& m, float x, float top) {
+        std::string s = "Forwarded";
+        if (!m.forwarded_from.empty()) s += " from " + m.forwarded_from;
+        if (atlas_.has("arrow-right")) draw_icon("arrow-right", x + 7.0f, top + 10.0f, 15.0f, C_FAINT);
+        tr_.draw(canvas_, TextRenderer::MEDIUM, 13.5f,
+                 tr_.ellipsize(TextRenderer::MEDIUM, 13.5f, s, CHAT_TEXT_W - 20.0f), x + 20.0f,
+                 top + 15.0f, C_FAINT);
+    }
+
     // ---- rich text drawing ----
     void draw_rich(const std::vector<RichRow>& rows, float x, float y, int clip_y0, int clip_y1,
                    Color base_color, const std::vector<Message::MediaItem>* media = nullptr) {
@@ -3211,9 +3888,18 @@ struct Ui::Impl {
                 for (const RichItem& it : row.items) {
                     float ix = x + it.x;
                     if (it.emoji) {
-                        const Image* im = emojis_.lookup_key(it.key);
-                        if (im) {
-                            blit_image(canvas_, *im, ix, top + 1.0f, EMOJI_SIZE, EMOJI_SIZE, -1.0f);
+                        if (it.custom_emoji) {
+                            if (!draw_custom_emoji_image_at(0, it.custom_id, it.custom_name, ix,
+                                                             top + 1.0f, EMOJI_SIZE)) {
+                                tr_.draw(canvas_, TextRenderer::REGULAR, 16.0f,
+                                         ":" + it.custom_name + ":", ix, top + 18.0f, C_MUTED,
+                                         clip_y0, clip_y1);
+                            }
+                        } else {
+                            const Image* im = emojis_.lookup_key(it.key);
+                            if (im) {
+                                blit_image(canvas_, *im, ix, top + 1.0f, EMOJI_SIZE, EMOJI_SIZE, -1.0f);
+                            }
                         }
                         continue;
                     }
@@ -3355,18 +4041,20 @@ struct Ui::Impl {
         }
     }
 
-    void draw_reply_ref(const std::string& text, float x, float top) {
+    void draw_reply_ref(const Message& m, float x, float top) {
+        std::string author = m.reply;
+        if (author.empty()) author = m.reply_deleted ? "Deleted message" : "a message";
         fill_rounded(canvas_, x - 12.0f, top + 4.0f, 2.6f, 20.0f, 1.3f, rgb(78, 80, 88));
         float r = 8.0f;
         float cx = x + 10.0f, cy = top + 13.0f;
-        fill_circle(canvas_, cx, cy, r, color_for(text, 0));
-        std::string init = utf8_upper_first(text);
+        fill_circle(canvas_, cx, cy, r, color_for(author, 0));
+        std::string init = utf8_upper_first(author);
         float fs = 10.0f;
         float iw = tr_.width(TextRenderer::BOLD, fs, init);
         tr_.draw(canvas_, TextRenderer::BOLD, fs, init, cx - iw * 0.5f, cy + 3.6f,
                  rgb(255, 255, 255));
-        std::string s = text;
-        if (s.rfind("Replying", 0) != 0) s = "Replying to " + s;
+        std::string s = "Replying to " + author;
+        if (!m.reply_deleted && !m.reply_text.empty()) s += ": " + m.reply_text;
         s = tr_.ellipsize(TextRenderer::REGULAR, 15.5f, s, CHAT_TEXT_W - 28.0f);
         tr_.draw(canvas_, TextRenderer::REGULAR, 15.5f, s, x + 24.0f, top + 19.0f, C_MUTED);
     }
@@ -3374,8 +4062,12 @@ struct Ui::Impl {
     // ---- inline field text (draft / token) with Twemoji support and tail clipping ----
     struct FieldPiece {
         bool emoji = false;
+        bool custom = false;
         std::string text;
         std::string key;
+        std::string custom_id;
+        std::string custom_name;
+        bool custom_animated = false;
         float w = 0.0f;
     };
 
@@ -3391,34 +4083,84 @@ struct Ui::Impl {
             out.push_back(p);
             run.clear();
         };
-        std::vector<uint32_t> cps = decode_utf8(text);
-        size_t i = 0;
-        while (i < cps.size()) {
-            uint32_t cp = cps[i];
-            if (is_emoji_candidate(cp)) {
-                size_t consumed = 0;
-                const Image* img = emojis_.lookup_cluster(cps, i, consumed);
-                if (img && consumed > 0) {
-                    flush();
-                    FieldPiece p;
-                    p.emoji = true;
-                    p.key = normalize_emoji_key(cps, i, i + consumed);
-                    p.w = size + 1.0f;
-                    out.push_back(std::move(p));
-                    i += consumed;
-                    continue;
+        auto add_segment = [&](const std::string& seg) {
+            std::vector<uint32_t> cps = decode_utf8(seg);
+            size_t i = 0;
+            while (i < cps.size()) {
+                uint32_t cp = cps[i];
+                if (is_emoji_candidate(cp)) {
+                    size_t consumed = 0;
+                    const Image* img = emojis_.lookup_cluster(cps, i, consumed);
+                    if (img && consumed > 0) {
+                        flush();
+                        FieldPiece p;
+                        p.emoji = true;
+                        p.key = normalize_emoji_key(cps, i, i + consumed);
+                        p.w = size + 1.0f;
+                        out.push_back(std::move(p));
+                        i += consumed;
+                        continue;
+                    }
+                    if (consumed > 1) {
+                        for (size_t k = 0; k < consumed; ++k) run += encode_utf8(cps[i + k]);
+                        i += consumed;
+                        continue;
+                    }
                 }
-                if (consumed > 1) {
-                    for (size_t k = 0; k < consumed; ++k) run += encode_utf8(cps[i + k]);
-                    i += consumed;
-                    continue;
+                run += encode_utf8(cp);
+                ++i;
+            }
+            flush();
+        };
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t tag_start = std::string::npos, tag_end = 0;
+            std::string id, name;
+            bool anim = false;
+            for (size_t k = pos; k < text.size(); ++k) {
+                if (text[k] != '<') continue;
+                size_t te = 0;
+                std::string tid, tname;
+                bool tanim = false;
+                if (parse_custom_tag_at(text, k, text.size(), te, tid, tname, tanim)) {
+                    tag_start = k;
+                    tag_end = te;
+                    id = tid;
+                    name = tname;
+                    anim = tanim;
+                    break;
                 }
             }
-            run += encode_utf8(cp);
-            ++i;
+            if (tag_start == std::string::npos) {
+                add_segment(text.substr(pos));
+                break;
+            }
+            if (tag_start > pos) add_segment(text.substr(pos, tag_start - pos));
+            FieldPiece p;
+            p.custom = true;
+            p.custom_id = id;
+            p.custom_name = name;
+            p.custom_animated = anim;
+            p.w = size + 1.0f;
+            out.push_back(std::move(p));
+            pos = tag_end;
         }
-        flush();
         return out;
+    }
+
+    // Draws a custom-emoji FieldPiece at (x, baseline); returns true (falls back to :name: text
+    // when the image has not arrived / is unknown).
+    bool draw_custom_field_piece(const FieldPiece& p, float x, float baseline, float size,
+                                 const ClipRect& clip, int font, Color color) {
+        if (draw_custom_emoji_image_at(0, p.custom_id, p.custom_name, x, baseline - size * 0.88f,
+                                       size, &clip)) {
+            return true;
+        }
+        std::string fb = ":" + p.custom_name + ":";
+        tr_.draw(canvas_, font, size * 0.82f, fb, x, baseline - 1.0f, C_MUTED, clip.y0, clip.y1,
+                 clip.x0, clip.x1);
+        (void)color;
+        return true;
     }
 
     // Draws text left aligned, or shifted to show the tail when wider than max_w. Returns the x
@@ -3463,7 +4205,10 @@ struct Ui::Impl {
         float pen = x;
         for (size_t i = start; i < pieces.size(); ++i) {
             const FieldPiece& p = pieces[i];
-            if (p.emoji) {
+            if (p.custom) {
+                draw_custom_field_piece(p, pen, baseline, size, clip, TextRenderer::REGULAR, color);
+                pen += p.w;
+            } else if (p.emoji) {
                 const Image* im = emojis_.lookup_key(p.key);
                 if (im) {
                     blit_image(canvas_, *im, pen, baseline - size * 0.88f, size + 1.0f, size + 1.0f,
@@ -3490,7 +4235,10 @@ struct Ui::Impl {
         if (total <= max_w) {
             float pen = x;
             for (const auto& p : pieces) {
-                if (p.emoji) {
+                if (p.custom) {
+                    draw_custom_field_piece(p, pen, baseline, size, clip, font, color);
+                    pen += p.w;
+                } else if (p.emoji) {
                     const Image* im = emojis_.lookup_key(p.key);
                     if (im)
                         blit_image(canvas_, *im, pen, baseline - size * 0.88f, size + 1.0f, size + 1.0f,
@@ -3510,7 +4258,9 @@ struct Ui::Impl {
         float used = 0.0f;
         for (const auto& p : pieces) {
             if (used + p.w <= budget) {
-                if (p.emoji) {
+                if (p.custom) {
+                    draw_custom_field_piece(p, pen, baseline, size, clip, font, color);
+                } else if (p.emoji) {
                     const Image* im = emojis_.lookup_key(p.key);
                     if (im)
                         blit_image(canvas_, *im, pen, baseline - size * 0.88f, size + 1.0f, size + 1.0f,
@@ -3523,7 +4273,7 @@ struct Ui::Impl {
                 used += p.w;
                 continue;
             }
-            if (p.emoji) break;
+            if (p.emoji || p.custom) break;
             // Fit as many leading codepoints of this text piece as possible.
             std::vector<uint32_t> cps = decode_utf8(p.text);
             std::string part;
@@ -4367,6 +5117,122 @@ struct Ui::Impl {
         }
     }
 
+    void draw_reply_banner(Conversation* c) {
+        if (!c || c->reply_id.empty()) return;
+        float x = 12.0f, y = static_cast<float>(chat_composer_y() - chat_reply_h());
+        float w = 488.0f, h = 34.0f;
+        fill_rounded(canvas_, x, y, w, h, 12.0f, rgb(30, 31, 35));
+        outline_rounded(canvas_, x, y, w, h, 12.0f, 1.0f, C_LINE_STRONG);
+        fill_rounded(canvas_, x, y + 5.0f, 3.0f, h - 10.0f, 1.5f, C_BLURPLE);
+        std::string author = c->reply_author.empty() ? "message" : c->reply_author;
+        fill_circle(canvas_, x + 24.0f, y + h * 0.5f, 11.0f, color_for(author, 0));
+        std::string init = utf8_upper_first(author);
+        float iw = tr_.width(TextRenderer::BOLD, 12.0f, init);
+        tr_.draw(canvas_, TextRenderer::BOLD, 12.0f, init, x + 24.0f - iw * 0.5f, y + h * 0.5f + 4.2f,
+                 rgb(255, 255, 255));
+        std::string label = "Replying to " + author;
+        if (!c->reply_preview.empty()) label += ": " + c->reply_preview;
+        std::string right = "BACK Cancel";
+        float rw = tr_.width(TextRenderer::MEDIUM, 12.0f, right);
+        tr_.draw(canvas_, TextRenderer::MEDIUM, 12.0f, right, x + w - rw - 12.0f, y + h * 0.5f + 4.0f,
+                 C_FAINT);
+        float maxw = w - 42.0f - rw - 22.0f;
+        label = tr_.ellipsize(TextRenderer::REGULAR, 15.0f, label, maxw);
+        tr_.draw(canvas_, TextRenderer::REGULAR, 15.0f, label, x + 42.0f, y + h * 0.5f + 5.0f, C_TEXT);
+    }
+
+    void draw_msg_actions() {
+        if (!msg_actions_open_) return;
+        Conversation* c = current_conv();
+        const Message* m = selected_message_const();
+        float x = 40.0f, w = 432.0f, h = 244.0f;
+        float y = std::max(static_cast<float>(inset_height()) + 16.0f,
+                           static_cast<float>(chat_composer_y()) - h - 12.0f);
+        fill_rounded(canvas_, x - 2.0f, y + 3.0f, w + 4.0f, h + 4.0f, 22.0f, rgb(0, 0, 0, 130));
+        fill_rounded(canvas_, x, y, w, h, 20.0f, C_CARD);
+        outline_rounded(canvas_, x, y, w, h, 20.0f, 1.2f, C_LINE_STRONG);
+        tr_.draw(canvas_, TextRenderer::BOLD, 19.0f, "Message actions", x + 18.0f, y + 30.0f, C_TEXT);
+        std::string excerpt;
+        if (m) {
+            excerpt = (m->author.empty() ? "Unknown" : m->author) + ": " +
+                      (m->text.empty() ? m->attachment : plain_snippet(m->text, 48));
+        }
+        if (!excerpt.empty()) {
+            excerpt = tr_.ellipsize(TextRenderer::REGULAR, 14.0f, excerpt, w - 36.0f);
+            tr_.draw(canvas_, TextRenderer::REGULAR, 14.0f, excerpt, x + 18.0f, y + 52.0f, C_MUTED);
+        }
+        static const char* kLabels[] = {"Add reaction", "Reply", "Forward"};
+        static const char* kIcons[] = {"smiley", "arrow-left", "arrow-right"};
+        for (int i = 0; i < 3; ++i) {
+            float ry = y + 68.0f + i * 50.0f;
+            bool sel = (msg_action_sel_ == i);
+            fill_rounded(canvas_, x + 12.0f, ry, w - 24.0f, 44.0f, 12.0f, sel ? C_ROW_SEL : C_ELEV);
+            if (sel) outline_rounded(canvas_, x + 12.0f, ry, w - 24.0f, 44.0f, 12.0f, 2.0f, C_BLURPLE);
+            draw_icon(kIcons[i], x + 38.0f, ry + 22.0f, 24.0f, sel ? C_TEXT : C_MUTED);
+            tr_.draw(canvas_, sel ? TextRenderer::BOLD : TextRenderer::MEDIUM, 18.0f, kLabels[i],
+                     x + 62.0f, ry + 27.5f, sel ? C_TEXT : C_BODY);
+        }
+        std::string hint = "←→ Action · ACCEPT Select · BACK Close";
+        float hw = tr_.width(TextRenderer::MEDIUM, 12.5f, hint);
+        tr_.draw(canvas_, TextRenderer::MEDIUM, 12.5f, hint, x + (w - hw) * 0.5f, y + h - 10.0f, C_FAINT);
+        (void)c;
+    }
+
+    void draw_forward_picker() {
+        if (!forward_open_) return;
+        float x = 20.0f, w = 472.0f;
+        float top = std::max(static_cast<float>(inset_height()) + 40.0f, static_cast<float>(chat_topbar_y()) + 66.0f);
+        float bottom = SCREEN_H - 18.0f;
+        float h = bottom - top;
+        fill_rounded(canvas_, x, top, w, h, 20.0f, C_CARD);
+        outline_rounded(canvas_, x, top, w, h, 20.0f, 1.2f, C_LINE_STRONG);
+        tr_.draw(canvas_, TextRenderer::BOLD, 21.0f, "Forward to", x + 18.0f, top + 34.0f, C_TEXT);
+        int n = static_cast<int>(forward_targets_.size());
+        int vis = forward_visible_rows();
+        int cols_pad = 52;
+        float list_top = top + 52.0f;
+        float list_bottom = bottom - 34.0f;
+        int rows_that_fit = std::max(1, static_cast<int>((list_bottom - list_top) / cols_pad));
+        vis = std::min(vis, rows_that_fit);
+        ensure_forward_visible();
+        canvas_.set_clip(0, static_cast<int>(list_top), SCREEN_W, static_cast<int>(list_bottom));
+        for (int r = 0; r < vis; ++r) {
+            int idx = forward_scroll_ + r;
+            if (idx >= n) break;
+            const ForwardTarget& t = forward_targets_[static_cast<size_t>(idx)];
+            float ry = list_top + r * cols_pad;
+            bool sel = (idx == forward_sel_);
+            if (sel) {
+                fill_rounded(canvas_, x + 10.0f, ry + 2.0f, w - 20.0f, cols_pad - 4.0f, 12.0f, C_ROW_SEL);
+                outline_rounded(canvas_, x + 10.0f, ry + 2.0f, w - 20.0f, cols_pad - 4.0f, 12.0f, 2.2f, C_BLURPLE);
+            }
+            if (t.is_channel) {
+                fill_circle(canvas_, x + 38.0f, ry + 26.0f, 17.0f, C_ELEV);
+                draw_icon("hash", x + 38.0f, ry + 26.0f, 22.0f, C_TEXT);
+            } else {
+                draw_avatar(x + 38.0f, ry + 26.0f, 17.0f, t.icon, t.name, t.color, "", false, C_CARD);
+            }
+            float name_max = w - 76.0f - 12.0f;
+            tr_.draw(canvas_, TextRenderer::BOLD, 17.5f,
+                     tr_.ellipsize(TextRenderer::BOLD, 17.5f, t.name, name_max), x + 66.0f, ry + 24.0f,
+                     C_TEXT);
+            tr_.draw(canvas_, TextRenderer::REGULAR, 13.5f,
+                     tr_.ellipsize(TextRenderer::REGULAR, 13.5f, t.subtitle, name_max), x + 66.0f,
+                     ry + 42.0f, C_MUTED);
+        }
+        canvas_.reset_clip();
+        if (n > vis) {
+            float track_top = list_top, track_h = list_bottom - list_top;
+            float thumb_h = std::max(24.0f, track_h * static_cast<float>(vis) / static_cast<float>(n));
+            float frac = n > vis ? static_cast<float>(forward_scroll_) / static_cast<float>(n - vis) : 0.0f;
+            fill_rounded(canvas_, x + w - 8.0f, track_top + (track_h - thumb_h) * frac, 3.0f, thumb_h,
+                         1.5f, C_FAINT);
+        }
+        std::string hint = "↑↓ Select · ACCEPT Forward · BACK Cancel";
+        float hw = tr_.width(TextRenderer::MEDIUM, 12.5f, hint);
+        tr_.draw(canvas_, TextRenderer::MEDIUM, 12.5f, hint, x + (w - hw) * 0.5f, bottom - 10.0f, C_FAINT);
+    }
+
     void draw_messages(Conversation* c, int msgs_top, int msgs_bot) {
         if (!c) {
             std::string s = "Loading messages…";
@@ -4422,11 +5288,19 @@ struct Ui::Impl {
                 }
                 continue;
             }
+            if (chat_msg_sel_ == static_cast<int>(i)) {
+                fill_rounded(canvas_, 64.0f, y - 2.0f, 446.0f, box.h + 4.0f, 12.0f, rgb(255, 255, 255, 14));
+                fill_rounded(canvas_, 64.0f, y + 4.0f, 3.0f, box.h - 8.0f, 1.5f, C_BLURPLE);
+            }
             float cy = y;
             if (box.group_start) {
                 if (m.layout->has_reply) {
-                    draw_reply_ref(m.layout->reply_text, CHAT_TEXT_X, cy);
+                    draw_reply_ref(m, CHAT_TEXT_X, cy);
                     cy += m.layout->reply_h;
+                }
+                if (m.layout->has_forwarded) {
+                    draw_forwarded_label(m, CHAT_TEXT_X, cy);
+                    cy += m.layout->forwarded_h;
                 }
                 draw_avatar(37.0f, cy + 26.0f, 25.0f, m.avatar, m.author, m.color, "", false, C_BASE);
                 Color nc = m.color != 0 ? color_for(m.author, m.color) : C_TEXT;
@@ -4448,6 +5322,9 @@ struct Ui::Impl {
                 }
             }
             draw_rich(m.layout->rows, CHAT_TEXT_X, cy, msgs_top, msgs_bot, C_BODY, &m.media);
+            if (m.layout->has_reactions) {
+                draw_reactions(m, CHAT_TEXT_X, cy + m.layout->body_h + 4.0f);
+            }
         }
         canvas_.reset_clip();
 
@@ -4466,7 +5343,8 @@ struct Ui::Impl {
         Conversation* c = current_conv();
         int top = inset;
         float t = static_cast<float>(top);
-        bool any_overlay = osk_open_ || picker_open_ || !focus_visible();
+        bool any_overlay = osk_open_ || picker_open_ || msg_actions_open_ || forward_open_ ||
+                           !focus_visible();
         bool has_call_btn = c && c->can_call && (c->kind == "dm" || c->kind == "group");
 
         // Top bar
@@ -4519,8 +5397,10 @@ struct Ui::Impl {
         int msgs_top = chat_msgs_top(), msgs_bot = chat_msgs_bottom();
         draw_messages(c, msgs_top, msgs_bot);
         if (c && !c->typing.empty() && !c->messages.empty()) {
-            draw_typing(c, static_cast<float>(msgs_bot) + 2.0f, static_cast<float>(chat_composer_y()) - 8.0f);
+            draw_typing(c, static_cast<float>(msgs_bot) + 2.0f,
+                        static_cast<float>(chat_composer_y()) - 8.0f - static_cast<float>(chat_reply_h()));
         }
+        draw_reply_banner(c);
         draw_composer(c);
     }
 
@@ -4570,15 +5450,37 @@ struct Ui::Impl {
     void draw_picker() {
         if (!picker_open_) return;
         float top = static_cast<float>(chat_overlay_top());
+        const Conversation* c = current_conv();
+        const bool has_server = c && !c->emojis.empty();
+        if (picker_tab_ == 1 && !has_server) picker_tab_ = 0;
+        const bool server_tab = picker_tab_ == 1 && has_server;
+        const bool react = picker_mode_ == PickerMode::React;
         canvas_.fill(0, static_cast<int>(top), SCREEN_W, SCREEN_H - static_cast<int>(top), rgb(10, 10, 12));
         canvas_.fill(0, static_cast<int>(top), SCREEN_W, 1, C_LINE_STRONG);
-        tr_.draw(canvas_, TextRenderer::BOLD, 19.0f, "Emoji", 16.0f, top + 29.0f, C_TEXT);
+        tr_.draw(canvas_, TextRenderer::BOLD, 19.0f, react ? "Add reaction" : "Emoji", 16.0f, top + 29.0f,
+                 C_TEXT);
         {
-            std::string h = "ACCEPT Add · BACK Close";
-            float w = tr_.width(TextRenderer::MEDIUM, 14.0f, h);
-            tr_.draw(canvas_, TextRenderer::MEDIUM, 14.0f, h, 496.0f - w, top + 28.0f, C_FAINT);
+            std::string h = react ? "ACCEPT React · BACK Close" : "ACCEPT Add · BACK Close";
+            if (has_server) h = std::string("X ") + (server_tab ? "Emoji" : "Server") + " · " + h;
+            float w = tr_.width(TextRenderer::MEDIUM, 13.5f, h);
+            tr_.draw(canvas_, TextRenderer::MEDIUM, 13.5f, h, 496.0f - w, top + 28.0f, C_FAINT);
         }
-        int n = static_cast<int>(emojis_.count());
+        float grid_top = top + 42.0f;
+        if (has_server) {
+            float ty = top + 38.0f;
+            const char* tabs[2] = {"Emoji", "Server"};
+            for (int i = 0; i < 2; ++i) {
+                bool sel = (picker_tab_ == i);
+                float tx = 16.0f + i * 92.0f;
+                fill_rounded(canvas_, tx, ty, 84.0f, 28.0f, 14.0f, sel ? C_ROW_SEL : C_ELEV);
+                if (sel) outline_rounded(canvas_, tx, ty, 84.0f, 28.0f, 14.0f, 1.6f, C_BLURPLE);
+                float tw = tr_.width(sel ? TextRenderer::BOLD : TextRenderer::MEDIUM, 14.5f, tabs[i]);
+                tr_.draw(canvas_, sel ? TextRenderer::BOLD : TextRenderer::MEDIUM, 14.5f, tabs[i],
+                         tx + (84.0f - tw) * 0.5f, ty + 19.5f, sel ? C_TEXT : C_MUTED);
+            }
+            grid_top = top + 74.0f;
+        }
+        int n = server_tab ? static_cast<int>(c->emojis.size()) : static_cast<int>(emojis_.count());
         if (n == 0) return;
         int cols = 8, vis = picker_visible_rows();
         int sel = std::max(0, std::min(picker_sel_, n - 1));
@@ -4588,7 +5490,7 @@ struct Ui::Impl {
         if (sel_row < picker_scroll_row_) picker_scroll_row_ = sel_row;
         if (sel_row >= picker_scroll_row_ + vis) picker_scroll_row_ = sel_row - vis + 1;
         picker_scroll_row_ = std::max(0, std::min(picker_scroll_row_, max_scroll_row));
-        float gx = 8.0f, gy = top + 42.0f, cw = 62.0f, ch = 56.0f;
+        float gx = 8.0f, gy = grid_top, cw = 62.0f, ch = 56.0f;
         canvas_.set_clip(0, static_cast<int>(gy), SCREEN_W, SCREEN_H);
         for (int r = 0; r < vis; ++r) {
             int row = picker_scroll_row_ + r;
@@ -4600,8 +5502,21 @@ struct Ui::Impl {
                     fill_rounded(canvas_, x + 4.0f, y + 2.0f, cw - 8.0f, ch - 4.0f, 11.0f, C_ROW_SEL);
                     outline_rounded(canvas_, x + 4.0f, y + 2.0f, cw - 8.0f, ch - 4.0f, 11.0f, 2.0f, C_BLURPLE);
                 }
-                const Image* im = emojis_.picker_image(static_cast<size_t>(idx));
-                if (im) blit_image(canvas_, *im, x + (cw - 40.0f) * 0.5f, y + (ch - 40.0f) * 0.5f, 40.0f, 40.0f, -1.0f);
+                if (server_tab) {
+                    const CustomEmojiInfo& e = c->emojis[static_cast<size_t>(idx)];
+                    const float ix = x + (cw - 40.0f) * 0.5f, iy = y + (ch - 40.0f) * 0.5f;
+                    if (!draw_custom_emoji_image_at(e.image, e.id, e.name, ix, iy, 40.0f)) {
+                        fill_rounded(canvas_, ix, iy, 40.0f, 40.0f, 10.0f, C_ELEV);
+                        std::string init = tr_.ellipsize(TextRenderer::BOLD, 15.0f,
+                                                         e.name.empty() ? "?" : e.name, 34.0f);
+                        float tw = tr_.width(TextRenderer::BOLD, 15.0f, init);
+                        tr_.draw(canvas_, TextRenderer::BOLD, 15.0f, init, ix + (40.0f - tw) * 0.5f,
+                                 iy + 25.5f, C_MUTED);
+                    }
+                } else {
+                    const Image* im = emojis_.picker_image(static_cast<size_t>(idx));
+                    if (im) blit_image(canvas_, *im, x + (cw - 40.0f) * 0.5f, y + (ch - 40.0f) * 0.5f, 40.0f, 40.0f, -1.0f);
+                }
             }
         }
         canvas_.reset_clip();
@@ -4770,9 +5685,15 @@ struct Ui::Impl {
             if (osk_open_ || picker_open_) return "";
             if (chat_focus_ == CF_Back || chat_focus_ == CF_Call)
                 return "←→ Back / Call · ↓ Messages · ↑ Call bar";
-            if (chat_focus_ == CF_Messages) return "↑↓ Scroll · ↓ at bottom returns · BACK Composer";
+            if (chat_focus_ == CF_Messages) {
+                if (chat_msg_sel_ >= 0)
+                    return "↑↓ Scroll · ←→ Select · ACCEPT Actions · BACK Composer";
+                return "↑↓ Scroll · ←→ Select · BACK Composer";
+            }
             {
                 const Conversation* c = current_conv();
+                if (c && !c->reply_id.empty())
+                    return "Replying · BACK Cancel · X Emoji · Y Send · ↑ Scroll";
                 bool has_draft = c && !trim_copy(drafts_.count(c->id) ? drafts_.at(c->id) : std::string()).empty();
                 return has_draft ? "X Emoji · Y Send · Enter Send · ↑ Scroll"
                                  : "X Emoji · Y Call · Enter Keyboard · ↑ Scroll";
@@ -4822,8 +5743,12 @@ struct Ui::Impl {
         draw_banner();
         if (osk_open_) draw_osk();
         if (screen_ == Screen::Chat && picker_open_) draw_picker();
+        if (screen_ == Screen::Chat && msg_actions_open_) draw_msg_actions();
+        if (screen_ == Screen::Chat && forward_open_) draw_forward_picker();
         draw_flash();
-        bool overlay = osk_open_ || (screen_ == Screen::Chat && picker_open_);
+        bool overlay = osk_open_ ||
+                       (screen_ == Screen::Chat &&
+                        (picker_open_ || msg_actions_open_ || forward_open_));
         if (!overlay) draw_footer(current_hints());
     }
 };

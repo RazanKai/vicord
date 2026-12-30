@@ -447,6 +447,25 @@ impl Controller {
 		}
 	}
 
+	/// Re-emit one updated message in the open channel (reaction changes), or the whole channel
+	/// snapshot if the message is no longer in the loaded timeline.
+	fn emit_reaction_message(&mut self, channel: Id, message: Id) {
+		if self.state.selected != Some(channel) || !self.is_open_channel(channel) {
+			return;
+		}
+		if let Some(current) = self.state.timeline.get(message).cloned() {
+			self.output.send_json(&viewmodel::message_event_json(
+				&self.state,
+				channel,
+				&current,
+				&self.images,
+				&self.known_names,
+			));
+		} else {
+			self.emit_channel(channel);
+		}
+	}
+
 	fn emit_current_view(&mut self) {
 		match self.view.clone() {
 			View::Dms => {
@@ -677,6 +696,12 @@ impl Controller {
 
 	fn handle_event(&mut self, event: Event) {
 		let ready = event.ready_navigation().is_some();
+		let status_before = self.state.status;
+		let mut reaction_event = false;
+		let mut reaction_target: Option<(Id, Id)> = None;
+		let mut reaction_failed = false;
+		let mut reaction_rejected = false;
+		let mut guild_emojis: Option<Id> = None;
 		let mut incoming_message: Option<Message> = None;
 		let mut history: Option<(Id, bool)> = None;
 		let mut history_failed: Option<(Id, String)> = None;
@@ -735,6 +760,46 @@ impl Controller {
 			| Event::GuildChanged(_)
 			| Event::GuildJoined(_) => channels_changed = true,
 			Event::Patch(patch) => patch_channel = Some(patch.channel),
+			Event::Reactions(reaction) => {
+				reaction_event = true;
+				use client_core::reactions::Event as R;
+				reaction_target = Some(match reaction {
+					R::Delta { channel, message, .. }
+					| R::Cleared { channel, message, .. }
+					| R::Changed { channel, message }
+					| R::Read { channel, message, .. }
+					| R::Written { channel, message, .. }
+					| R::Users { channel, message, .. } => (*channel, *message),
+				});
+				reaction_failed = matches!(
+					reaction,
+					R::Written {
+						result: Err(_),
+						..
+					} | R::Read {
+						result: Err(_),
+						..
+					}
+				);
+			}
+			Event::Rejected(command) => {
+				if let CoreCommand::Reactions(command) = command.as_ref() {
+					use client_core::reactions::Command as RC;
+					reaction_rejected = true;
+					reaction_target = Some(match command {
+						RC::Read {
+							channel, message, ..
+						}
+						| RC::Set {
+							channel, message, ..
+						}
+						| RC::Users {
+							channel, message, ..
+						} => (*channel, *message),
+					});
+				}
+			}
+			Event::GuildEmojis { guild, .. } => guild_emojis = Some(*guild),
 			_ => {}
 		}
 
@@ -770,6 +835,36 @@ impl Controller {
 		}
 		if folders_changed && matches!(self.view, View::Dms) {
 			self.emit_dms_home();
+		}
+
+		if let Some((channel, message)) = reaction_target
+			&& self.state.selected == Some(channel)
+			&& self.is_open_channel(channel)
+		{
+			self.emit_reaction_message(channel, message);
+		}
+		if reaction_failed
+			|| reaction_rejected
+			|| (reaction_event
+				&& self.state.status != status_before
+				&& !self.state.status.trim().is_empty())
+		{
+			let status = self.state.status;
+			self.emit_error(if status.trim().is_empty() {
+				"Could not update reaction.".to_owned()
+			} else {
+				status.to_owned()
+			});
+		}
+		if let Some(guild) = guild_emojis
+			&& let Some(channel) = self.state.selected
+			&& self
+				.state
+				.channel(channel)
+				.is_some_and(|channel| channel.guild == Some(guild))
+			&& self.is_open_channel(channel)
+		{
+			self.emit_channel(channel);
 		}
 
 		if let Some(message) = incoming_message {
@@ -1687,6 +1782,8 @@ impl Controller {
 				self.request_missing_previews();
 			}
 			"send" => self.handle_send(&value),
+			"react" => self.handle_react(&value),
+			"forward" => self.handle_forward(&value),
 			"attach_open" => self.handle_attach_open(&value),
 			"mark_read" => self.handle_mark_read(&value),
 			"history" => self.handle_history(&value),
@@ -1943,19 +2040,183 @@ impl Controller {
 			self.emit_error("Message is empty.");
 			return;
 		}
-		match self.state.prepare_text_send(&trimmed) {
-			Some(command) => {
+		let reply_target = match value.get("reply_to") {
+			None | Some(Value::Null) => None,
+			Some(Value::String(raw)) if raw.trim().is_empty() => None,
+			Some(raw) => match parse_id(raw).filter(|id| id.0 != 0) {
+				Some(id) => Some(id),
+				None => {
+					self.emit_error("send needs a valid reply_to message id.");
+					return;
+				}
+			},
+		};
+		let command = if let Some(target) = reply_target {
+			let mention = value["reply_mention"].as_bool().unwrap_or(true);
+			match self.state.prepare_reply_send(target, &trimmed, mention) {
+				Some(command) => command,
+				None => {
+					let status = self.state.status;
+					self.emit_error(if status.is_empty() {
+						"Could not reply to that message.".to_owned()
+					} else {
+						status.to_owned()
+					});
+					return;
+				}
+			}
+		} else {
+			match self.state.prepare_text_send(&trimmed) {
+				Some(command) => command,
+				None => {
+					let status = self.state.status;
+					self.emit_error(if status.is_empty() {
+						"Sending is unavailable right now.".to_owned()
+					} else {
+						status.to_owned()
+					});
+					return;
+				}
+			}
+		};
+		if let Some(net) = &self.net {
+			net.send_write(command);
+		}
+	}
+
+	fn handle_react(&mut self, value: &Value) {
+		let Some(channel) = parse_id(&value["channel"]) else {
+			self.emit_error("react needs a channel id.");
+			return;
+		};
+		let Some(message_id) = parse_id(&value["message"]).filter(|id| id.0 != 0) else {
+			self.emit_error("react needs a message id.");
+			return;
+		};
+		if self.state.selected != Some(channel) {
+			self.emit_error("Open the conversation before reacting.");
+			return;
+		}
+		if self.net.is_none() || self.conn != ConnState::Online {
+			self.emit_error("Not connected to Discord.");
+			return;
+		}
+		let Some(add) = value["add"].as_bool() else {
+			self.emit_error("react needs add: true or false.");
+			return;
+		};
+		let raw_id = &value["emoji"]["id"];
+		let emoji_id = match raw_id {
+			Value::Null => None,
+			_ if raw_id.is_string() || raw_id.is_number() => {
+				match parse_id(raw_id).filter(|id| id.0 != 0) {
+					Some(id) => Some(id),
+					None => {
+						self.emit_error("react needs a valid emoji id.");
+						return;
+					}
+				}
+			}
+			_ => {
+				self.emit_error("react needs a valid emoji id.");
+				return;
+			}
+		};
+		let mut name = value["emoji"]["name"]
+			.as_str()
+			.map(str::trim)
+			.filter(|name| !name.is_empty())
+			.map(str::to_owned);
+		if emoji_id.is_some()
+			&& name.is_none()
+			&& let Some(id) = emoji_id
+		{
+			name = self
+				.state
+				.custom_emoji(id)
+				.map(|(_, emoji)| emoji.name.clone());
+		}
+		let emoji = model::ReactionEmoji {
+			id: emoji_id,
+			name,
+		};
+		match self.state.prepare_set_reaction(message_id, emoji, add) {
+			Ok(Some(command)) => {
 				if let Some(net) = &self.net {
 					net.send_write(command);
 				}
+				self.emit_reaction_message(channel, message_id);
 			}
-			None => {
+			Ok(None) => {
 				let status = self.state.status;
-				self.emit_error(if status.is_empty() {
-					"Sending is unavailable right now.".to_owned()
+				self.emit_error(if status.trim().is_empty() {
+					"Could not update reaction.".to_owned()
 				} else {
 					status.to_owned()
 				});
+			}
+			Err(message) => {
+				let status = self.state.status;
+				self.emit_error(if !message.trim().is_empty() {
+					message.to_owned()
+				} else if !status.trim().is_empty() {
+					status.to_owned()
+				} else {
+					"Could not update reaction.".to_owned()
+				});
+			}
+		}
+	}
+
+	fn handle_forward(&mut self, value: &Value) {
+		let Some(channel) = parse_id(&value["channel"]) else {
+			self.emit_error("forward needs a channel id.");
+			return;
+		};
+		let Some(message_id) = parse_id(&value["message"]).filter(|id| id.0 != 0) else {
+			self.emit_error("forward needs a message id.");
+			return;
+		};
+		if self.state.selected != Some(channel) {
+			self.emit_error("Open the conversation before forwarding.");
+			return;
+		}
+		if self.net.is_none() || self.conn != ConnState::Online {
+			self.emit_error("Not connected to Discord.");
+			return;
+		}
+		let Some(target_values) = value["targets"].as_array() else {
+			self.emit_error("forward needs 1 to 5 destination channels.");
+			return;
+		};
+		let mut targets: Vec<Id> = Vec::new();
+		for target in target_values {
+			let Some(id) = parse_id(target).filter(|id| id.0 != 0) else {
+				self.emit_error("forward needs 1 to 5 destination channels.");
+				return;
+			};
+			if !targets.contains(&id) {
+				targets.push(id);
+			}
+		}
+		if targets.is_empty() || targets.len() > 5 {
+			self.emit_error("forward needs 1 to 5 destination channels.");
+			return;
+		}
+		let note = value["note"].as_str().unwrap_or("");
+		let commands = self.state.prepare_forward(message_id, &targets, note);
+		if commands.is_empty() {
+			let status = self.state.status;
+			self.emit_error(if status.trim().is_empty() {
+				"Could not forward that message.".to_owned()
+			} else {
+				status.to_owned()
+			});
+			return;
+		}
+		if let Some(net) = &self.net {
+			for command in commands {
+				net.send_write(command);
 			}
 		}
 	}
@@ -3013,6 +3274,499 @@ mod tests {
 				assert!(!replay, "failed ring must not be replayed");
 			}
 		}
+	}
+
+	fn ready_chat_controller() -> (
+		Controller,
+		std::sync::mpsc::Receiver<(u8, Vec<u8>)>,
+		tokio::runtime::Runtime,
+		tokio::sync::mpsc::UnboundedReceiver<SessionCmd>,
+	) {
+		let (mut controller, rx, runtime) = test_controller();
+		let mut state = test_support::chat_demo_state();
+		state.demo = false;
+		state.auth = AuthState::Authenticated;
+		state.gateway_connected = true;
+		state.freshness = model::Freshness::Fresh;
+		state.selected = Some(Id(20));
+		controller.state = state;
+		controller.conn = ConnState::Online;
+		controller.active_connection = Some(9);
+		controller.view = View::Channel(Id(20));
+		let (net_tx, net_rx) = tokio::sync::mpsc::unbounded_channel();
+		controller.net = Some(NetHandle {
+			connection: 9,
+			tx: net_tx,
+		});
+		let _ = drain_json(&rx);
+		(controller, rx, runtime, net_rx)
+	}
+
+	#[test]
+	fn react_command_validates_selection_and_emits_optimistic_set_reaction() {
+		let (mut controller, rx, _runtime, mut net_rx) = ready_chat_controller();
+		let message = controller.state.timeline.iter().next().unwrap().id;
+		controller
+			.state
+			.timeline
+			.set_reactions(message, Some(vec![]))
+			.unwrap();
+
+		// Wrong selected channel / missing add / malformed emoji id: error, no write.
+		controller.handle(AppMsg::Mod(json!({
+			"t": "react",
+			"channel": "21",
+			"message": message.to_string(),
+			"emoji": {"name": "👍"},
+			"add": true
+		})));
+		let events = drain_json(&rx);
+		assert!(events.iter().any(|e| e["t"] == "error"), "{events:?}");
+		assert!(net_rx.try_recv().is_err());
+
+		controller.handle(AppMsg::Mod(json!({
+			"t": "react",
+			"channel": "20",
+			"message": message.to_string(),
+			"emoji": {"name": "👍"}
+		})));
+		let events = drain_json(&rx);
+		assert!(events.iter().any(|e| e["t"] == "error"));
+		assert!(net_rx.try_recv().is_err());
+
+		controller.handle(AppMsg::Mod(json!({
+			"t": "react",
+			"channel": "20",
+			"message": message.to_string(),
+			"emoji": {"id": "not-a-snowflake", "name": "x"},
+			"add": true
+		})));
+		let events = drain_json(&rx);
+		assert!(events.iter().any(|e| e["t"] == "error"));
+		assert!(net_rx.try_recv().is_err());
+
+		// Unicode add builds a ReactionEmoji with no id and emits optimistic message update.
+		controller.handle(AppMsg::Mod(json!({
+			"t": "react",
+			"channel": "20",
+			"message": message.to_string(),
+			"emoji": {"name": "👍"},
+			"add": true
+		})));
+		match net_rx.try_recv() {
+			Ok(SessionCmd::Write(CoreCommand::Reactions(
+				client_core::reactions::Command::Set {
+					channel,
+					message: target,
+					emoji,
+					add,
+					..
+				},
+			))) => {
+				assert_eq!(channel, Id(20));
+				assert_eq!(target, message);
+				assert_eq!(emoji.id, None);
+				assert_eq!(emoji.name.as_deref(), Some("👍"));
+				assert!(add);
+			}
+			_ => panic!("expected reaction Set write"),
+		}
+		let events = drain_json(&rx);
+		let event = events
+			.iter()
+			.find(|e| e["t"] == "message")
+			.expect("optimistic message update");
+		assert_eq!(event["channel"], "20");
+		assert_eq!(event["message"]["id"], message.to_string());
+		let reactions = event["message"]["reactions"].as_array().unwrap();
+		assert_eq!(reactions[0]["emoji"]["name"], "👍");
+		assert_eq!(reactions[0]["count"], 1);
+		assert_eq!(reactions[0]["me"], true);
+		assert_eq!(reactions[0]["image"], 0);
+		assert!(!events.iter().any(|e| e["t"] == "error"));
+
+		// Custom emoji id resolves its name from the server catalog when omitted.
+		controller.state.reactions.reset();
+		controller
+			.state
+			.timeline
+			.set_reactions(message, Some(vec![]))
+			.unwrap();
+		controller.handle(AppMsg::Mod(json!({
+			"t": "react",
+			"channel": "20",
+			"message": message.to_string(),
+			"emoji": {"id": "9002"},
+			"add": true
+		})));
+		match net_rx.try_recv() {
+			Ok(SessionCmd::Write(CoreCommand::Reactions(
+				client_core::reactions::Command::Set { emoji, add, .. },
+			))) => {
+				assert_eq!(emoji.id, Some(Id(9002)));
+				assert_eq!(emoji.name.as_deref(), Some("serein_party"));
+				assert!(add);
+			}
+			_ => panic!("expected custom reaction Set write"),
+		}
+		let events = drain_json(&rx);
+		let event = events.iter().find(|e| e["t"] == "message").unwrap();
+		let reaction = &event["message"]["reactions"][0];
+		assert_eq!(reaction["emoji"]["id"], "9002");
+		assert_eq!(reaction["emoji"]["name"], "serein_party");
+		assert_eq!(reaction["animated"], true);
+		assert_eq!(reaction["me"], true);
+		assert!(reaction["image"].as_u64().is_some_and(|id| id > 0));
+
+		// Duplicate desired state (already me=true) emits an error and no write.
+		controller.handle(AppMsg::Mod(json!({
+			"t": "react",
+			"channel": "20",
+			"message": message.to_string(),
+			"emoji": {"id": "9002"},
+			"add": true
+		})));
+		let events = drain_json(&rx);
+		assert!(events.iter().any(|e| e["t"] == "error"));
+		assert!(net_rx.try_recv().is_err());
+
+		// Offline emits an error before preparing any reaction state.
+		controller.conn = ConnState::Offline;
+		controller.state.reactions.reset();
+		controller.handle(AppMsg::Mod(json!({
+			"t": "react",
+			"channel": "20",
+			"message": message.to_string(),
+			"emoji": {"name": "🔥"},
+			"add": true
+		})));
+		let events = drain_json(&rx);
+		assert!(events.iter().any(|e| e["t"] == "error"));
+		assert!(net_rx.try_recv().is_err());
+	}
+
+	#[test]
+	fn send_reply_uses_prepare_reply_send_and_preserves_plain_send() {
+		let (mut controller, rx, _runtime, mut net_rx) = ready_chat_controller();
+		let target = controller.state.timeline.iter().nth(2).unwrap().id;
+
+		controller.handle(AppMsg::Mod(json!({
+			"t": "send",
+			"channel": "20",
+			"text": "  reply text  ",
+			"reply_to": target.to_string()
+		})));
+		match net_rx.try_recv() {
+			Ok(SessionCmd::Write(CoreCommand::Send {
+				channel,
+				content,
+				reply,
+				..
+			})) => {
+				assert_eq!(channel, Id(20));
+				assert_eq!(content, "  reply text  ");
+				let reply = reply.expect("reply metadata");
+				assert_eq!(reply.target(), target);
+				assert!(reply.mention, "reply_mention defaults true");
+			}
+			_ => panic!("expected reply Send write"),
+		}
+
+		controller.handle(AppMsg::Mod(json!({
+			"t": "send",
+			"channel": "20",
+			"text": "no ping",
+			"reply_to": target.to_string(),
+			"reply_mention": false
+		})));
+		match net_rx.try_recv() {
+			Ok(SessionCmd::Write(CoreCommand::Send { reply, .. })) => {
+				let reply = reply.expect("reply metadata");
+				assert_eq!(reply.target(), target);
+				assert!(!reply.mention);
+			}
+			_ => panic!("expected reply Send write"),
+		}
+
+		// Invalid or unknown reply target: error, nothing sent.
+		controller.handle(AppMsg::Mod(json!({
+			"t": "send",
+			"channel": "20",
+			"text": "bad target",
+			"reply_to": "not-an-id"
+		})));
+		let events = drain_json(&rx);
+		assert!(events.iter().any(|e| e["t"] == "error"));
+		assert!(net_rx.try_recv().is_err());
+		controller.handle(AppMsg::Mod(json!({
+			"t": "send",
+			"channel": "20",
+			"text": "missing target",
+			"reply_to": "999999999"
+		})));
+		let events = drain_json(&rx);
+		assert!(events.iter().any(|e| e["t"] == "error"));
+		assert!(net_rx.try_recv().is_err());
+
+		// Plain send keeps the old path with no reply metadata.
+		controller.handle(AppMsg::Mod(json!({
+			"t": "send",
+			"channel": "20",
+			"text": "plain message"
+		})));
+		match net_rx.try_recv() {
+			Ok(SessionCmd::Write(CoreCommand::Send {
+				channel,
+				content,
+				reply,
+				..
+			})) => {
+				assert_eq!(channel, Id(20));
+				assert_eq!(content, "plain message");
+				assert!(reply.is_none());
+			}
+			_ => panic!("expected plain Send write"),
+		}
+	}
+
+	#[test]
+	fn forward_validates_targets_and_sends_forward_writes_with_note() {
+		let (mut controller, rx, _runtime, mut net_rx) = ready_chat_controller();
+		let target_message = controller.state.timeline.iter().next().unwrap().id;
+
+		// Wrong source channel / bad targets: error, nothing queued.
+		controller.handle(AppMsg::Mod(json!({
+			"t": "forward",
+			"channel": "21",
+			"message": target_message.to_string(),
+			"targets": ["22"]
+		})));
+		let events = drain_json(&rx);
+		assert!(events.iter().any(|e| e["t"] == "error"));
+		assert!(net_rx.try_recv().is_err());
+
+		for targets in [json!([]), json!(["bad"]), json!(["20", "21", "22", "23", "24", "25"])] {
+			controller.handle(AppMsg::Mod(json!({
+				"t": "forward",
+				"channel": "20",
+				"message": target_message.to_string(),
+				"targets": targets
+			})));
+			let events = drain_json(&rx);
+			assert!(events.iter().any(|e| e["t"] == "error"));
+			assert!(net_rx.try_recv().is_err());
+		}
+		// Unknown message / unavailable target.
+		controller.handle(AppMsg::Mod(json!({
+			"t": "forward",
+			"channel": "20",
+			"message": "999999999",
+			"targets": ["22"]
+		})));
+		assert!(drain_json(&rx).iter().any(|e| e["t"] == "error"));
+		assert!(net_rx.try_recv().is_err());
+		controller.handle(AppMsg::Mod(json!({
+			"t": "forward",
+			"channel": "20",
+			"message": target_message.to_string(),
+			"targets": ["999999999"]
+		})));
+		assert!(drain_json(&rx).iter().any(|e| e["t"] == "error"));
+		assert!(net_rx.try_recv().is_err());
+
+		// One target without a note queues one Forward write.
+		controller.handle(AppMsg::Mod(json!({
+			"t": "forward",
+			"channel": "20",
+			"message": target_message.to_string(),
+			"targets": ["22"]
+		})));
+		match net_rx.try_recv() {
+			Ok(SessionCmd::Write(CoreCommand::Forward {
+				source,
+				message,
+				guild,
+				channel,
+				..
+			})) => {
+				assert_eq!(source, Id(20));
+				assert_eq!(message, target_message);
+				assert_eq!(guild, Some(Id(10)));
+				assert_eq!(channel, Id(22));
+			}
+			_ => panic!("expected Forward write"),
+		}
+		assert!(net_rx.try_recv().is_err());
+
+		// Duplicate targets dedupe; a note sends a text message before each forward.
+		controller.handle(AppMsg::Mod(json!({
+			"t": "forward",
+			"channel": "20",
+			"message": target_message.to_string(),
+			"targets": ["21", "22", "21"],
+			"note": "look at this"
+		})));
+		let mut writes = Vec::new();
+		while let Ok(cmd) = net_rx.try_recv() {
+			writes.push(cmd);
+		}
+		assert_eq!(writes.len(), 4, "2 targets x (note + forward)");
+		assert!(matches!(
+			&writes[0],
+			SessionCmd::Write(CoreCommand::Forward { channel, .. }) if *channel == Id(21)
+		));
+		assert!(matches!(
+			&writes[1],
+			SessionCmd::Write(CoreCommand::Send { channel, content, reply: None, .. })
+				if *channel == Id(21) && content == "look at this"
+		));
+		assert!(matches!(
+			&writes[2],
+			SessionCmd::Write(CoreCommand::Forward { channel, .. }) if *channel == Id(22)
+		));
+		assert!(matches!(
+			&writes[3],
+			SessionCmd::Write(CoreCommand::Send { channel, content, reply: None, .. })
+				if *channel == Id(22) && content == "look at this"
+		));
+		assert!(!drain_json(&rx).iter().any(|e| e["t"] == "error"));
+	}
+
+	#[test]
+	fn reaction_events_update_open_message_emit_errors_and_refresh_emojis() {
+		let (mut controller, rx, _runtime, mut net_rx) = ready_chat_controller();
+		let message = controller.state.timeline.iter().next().unwrap().id;
+		controller
+			.state
+			.timeline
+			.set_reactions(message, Some(vec![]))
+			.unwrap();
+		let generation = controller.state.generation;
+
+		// Live delta from another user updates the open message in place.
+		controller.handle(AppMsg::Net(NetMsg::Event {
+			connection: 9,
+			generation,
+			event: Event::Reactions(client_core::reactions::Event::Delta {
+				channel: Id(20),
+				message,
+				user: Id(500),
+				emoji: model::ReactionEmoji {
+					id: None,
+					name: Some("👍".into()),
+				},
+				add: true,
+				burst: false,
+			}),
+		}));
+		let events = drain_json(&rx);
+		let event = events
+			.iter()
+			.find(|e| e["t"] == "message")
+			.expect("live reaction must update open message");
+		assert_eq!(event["message"]["id"], message.to_string());
+		assert_eq!(event["message"]["reactions"][0]["emoji"]["name"], "👍");
+		assert_eq!(event["message"]["reactions"][0]["count"], 1);
+		assert_eq!(event["message"]["reactions"][0]["me"], false);
+		assert!(!events.iter().any(|e| e["t"] == "error"));
+
+		// Optimistic write then rejected/forbidden response: revert projection + error.
+		controller.handle(AppMsg::Mod(json!({
+			"t": "react",
+			"channel": "20",
+			"message": message.to_string(),
+			"emoji": {"name": "👍"},
+			"add": true
+		})));
+		let _command = match net_rx.try_recv() {
+			Ok(SessionCmd::Write(command)) => command,
+			_ => panic!("expected reaction write"),
+		};
+		let request = controller.state.reactions.writing.expect("pending write").1;
+		let _ = drain_json(&rx);
+		controller.handle(AppMsg::Net(NetMsg::Event {
+			connection: 9,
+			generation,
+			event: Event::Reactions(client_core::reactions::Event::Written {
+				channel: Id(20),
+				message,
+				request,
+				result: Err(Failure::Forbidden),
+			}),
+		}));
+		let events = drain_json(&rx);
+		let event = events
+			.iter()
+			.find(|e| e["t"] == "message")
+			.expect("failed reaction must re-emit message");
+		assert_eq!(event["message"]["reactions"][0]["count"], 1);
+		assert_eq!(event["message"]["reactions"][0]["me"], false);
+		assert!(
+			events
+				.iter()
+				.any(|e| e["t"] == "error" && e["message"] == "Permission denied"),
+			"{events:?}"
+		);
+
+		// A rejected queued write (Event::Rejected) also restores and flashes an error.
+		controller.handle(AppMsg::Mod(json!({
+			"t": "react",
+			"channel": "20",
+			"message": message.to_string(),
+			"emoji": {"name": "🔥"},
+			"add": true
+		})));
+		let _ = drain_json(&rx);
+		let command = match net_rx.try_recv() {
+			Ok(SessionCmd::Write(command)) => command,
+			_ => panic!("expected reaction write"),
+		};
+		let _ = drain_json(&rx);
+		controller.handle(AppMsg::Net(NetMsg::Event {
+			connection: 9,
+			generation,
+			event: Event::Rejected(Box::new(command)),
+		}));
+		let events = drain_json(&rx);
+		assert!(
+			events.iter().any(|e| e["t"] == "message"),
+			"rejected reaction must re-emit message: {events:?}"
+		);
+		assert!(
+			events.iter().any(|e| e["t"] == "error"
+				&& e["message"].as_str().is_some_and(|m| m.contains("Work queue full"))),
+			"{events:?}"
+		);
+
+		// GuildEmojis refreshes the open channel's emoji catalog.
+		controller.handle(AppMsg::Net(NetMsg::Event {
+			connection: 9,
+			generation,
+			event: Event::GuildEmojis {
+				guild: Id(10),
+				emojis: vec![model::CustomEmoji {
+					id: Id(9999),
+					name: "fresh_emoji".into(),
+					animated: true,
+					available: true,
+					managed: false,
+					roles: Some(vec![]),
+				}],
+			},
+		}));
+		let events = drain_json(&rx);
+		let channel = events
+			.iter()
+			.rev()
+			.find(|e| e["t"] == "channel")
+			.expect("guild emoji update must re-emit channel snapshot");
+		assert_eq!(channel["id"], "20");
+		let emojis = channel["emojis"].as_array().unwrap();
+		assert_eq!(emojis.len(), 1);
+		assert_eq!(emojis[0]["id"], "9999");
+		assert_eq!(emojis[0]["name"], "fresh_emoji");
+		assert_eq!(emojis[0]["animated"], true);
+		assert!(emojis[0]["image"].as_u64().is_some_and(|id| id > 0));
 	}
 
 	#[test]

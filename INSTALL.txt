@@ -1,9 +1,9 @@
-Vicord 0.2.13 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
+Vicord 0.3.0 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
 ====================================================================================
 
 WHAT IS IN THIS FOLDER
 - package/              the Vicord PengVIn mod: copy this folder into PengVIn's mods folder as "vicord"
-- Vicord-0.2.13.zip      the same package zipped
+- Vicord-0.3.0.zip      the same package zipped
 - INSTALL.txt           this file
 
 WHAT YOU NEED
@@ -68,6 +68,17 @@ USING VICORD IN GAME
   server name in the game's own notification feed (no chime, no held-phone animation, no custom
   overlay). Incoming calls keep the game's own incoming-call notification/ringtone. Closing
   Vicord or putting the phone away keeps the call connected.
+- Reactions: messages show Unicode and server custom-emoji reaction chips with counts (your own
+  highlighted, live updates). In chat, UP enters the message list, LEFT/RIGHT selects a message,
+  ACCEPT opens actions (Add reaction / Reply / Forward). The emoji picker in reaction mode has a
+  Server tab for the current server's custom emojis (X switches tabs); ACCEPT adds/removes it.
+- Reply/Forward: choose Reply to get a reply banner above the composer (BACK cancels); sending
+  posts a real Discord reply. Choose Forward to pick a DM/group DM or current server text channel;
+  ACCEPT forwards the message and flashes "Forwarded". Received replies show author + snippet and
+  forwarded messages show a Forwarded label/origin.
+- Server custom emojis in message text, reactions and the picker render as their real Discord
+  images (animated ones show their first frame; deleted/unknown fall back to :name:). Inserting
+  from the Server tab adds <:name:id>/<a:name:id> to the draft.
 - Chat shows inline rounded photos and animated GIFs (image attachments and Discord GIF embeds).
   In an open chat, focus the chat bar and press ACCEPT on the "+" button to open a small page in
   your PC browser where you can pick PNG/JPG/WebP/GIF files (up to 10, optional caption) and send

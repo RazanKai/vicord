@@ -11,6 +11,8 @@ pub const TOAST_MAX_CHARS: usize = 200;
 pub const PREVIEW_MAX_CHARS: usize = 120;
 pub const MAX_SNAPSHOT_MESSAGES: usize = 250;
 pub const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
+pub const REPLY_PREVIEW_MAX_CHARS: usize = 80;
+const MAX_MESSAGE_CUSTOM_EMOJIS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preview {
@@ -295,6 +297,63 @@ pub fn strip_custom_emoji(text: &str) -> String {
 	out
 }
 
+/// One custom server emoji tag parsed from message text (`<:name:id>` / `<a:name:id>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomEmojiTag {
+	pub id: Id,
+	pub name: String,
+	pub animated: bool,
+}
+
+/// Extract unique custom server emoji tags from text in first-seen order. Invalid tags and
+/// non-numeric/zero ids are ignored, matching [`strip_custom_emoji`].
+pub fn parse_custom_emoji_tags(text: &str) -> Vec<CustomEmojiTag> {
+	let mut tags = Vec::new();
+	let mut rest = text;
+	while let Some(start) = rest.find('<') {
+		let after = &rest[start..];
+		let parsed = if let Some(body) = after.strip_prefix("<a:") {
+			Some((true, body))
+		} else if let Some(body) = after.strip_prefix("<:") {
+			Some((false, body))
+		} else {
+			None
+		};
+		let Some((animated, body)) = parsed else {
+			rest = &after[1..];
+			continue;
+		};
+		let Some(end) = body.find('>') else {
+			rest = &after[1..];
+			continue;
+		};
+		let inner = &body[..end];
+		let mut parts = inner.splitn(2, ':');
+		let name = parts.next().unwrap_or("");
+		let id = parts.next().unwrap_or("");
+		let valid = !name.is_empty()
+			&& !id.is_empty()
+			&& id.bytes().all(|b| b.is_ascii_digit())
+			&& name.chars().all(|c| !c.is_control() && !c.is_whitespace());
+		if valid {
+			if let Ok(value) = id.parse::<u64>()
+				&& value != 0
+				&& !tags.iter().any(|tag: &CustomEmojiTag| tag.id == Id(value))
+			{
+				tags.push(CustomEmojiTag {
+					id: Id(value),
+					name: name.to_owned(),
+					animated,
+				});
+			}
+			rest = &body[end + 1..];
+		} else {
+			rest = &after[1..];
+		}
+	}
+	tags
+}
+
 /// Parse a Discord snowflake mention body (digits only, bounded) into an id.
 fn parse_mention_id(digits: &str) -> Option<Id> {
 	if digits.is_empty() || digits.len() > 20 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -423,14 +482,26 @@ pub fn resolve_mentions(
 	resolve_tags(text, &user_name, &role_name, &channel_name)
 }
 
-/// Full message-text rendering: mention tags resolved to names, custom emoji to `:name:`.
+/// In-chat message-text rendering: mention tags resolved to names while custom server emoji
+/// `<:name:id>` / `<a:name:id>` tags are preserved for the UI to render as images.
+pub fn render_chat_text(
+	state: &State,
+	guild: Option<Id>,
+	text: &str,
+	mentioned: &[model::User],
+) -> String {
+	resolve_mentions(state, guild, text, mentioned)
+}
+
+/// Preview/toast message-text rendering: mention tags resolved to names, custom emoji to
+/// `:name:` because the game notification font cannot draw colour custom emoji images.
 pub fn render_message_text(
 	state: &State,
 	guild: Option<Id>,
 	text: &str,
 	mentioned: &[model::User],
 ) -> String {
-	strip_custom_emoji(&resolve_mentions(state, guild, text, mentioned))
+	strip_custom_emoji(&render_chat_text(state, guild, text, mentioned))
 }
 
 fn is_image_attachment(attachment: &model::Attachment) -> bool {
@@ -1279,6 +1350,99 @@ pub fn guild_json(state: &State, guild_id: Id, images: &Registry) -> Option<Valu
 	}))
 }
 
+/// Message reactions projected from Serein's optimistic display, bounded to 64 entries.
+fn reactions_json(state: &State, message: &Message, images: &Registry) -> Vec<Value> {
+	let Some(reactions) = state.reactions.display(message) else {
+		return Vec::new();
+	};
+	reactions
+		.iter()
+		.take(model::MAX_REACTIONS)
+		.map(|reaction| {
+			let (image, animated) = match reaction.emoji.id {
+				Some(id) => {
+					let animated = state
+						.custom_emoji(id)
+						.is_some_and(|(_, emoji)| emoji.animated);
+					(images.emoji_id_lazy(id, animated), animated)
+				}
+				None => (0, false),
+			};
+			json!({
+				"emoji": {
+					"id": reaction.emoji.id.map(|id| id.to_string()),
+					"name": reaction.emoji.name.as_deref(),
+				},
+				"count": reaction.count,
+				"me": reaction.me,
+				"me_burst": reaction.me_burst,
+				"image": image,
+				"animated": animated,
+			})
+		})
+		.collect()
+}
+
+/// Unique custom emoji references from message text tags, bounded and lazily imaged.
+fn custom_emojis_json(state: &State, text: &str, images: &Registry) -> Vec<Value> {
+	let mut seen = HashSet::new();
+	let mut out = Vec::new();
+	for tag in parse_custom_emoji_tags(text) {
+		if out.len() >= MAX_MESSAGE_CUSTOM_EMOJIS {
+			break;
+		}
+		if !seen.insert(tag.id) {
+			continue;
+		}
+		let catalog_animated = state
+			.custom_emoji(tag.id)
+			.is_some_and(|(_, emoji)| emoji.animated);
+		let animated = tag.animated || catalog_animated;
+		let image = images.emoji_id_lazy(tag.id, animated);
+		out.push(json!({
+			"id": tag.id.to_string(),
+			"name": tag.name,
+			"animated": animated,
+			"image": image,
+		}));
+	}
+	out
+}
+
+/// Best-effort forwarded origin: `#channel` when known, else server name, else "".
+fn forwarded_from(state: &State, message: &Message) -> String {
+	if !message.forwarded {
+		return String::new();
+	}
+	let Some(origin) = message.forward_origin else {
+		return String::new();
+	};
+	if let Some(channel) = state.channel(origin.channel)
+		&& !channel.name.is_empty()
+	{
+		return format!("#{}", channel.name);
+	}
+	if let Some(guild) = origin.guild.and_then(|id| state.guild(id)) {
+		return guild.name.clone();
+	}
+	String::new()
+}
+
+/// Bounded single-line snippet of the replied-to message when loaded and not deleted.
+fn reply_text(state: &State, message: &Message) -> String {
+	if message.reply_deleted {
+		return String::new();
+	}
+	let Some(target) = message
+		.reply_to
+		.and_then(|id| state.timeline.get_display(id))
+	else {
+		return String::new();
+	};
+	let preview = message_preview(state, target);
+	truncate_chars(&preview, REPLY_PREVIEW_MAX_CHARS)
+}
+
 /// Convert one message into the protocol message object.
 pub fn message_json(
 	state: &State,
@@ -1297,12 +1461,19 @@ pub fn message_json(
 		from_known.unwrap_or_else(|| state.message_author_name(message).to_owned())
 	};
 	let guild = state.channel(message.channel).and_then(|channel| channel.guild);
+	// Chat message text keeps custom emoji tags for in-chat image rendering; previews and
+	// notification toasts still strip them to `:name:` via `render_message_text`.
 	let text = if message.is_system() {
 		let summary = message.display_text().into_owned();
-		render_message_text(state, guild, &summary, &message.mentions)
+		render_chat_text(state, guild, &summary, &message.mentions)
 	} else {
-		render_message_text(state, guild, &message.content, &message.mentions)
+		render_chat_text(state, guild, &message.content, &message.mentions)
 	};
+	let custom_emojis = custom_emojis_json(state, &text, images);
+	let reactions = reactions_json(state, message, images);
+	let reply_id = message.reply_to.map(|id| id.to_string());
+	let reply_text = reply_text(state, message);
+	let forwarded_from = forwarded_from(state, message);
 	let mentions: Vec<String> = message
 		.mentions
 		.iter()
@@ -1341,9 +1512,17 @@ pub fn message_json(
 		"system": message.is_system(),
 		"mentions": mentions,
 		"reply": reply,
+		"reply_id": reply_id,
+		"reply_text": reply_text,
+		"reply_deleted": message.reply_deleted,
 		"attachment": attachment,
 		"media": media,
 		"edited": message.edited,
+		// Revision 18 additive fields; empty arrays are always present for deterministic shape.
+		"reactions": reactions,
+		"forwarded": message.forwarded,
+		"forwarded_from": forwarded_from,
+		"custom_emojis": custom_emojis,
 	})
 }
 
@@ -1439,6 +1618,38 @@ pub fn channel_json(
 		&& !state.older_exhausted
 		&& state.freshness == model::Freshness::Fresh;
 	let (unread, _) = unread_of(state, channel);
+	// Server custom emoji catalog for the emoji picker Server tab. DMs/group DMs have none;
+	// unknown catalogs (`None`) or unavailable entries are omitted. Image ids are lazy.
+	let emojis: Vec<Value> = if is_direct(channel) {
+		Vec::new()
+	} else {
+		channel
+			.guild
+			.zip(guild)
+			.and_then(|(guild_id, guild)| {
+				guild.emojis.as_ref().map(|emojis| {
+					emojis
+						.iter()
+						.take(model::MAX_GUILD_EMOJIS)
+						.filter(|emoji| {
+							state
+								.custom_emoji_unavailable_reason(channel_id, guild_id, emoji)
+								.is_none()
+						})
+						.map(|emoji| {
+							let image = images.emoji_id_lazy(emoji.id, emoji.animated);
+							json!({
+								"id": emoji.id.to_string(),
+								"name": emoji.name.as_str(),
+								"animated": emoji.animated,
+								"image": image,
+							})
+						})
+						.collect()
+				})
+			})
+			.unwrap_or_default()
+	};
 	let mut value = json!({
 		"t": "channel",
 		"kind": kind,
@@ -1453,6 +1664,7 @@ pub fn channel_json(
 		"typing": typing,
 		"has_more": has_more,
 		"unread": unread,
+		"emojis": emojis,
 	});
 	if let Some(call) = call {
 		value["call"] = call;
@@ -2342,7 +2554,7 @@ mod tests {
 		let row = message_json(&state, &message, &registry, &known);
 		assert_eq!(
 			row["text"],
-			"hey @Robin, ping @Robin! @Synthetic colored role see #long-form and #channel; @role @user :wave: :party: @everyone @here a < b > c"
+			"hey @Robin, ping @Robin! @Synthetic colored role see #long-form and #channel; @role @user <:wave:1> <a:party:2> @everyone @here a < b > c"
 		);
 		let text = row["text"].as_str().unwrap();
 		assert!(!text.contains("<@") && !text.contains("<#"));
@@ -2637,6 +2849,325 @@ mod tests {
 		assert!(jobs.iter().any(|job| job.url == image));
 		assert!(!jobs.iter().any(|job| job.url.contains("icon.png")));
 		assert!(!jobs.iter().any(|job| job.url.contains("embed.png") && job.url != image));
+	}
+
+	#[test]
+	fn reactions_json_projects_unicode_custom_me_and_optimistic_display() {
+		use model::{Reaction, ReactionEmoji};
+		let mut state = test_support::chat_demo_state();
+		state.timeline.clear();
+		let mut message = test_support::message(4001, Id(20));
+		message.content = "react to me".into();
+		message.reactions = Some(vec![
+			Reaction {
+				emoji: ReactionEmoji {
+					id: None,
+					name: Some("👍".into()),
+				},
+				count: 2,
+				me: true,
+				me_burst: false,
+			},
+			Reaction {
+				emoji: ReactionEmoji {
+					id: Some(Id(9002)),
+					name: Some("serein_party".into()),
+				},
+				count: 1,
+				me: false,
+				me_burst: true,
+			},
+		]);
+		state
+			.timeline
+			.insert(message.clone(), false, false)
+			.unwrap();
+		let (jobs, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+		let images = Registry::new(jobs);
+		let row = message_json(&state, &message, &images, &HashMap::new());
+		let reactions = row["reactions"].as_array().unwrap();
+		assert_eq!(reactions.len(), 2);
+		assert_eq!(reactions[0]["emoji"]["id"], serde_json::Value::Null);
+		assert_eq!(reactions[0]["emoji"]["name"], "👍");
+		assert_eq!(reactions[0]["count"], 2);
+		assert_eq!(reactions[0]["me"], true);
+		assert_eq!(reactions[0]["me_burst"], false);
+		assert_eq!(reactions[0]["image"], 0);
+		assert_eq!(reactions[0]["animated"], false);
+		assert_eq!(reactions[1]["emoji"]["id"], "9002");
+		assert_eq!(reactions[1]["emoji"]["name"], "serein_party");
+		assert_eq!(reactions[1]["count"], 1);
+		assert_eq!(reactions[1]["me"], false);
+		assert_eq!(reactions[1]["me_burst"], true);
+		assert!(reactions[1]["image"].as_u64().is_some_and(|id| id > 0));
+		assert_eq!(reactions[1]["animated"], true);
+		// Projection reserves lazy image ids only; nothing is fetched until image_need.
+		assert!(job_rx.try_recv().is_err());
+
+		// Optimistic display: prepare_reaction's preview wins over message.reactions.
+		let command = state.prepare_reaction(
+			message.id,
+			ReactionEmoji {
+				id: None,
+				name: Some("🔥".into()),
+			},
+		);
+		assert!(matches!(
+			command,
+			Some(client_core::Command::Reactions(
+				client_core::reactions::Command::Set { add: true, .. }
+			))
+		));
+		let optimistic = message_json(&state, &message, &images, &HashMap::new());
+		let reactions = optimistic["reactions"].as_array().unwrap();
+		assert_eq!(reactions.len(), 3);
+		let fire = reactions
+			.iter()
+			.find(|reaction| reaction["emoji"]["name"] == "🔥")
+			.unwrap();
+		assert_eq!(fire["count"], 1);
+		assert_eq!(fire["me"], true);
+		assert_eq!(fire["emoji"]["id"], serde_json::Value::Null);
+		assert_eq!(fire["image"], 0);
+		// Existing counts/me flags remain as projected before the optimistic toggle.
+		assert_eq!(reactions[0]["count"], 2);
+		assert_eq!(reactions[0]["me"], true);
+		assert_eq!(reactions[1]["count"], 1);
+		assert!(job_rx.try_recv().is_err());
+
+		// Removed/unknown custom reactions still project: catalog unknown -> animated false.
+		let mut unknown = message.clone();
+		unknown.id = Id(4002);
+		unknown.reactions = Some(vec![Reaction {
+			emoji: ReactionEmoji {
+				id: Some(Id(123456)),
+				name: None,
+			},
+			count: 1,
+			me: false,
+			me_burst: false,
+		}]);
+		state.reactions.reset();
+		let row = message_json(&state, &unknown, &images, &HashMap::new());
+		let reaction = &row["reactions"][0];
+		assert_eq!(reaction["emoji"]["id"], "123456");
+		assert_eq!(reaction["emoji"]["name"], serde_json::Value::Null);
+		assert_eq!(reaction["animated"], false);
+		assert!(reaction["image"].as_u64().is_some_and(|id| id > 0));
+	}
+
+	#[test]
+	fn message_json_projects_reply_preview_deleted_and_forwarded_origin() {
+		let mut state = test_support::chat_demo_state();
+		state.timeline.clear();
+		let mut target = test_support::message(4100, Id(20));
+		target.content = format!(
+			"first line\nsecond line <:serein_wave:9001> {}",
+			"word ".repeat(30)
+		);
+		state
+			.timeline
+			.insert(target.clone(), false, false)
+			.unwrap();
+		let mut reply = test_support::message(4101, Id(20));
+		reply.content = "my reply".into();
+		reply.reply_to = Some(target.id);
+		state
+			.timeline
+			.insert(reply.clone(), false, false)
+			.unwrap();
+		let registry = registry();
+		let row = message_json(&state, &reply, &registry, &HashMap::new());
+		assert_eq!(row["reply"], "You (synthetic)");
+		assert_eq!(row["reply_id"], target.id.to_string());
+		let snippet = row["reply_text"].as_str().unwrap();
+		assert!(!snippet.is_empty());
+		assert!(!snippet.contains('\n'), "reply snippet must be single-line: {snippet}");
+		assert!(snippet.chars().count() <= REPLY_PREVIEW_MAX_CHARS);
+		assert!(snippet.contains(":serein_wave:"));
+		assert!(!snippet.contains("<:"));
+		assert_eq!(row["reply_deleted"], false);
+
+		// Deleted target: flag true and no snippet.
+		let mut deleted = reply.clone();
+		deleted.id = Id(4103);
+		deleted.reply_deleted = true;
+		let row = message_json(&state, &deleted, &registry, &HashMap::new());
+		assert_eq!(row["reply_deleted"], true);
+		assert_eq!(row["reply_text"], "");
+		assert_eq!(row["reply_id"], target.id.to_string());
+
+		// Unloaded target: empty snippet, author fallback empty.
+		let mut unloaded = reply.clone();
+		unloaded.id = Id(4104);
+		unloaded.reply_to = Some(Id(999_999));
+		let row = message_json(&state, &unloaded, &registry, &HashMap::new());
+		assert_eq!(row["reply_id"], "999999");
+		assert_eq!(row["reply_text"], "");
+		assert_eq!(row["reply"], "");
+
+		// Forwarded origin: known channel -> #name, else server name, else "".
+		let mut forwarded = test_support::message(4105, Id(20));
+		forwarded.forwarded = true;
+		forwarded.forward_origin = Some(model::ForwardOrigin {
+			guild: Some(Id(10)),
+			channel: Id(20),
+			message: Id(1),
+		});
+		let row = message_json(&state, &forwarded, &registry, &HashMap::new());
+		assert_eq!(row["forwarded"], true);
+		assert_eq!(row["forwarded_from"], "#getting-started");
+		forwarded.forward_origin = Some(model::ForwardOrigin {
+			guild: Some(Id(10)),
+			channel: Id(999_999),
+			message: Id(1),
+		});
+		let row = message_json(&state, &forwarded, &registry, &HashMap::new());
+		assert_eq!(row["forwarded_from"], "Synthetic workspace");
+		forwarded.forward_origin = Some(model::ForwardOrigin {
+			guild: None,
+			channel: Id(999_999),
+			message: Id(1),
+		});
+		let row = message_json(&state, &forwarded, &registry, &HashMap::new());
+		assert_eq!(row["forwarded_from"], "");
+		forwarded.forwarded = false;
+		forwarded.forward_origin = None;
+		let row = message_json(&state, &forwarded, &registry, &HashMap::new());
+		assert_eq!(row["forwarded"], false);
+		assert_eq!(row["forwarded_from"], "");
+	}
+
+	#[test]
+	fn custom_emoji_tags_are_preserved_in_chat_and_projected_as_lazy_metadata() {
+		let state = test_support::chat_demo_state();
+		let (jobs, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+		let images = Registry::new(jobs);
+		let mut message = test_support::message(4201, Id(20));
+		message.content = "hi <@1> <:serein_wave:9001> <a:serein_party:9002> <:serein_wave:9001> <a:unknown:42> <:bad:0> <:x:notdigits>".into();
+		message.mentions.clear();
+		let row = message_json(&state, &message, &images, &HashMap::new());
+		assert_eq!(
+			row["text"],
+			"hi @You (synthetic) <:serein_wave:9001> <a:serein_party:9002> <:serein_wave:9001> <a:unknown:42> <:bad:0> <:x:notdigits>"
+		);
+		let custom = row["custom_emojis"].as_array().unwrap();
+		assert_eq!(custom.len(), 3, "unique by id: {custom:?}");
+		assert_eq!(custom[0]["id"], "9001");
+		assert_eq!(custom[0]["name"], "serein_wave");
+		assert_eq!(custom[0]["animated"], false);
+		assert!(custom[0]["image"].as_u64().is_some_and(|id| id > 0));
+		assert_eq!(custom[1]["id"], "9002");
+		assert_eq!(custom[1]["name"], "serein_party");
+		assert_eq!(custom[1]["animated"], true);
+		assert!(custom[1]["image"].as_u64().is_some_and(|id| id > 0));
+		assert_eq!(custom[2]["id"], "42");
+		assert_eq!(custom[2]["name"], "unknown");
+		assert_eq!(custom[2]["animated"], true);
+		assert!(custom[2]["image"].as_u64().is_some_and(|id| id > 0));
+		assert_ne!(custom[0]["image"], custom[1]["image"]);
+		assert!(job_rx.try_recv().is_err(), "custom emoji images are fetched lazily");
+		// Previews/toasts still strip tags to readable :name: text.
+		let preview = message_preview(&state, &message);
+		assert!(preview.contains(":serein_wave:") && preview.contains(":serein_party:"));
+		assert!(preview.contains(":unknown:"));
+		assert!(!preview.contains("<:serein_wave:"));
+		assert!(!preview.contains("<a:serein_party:"));
+		assert!(!preview.contains("<a:unknown:"));
+		// Malformed non-digit tags are left as literal text; strip converts `<:bad:0>` to `:bad:`
+		// while metadata parsing still ignores the zero id.
+		assert!(preview.contains(":bad:") && preview.contains("<:x:notdigits>"));
+		// System/regular custom emoji tag parsing ignores malformed and zero ids.
+		let tags = parse_custom_emoji_tags("<:a:1> <a:b:2> <:a:1> <:bad:0> <:x:notdigits> a < b > c");
+		assert_eq!(
+			tags,
+			vec![
+				CustomEmojiTag {
+					id: Id(1),
+					name: "a".into(),
+					animated: false
+				},
+				CustomEmojiTag {
+					id: Id(2),
+					name: "b".into(),
+					animated: true
+				},
+			]
+		);
+	}
+
+	#[test]
+	fn channel_json_includes_usable_guild_emojis_lazily_and_omits_dm_emojis() {
+		let mut state = test_support::chat_demo_state();
+		let (jobs, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+		let images = Registry::new(jobs);
+		let channel = channel_json(&state, Id(20), &images, None).unwrap();
+		let emojis = channel["emojis"].as_array().unwrap();
+		assert_eq!(emojis.len(), 2);
+		let wave = emojis.iter().find(|e| e["name"] == "serein_wave").unwrap();
+		assert_eq!(wave["id"], "9001");
+		assert_eq!(wave["animated"], false);
+		assert!(wave["image"].as_u64().is_some_and(|id| id > 0));
+		let party = emojis.iter().find(|e| e["name"] == "serein_party").unwrap();
+		assert_eq!(party["id"], "9002");
+		assert_eq!(party["animated"], true);
+		assert!(party["image"].as_u64().is_some_and(|id| id > 0));
+		assert_ne!(wave["image"], party["image"]);
+		let mut emoji_jobs = Vec::new();
+		while let Ok(job) = job_rx.try_recv() {
+			emoji_jobs.push(job.url);
+		}
+		assert!(
+			!emoji_jobs.iter().any(|url| url.contains("/emojis/")),
+			"channel emojis are lazy image ids only: {emoji_jobs:?}"
+		);
+
+		// Voice channels expose the same server emoji catalog; DMs/group DMs do not.
+		let voice = channel_json(&state, Id(25), &images, None).unwrap();
+		assert_eq!(voice["emojis"].as_array().unwrap().len(), 2);
+		let dm = channel_json(&state, Id(22), &images, None).unwrap();
+		assert_eq!(dm["emojis"], serde_json::json!([]));
+		let group = channel_json(&state, Id(29), &images, None).unwrap();
+		assert_eq!(group["emojis"], serde_json::json!([]));
+
+		// Unusable entries are filtered out via custom_emoji_unavailable_reason.
+		state.guilds[0].emojis.as_mut().unwrap().extend([
+			model::CustomEmoji {
+				id: Id(9101),
+				name: "unavailable".into(),
+				animated: false,
+				available: false,
+				managed: false,
+				roles: Some(vec![]),
+			},
+			model::CustomEmoji {
+				id: Id(9102),
+				name: "managed_bot".into(),
+				animated: false,
+				available: true,
+				managed: true,
+				roles: Some(vec![]),
+			},
+			model::CustomEmoji {
+				id: Id(9103),
+				name: "unknown_roles".into(),
+				animated: false,
+				available: true,
+				managed: false,
+				roles: None,
+			},
+		]);
+		let channel = channel_json(&state, Id(20), &images, None).unwrap();
+		let emojis = channel["emojis"].as_array().unwrap();
+		assert_eq!(emojis.len(), 2, "unavailable entries filtered: {emojis:?}");
+
+		// Unknown catalog (None) -> empty emojis list.
+		state.guilds[0].emojis = None;
+		let channel = channel_json(&state, Id(20), &images, None).unwrap();
+		assert_eq!(channel["emojis"], serde_json::json!([]));
+		while let Ok(job) = job_rx.try_recv() {
+			assert!(!job.url.contains("/emojis/"), "no emoji fetch: {}", job.url);
+		}
 	}
 
 	#[test]
