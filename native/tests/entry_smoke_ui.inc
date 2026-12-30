@@ -54,6 +54,39 @@
                                    uint32_t* duration_out = nullptr) {
         return wait_until([&] { return count_toasts(fake, text, duration_out) >= 1; }, timeout_ms);
     };
+    // AC26: drive the mod's HUD overlay callback with a fake 1080p surface and return the
+    // captured draw calls (prompt pill rects + text labels).
+    auto draw_overlay = [&]() {
+        pengvin_overlay_t s = make_overlay(fake);
+        {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            fake.overlay_rec = FakeHost::OverlayRec{};
+        }
+        mh.draw_overlay(&s);
+        std::lock_guard<std::mutex> lk(fake.mu);
+        return fake.overlay_rec;
+    };
+    auto set_phone_away = [&](bool away) {
+        std::lock_guard<std::mutex> lk(fake.mu);
+        if (away) {
+            fake.phone_flags = 0;
+            fake.phone_open_app = 0;
+            fake.phone_app_open = false;
+        } else {
+            fake.phone_flags = PENGVIN_PHONE_STATE_HOME | PENGVIN_PHONE_STATE_FREE;
+            fake.phone_open_app = fake.app_id;
+            fake.phone_app_open = true;
+        }
+    };
+    auto overlay_has_texts = [&](const FakeHost::OverlayRec& rec, bool& has_y, bool& has_tab,
+                                 bool& has_handsfree) {
+        has_y = has_tab = has_handsfree = false;
+        for (const auto& t : rec.texts) {
+            if (t == "Y") has_y = true;
+            else if (t == "Tab") has_tab = true;
+            else if (t == "Handsfree") has_handsfree = true;
+        }
+    };
 
     // --- AC3/AC4: startup unread count sets the tile dot via phone.mark(MARK) -------------
     CHECK(wait_until([&] { return mark_was_set_after(0); }, 2500));
@@ -389,6 +422,14 @@
         CHECK(fake.last_game_call(gc));
         const uint32_t hf_call_id = gc.id;
         sleep_ms(150);
+        // AC26 prompt: an unanswered incoming ring has no handsfree option, so the overlay prompt
+        // must stay hidden even with the phone away.
+        set_phone_away(true);
+        mh.tick();
+        {
+            auto rec = draw_overlay();
+            CHECK(rec.rect_calls == 0 && rec.text_calls == 0);
+        }
         const int opens_before = [&] {
             std::lock_guard<std::mutex> lk(fake.mu);
             return fake.stream_open_calls;
@@ -401,6 +442,40 @@
             std::lock_guard<std::mutex> lk(fake.mu);
             return fake.stream_open_calls > opens_before && fake.stream_total_written > 0;
         }, 7000));
+        // AC26 prompt: once answered with the phone away, the native-style prompt above the
+        // game's bottom-right call banner shows Y + Tab keycaps and "Handsfree".
+        mh.tick();
+        {
+            auto rec = draw_overlay();
+            bool has_y = false, has_tab = false, has_hf = false;
+            overlay_has_texts(rec, has_y, has_tab, has_hf);
+            CHECK(rec.rect_calls >= 2);  // pill background + keycap backgrounds
+            CHECK(rec.outline_calls >= 2);
+            CHECK(rec.text_calls >= 3);
+            CHECK(has_y && has_tab && has_hf);
+            if (!rec.rects.empty()) {
+                const auto& pill = rec.rects.front();
+                // Right-aligned with the game call banner (44 px from the right edge at 1080p)
+                // and sitting 10 px above the banner top (152 px from the bottom).
+                CHECK(std::fabs((pill.x + pill.w) - (1920.0f - 44.0f)) < 0.5f);
+                CHECK(std::fabs((pill.y + pill.h) - (1080.0f - 152.0f - 10.0f)) < 0.5f);
+                CHECK(pill.x > 1200.0f && pill.y > 700.0f);
+            }
+        }
+        // The prompt is hidden while the phone is open (the game's bottom-right banner is not
+        // the active context there), then reappears when the phone is put away again.
+        set_phone_away(false);
+        mh.tick();
+        {
+            auto rec = draw_overlay();
+            CHECK(rec.rect_calls == 0 && rec.text_calls == 0);
+        }
+        set_phone_away(true);
+        mh.tick();
+        {
+            auto rec = draw_overlay();
+            CHECK(rec.rect_calls > 0 && rec.text_calls >= 3);
+        }
         const int toasts_before_hf = toast_total();
         const int ends_before = [&] {
             std::lock_guard<std::mutex> lk(fake.mu);
@@ -425,6 +500,16 @@
         }
         pad.buttons = 0;
         CHECK(mh.gamepad(0, true, &pad) == 0);  // release is not consumed
+        // Handsfree hides the prompt immediately and it stays hidden after the next tick.
+        {
+            auto rec = draw_overlay();
+            CHECK(rec.rect_calls == 0 && rec.text_calls == 0);
+        }
+        mh.tick();
+        {
+            auto rec = draw_overlay();
+            CHECK(rec.rect_calls == 0 && rec.text_calls == 0);
+        }
         sleep_ms(350);
         // Only the title call screen ended: no call_hangup was sent, helper audio keeps going.
         CHECK(count_cmd([](const vicord::JsonValue& v) {
@@ -459,6 +544,7 @@
                 if (kv.second.open) return false;
             return true;
         }, 4000));
+        set_phone_away(false);
         sleep_ms(150);
     }
 
@@ -646,6 +732,17 @@
         CHECK(vgc.flags == PENGVIN_CALL_DIALS);
         CHECK(!vgc.name.empty() && vgc.name[0] == '#');
         CHECK(vgc.on_news != nullptr && vgc.user != 0);
+        // AC26 prompt: the Handsfree prompt shows for an outgoing/voice-channel DIALS call at any
+        // active state, including its calling animation before the title auto-ANSWERED.
+        set_phone_away(true);
+        mh.tick();
+        {
+            auto rec = draw_overlay();
+            bool has_y = false, has_tab = false, has_hf = false;
+            overlay_has_texts(rec, has_y, has_tab, has_hf);
+            CHECK(rec.rect_calls >= 2 && rec.text_calls >= 3);
+            CHECK(has_y && has_tab && has_hf);
+        }
         // Handsfree works immediately for an outgoing/voice-channel DIALS call even before the
         // title's auto-ANSWERED (during its calling animation): gamepad Y ends only the title
         // call UI via calls.end, leaves the Discord voice call running, and later helper events
@@ -663,6 +760,11 @@
             CHECK(mh.gamepad(0, true, &pad) == PENGVIN_PAD_Y);
             pad.buttons = 0;
             CHECK(mh.gamepad(0, true, &pad) == 0);
+        }
+        mh.tick();
+        {
+            auto rec = draw_overlay();
+            CHECK(rec.rect_calls == 0 && rec.text_calls == 0);
         }
         CHECK(wait_until([&] {
             std::lock_guard<std::mutex> lk(fake.mu);
@@ -711,5 +813,6 @@
         CHECK(fake.wait_command([](const vicord::JsonValue& v) {
             return v.str("t") == "call_hangup";
         }, 2000));
+        set_phone_away(false);
         sleep_ms(400);
     }

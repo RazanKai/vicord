@@ -32,6 +32,7 @@
 #include "json.hpp"
 #include "pengvin_mod.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -271,6 +272,19 @@ struct FakeHost {
     int set_want_text_calls = 0;
     int focus_calls = 0;
     std::deque<uint32_t> typed;
+
+    // HUD overlay capture (AC26 handsfree prompt).
+    struct OverlayRect {
+        float x = 0, y = 0, w = 0, h = 0;
+    };
+    struct OverlayRec {
+        int rect_calls = 0;
+        int outline_calls = 0;
+        int text_calls = 0;
+        std::vector<OverlayRect> rects;
+        std::vector<std::string> texts;
+    };
+    OverlayRec overlay_rec;
 
     pid_t helper_pid_value() {
         std::lock_guard<std::mutex> lk(mu);
@@ -950,6 +964,62 @@ static bool f_natives_on_script_thread(void) {
     return true;
 }
 
+// Minimal pengvin_overlay_t surface for the AC26 handsfree prompt checks.
+static FakeHost* overlay_fake(uintptr_t ctx) {
+    return reinterpret_cast<FakeHost*>(ctx);
+}
+
+static void f_overlay_rect(uintptr_t ctx, float x, float y, float w, float h, float, float,
+                           float, float, float) {
+    FakeHost* f = overlay_fake(ctx);
+    if (!f) return;
+    std::lock_guard<std::mutex> lk(f->mu);
+    f->overlay_rec.rect_calls++;
+    FakeHost::OverlayRect r;
+    r.x = x;
+    r.y = y;
+    r.w = w;
+    r.h = h;
+    f->overlay_rec.rects.push_back(r);
+}
+
+static void f_overlay_outline(uintptr_t ctx, float, float, float, float, float, float, float,
+                              float, float, float) {
+    FakeHost* f = overlay_fake(ctx);
+    if (!f) return;
+    std::lock_guard<std::mutex> lk(f->mu);
+    f->overlay_rec.outline_calls++;
+}
+
+static void f_overlay_text(uintptr_t ctx, float, float, pengvin_utf8_t text, float, float,
+                           float, float, float, int32_t) {
+    FakeHost* f = overlay_fake(ctx);
+    if (!f) return;
+    std::lock_guard<std::mutex> lk(f->mu);
+    f->overlay_rec.text_calls++;
+    f->overlay_rec.texts.push_back(utf8(text));
+}
+
+static void f_overlay_measure(uintptr_t /*ctx*/, pengvin_utf8_t text, float scale, float* out_w,
+                              float* out_h) {
+    const size_t n = utf8(text).size();
+    if (out_w) *out_w = std::max(1.0f, static_cast<float>(n) * 9.5f * scale);
+    if (out_h) *out_h = std::max(1.0f, 11.5f * scale);
+}
+
+static pengvin_overlay_t make_overlay(FakeHost& fake) {
+    pengvin_overlay_t s{};
+    s.size = sizeof(s);
+    s.ctx = reinterpret_cast<uintptr_t>(&fake);
+    s.width = 1920.0f;
+    s.height = 1080.0f;
+    s.rect = &f_overlay_rect;
+    s.outline = &f_overlay_outline;
+    s.text = &f_overlay_text;
+    s.measure = &f_overlay_measure;
+    return s;
+}
+
 static uint32_t f_line_state(uintptr_t ctx) {
     FakeHost* f = fake_from(ctx);
     std::lock_guard<std::mutex> lk(f->mu);
@@ -1127,6 +1197,10 @@ struct ModHandle {
 
     void tick(uint32_t frame = 0) {
         if (cb.tick) cb.tick(cb.user, frame, 0.016, true);
+    }
+
+    void draw_overlay(const pengvin_overlay_t* surface) {
+        if (cb.overlay) cb.overlay(cb.user, surface);
     }
 
     // Drives the mod's on_gamepad callback (title input thread). Returns the consumed button mask.
@@ -1312,6 +1386,7 @@ int main(int argc, char** argv) {
     CHECK(entry(&host, &cb));
     CHECK(cb.tick != nullptr && cb.on_key != nullptr && cb.shutdown != nullptr);
     CHECK(cb.on_gamepad != nullptr);
+    CHECK(cb.overlay != nullptr);
     {
         std::lock_guard<std::mutex> lk(fake.mu);
         CHECK(fake.phone_added);

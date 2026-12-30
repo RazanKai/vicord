@@ -95,6 +95,22 @@ bool game_notify_take_message(std::string& channel_out);
 // Cheap early-out when nothing is pending or live.
 void game_notify_tick(bool phone_up);
 
+// AC26 handsfree: while the Discord call keeps running after the title call UI was ended, the
+// title's own ended-call banner says "Call ended" for a few seconds. While this suppression is
+// active, the CText::Get detour recognizes that title text (captured in a short window after
+// activation) and returns "Handsfree - call continues" instead, and the feed tick removes any
+// matching title ended-call row from the HUD notification list. Clear it when the helper call
+// ends/changes or the helper stops; real call endings keep the title's normal "Call ended" UI.
+// Safe from any thread; the text hash is remembered for the session.
+void game_notify_set_call_ended_suppression(bool active);
+bool game_notify_call_ended_suppression_active();
+
+// AC26 replacement text / matcher (exposed for tests and logs).
+constexpr const char* kHandsfreeContinueText = "Handsfree - call continues";
+bool call_ended_text_matches(const char* text) noexcept;
+bool call_ended_hash_known_for_tests(uint32_t hash) noexcept;
+void reset_call_ended_for_tests() noexcept;
+
 // Best-effort removal of everything Vicord put in the feed and disable of our CText::Get
 // detour link. Safe to call from the shutdown thread (guarded/chain calls only, never
 // throws).
@@ -157,6 +173,9 @@ std::size_t text_pool_used_for_tests() noexcept;
 void set_ctext_original_for_tests(const void* fn) noexcept;
 const void* get_ctext_original_for_tests() noexcept;
 
+// Snapshot of the title "Call ended" text hashes captured during the handsfree window.
+std::size_t call_ended_hashes_snapshot(uint32_t* out, std::size_t cap) noexcept;
+
 // --- Notification feed state machine ---------------------------------------
 
 // Abstract feed backend: the real game implementation lives in game_notify.cpp; tests
@@ -171,6 +190,9 @@ struct FeedBackend {
     virtual bool append(uint32_t uid, int kind, uint32_t header_hash, uint32_t body_hash) = 0;
     // Removes the row matching uid/header. True when it is no longer in the feed.
     virtual bool remove(uint32_t uid, uint32_t header_hash) = 0;
+    // Removes title-owned feed rows whose header or body text hash is one of the suppressed
+    // "Call ended" hashes (used while handsfree keeps the Discord call alive).
+    virtual void suppress_call_ended_rows(const uint32_t* /*hashes*/, std::size_t /*count*/) {}
     // True when the provider binding is still bound (or cannot be checked safely).
     virtual bool provider_bound_any_thread() = 0;
     // True after a guarded game call faulted or the feed is structurally unusable.

@@ -110,6 +110,17 @@ std::atomic<const pengvin_host_api_t*> g_host{nullptr};
 alignas(8) uintptr_t g_ctext_original = 0;
 std::atomic<bool> g_detour_installed{false};
 std::atomic<uint64_t> g_detour_handle{0};
+
+// AC26 handsfree: while the title call UI is ended but the Discord call keeps running, the
+// title shows a misleading "Call ended" banner/notification. During the capture window after
+// handsfree we recognise that text at CText::Get and remember its hash; while suppression stays
+// active the hash is answered with kHandsfreeContinueText, and the tick removes any matching
+// title-ended row from the HUD feed.
+constexpr uint64_t kCallEndedCaptureWindowMs = 15000u;
+constexpr std::size_t kMaxCallEndedHashes = 8u;
+std::atomic<bool> g_call_ended_suppress{false};
+std::atomic<uint64_t> g_call_ended_capture_until_ms{0};
+std::array<std::atomic<uint32_t>, kMaxCallEndedHashes> g_call_ended_hashes{};
 std::atomic<uint32_t> g_tick_needed{0};
 std::atomic<bool> g_detour_warned{false};
 std::atomic<bool> g_verify_warned{false};
@@ -1501,6 +1512,50 @@ public:
         return true;  // stock script already dismissed it
     }
 
+    void suppress_call_ended_rows(const uint32_t* hashes, std::size_t count) override {
+        if (!verified_ || faulted_ || !hashes || count == 0u) return;
+        auto is_target = [&](uint32_t hash) noexcept {
+            if (hash == 0u) return false;
+            for (std::size_t k = 0; k < count; ++k) {
+                if (hashes[k] == hash) return true;
+            }
+            return false;
+        };
+        bool removed = false;
+        uint32_t i = 0;
+        while (i < rows_.count) {
+            const uint64_t row = message(i);
+            uint32_t uid = 0u, header = 0u, body = 0u;
+            if (!row || !r(row + 8u, uid)) {
+                ++i;
+                continue;
+            }
+            // Never touch Vicord's own notification rows.
+            if (uid >= kUidFirst && uid < kUidFirst + 0x100u) {
+                ++i;
+                continue;
+            }
+            bool match = r(row + 0x14u, header) && is_target(header);
+            if (!match) match = condensed_body_text_hash(row, body) && is_target(body);
+            if (!match) {
+                ++i;
+                continue;
+            }
+            const uint32_t before = rows_.count;
+            remove_row(rows_, i);
+            if (rows_.count == before) {
+                ++i;
+                continue;
+            }
+            removed = true;
+        }
+        if (removed) {
+            (void)w<uint8_t>(provider_ + kProviderHasNotificationsOff,
+                             static_cast<uint8_t>(rows_.count != 0 ? 1 : 0));
+            (void)notify_field(provider_ + kProviderHasNotificationsOff);
+        }
+    }
+
     bool provider_bound_any_thread() override {
         if (!verified_ || faulted_) return true;
         uint64_t object = 0;
@@ -1769,6 +1824,21 @@ private:
             klass != program_ + kProgramMsgClassOff)
             return 0;
         return ptr;
+    }
+
+    // Text hash of a CondensedMessage's body item (dynamicContentList -> wrapper -> BodyText).
+    bool condensed_body_text_hash(uint64_t row, uint32_t& out) const noexcept {
+        uint64_t child = 0u, storage = 0u, wrap = 0u, body = 0u;
+        uint32_t count = 0u, word = 0u;
+        if (!r(row + 0x28u, child) || !child ||
+            !r(child + kListCountOff, count) || count == 0u ||
+            !r(child + kListStorageOff, storage) || !storage ||
+            !r(storage + kArrayElementsOff, wrap) || !wrap ||
+            !r(wrap + kWrapperWordOff, word) ||
+            (word != 0u && word != kBodyTextKind) ||
+            !r(wrap + kWrapperItemOff, body) || !body)
+            return false;
+        return r(body + 0x14u, out);
     }
 
     bool grow_list() {
@@ -2194,6 +2264,15 @@ public:
             }
         }
         g_append_picture_key.store(0u, std::memory_order_release);
+        // AC26 handsfree: while the title's misleading ended-call text is suppressed, sweep any
+        // matching title-ended notification row out of the HUD feed (Vicord rows are skipped).
+        if (g_call_ended_suppress.load(std::memory_order_acquire)) {
+            uint32_t hashes[kMaxCallEndedHashes] = {};
+            const std::size_t count = call_ended_hashes_snapshot(hashes, kMaxCallEndedHashes);
+            if (count > 0u && backend_->refresh()) {
+                backend_->suppress_call_ended_rows(hashes, count);
+            }
+        }
     }
 
     void shutdown() {
@@ -2505,6 +2584,54 @@ const void* get_ctext_original_for_tests() noexcept {
         __atomic_load_n(&g_ctext_original, __ATOMIC_ACQUIRE));
 }
 
+bool call_ended_suppression_active() noexcept {
+    return g_call_ended_suppress.load(std::memory_order_acquire);
+}
+
+bool call_ended_capture_active() noexcept {
+    if (!call_ended_suppression_active()) return false;
+    const uint64_t until = g_call_ended_capture_until_ms.load(std::memory_order_acquire);
+    return until != 0u && steady_now_ms() <= until;
+}
+
+bool call_ended_hash_known(uint32_t hash) noexcept {
+    if (hash == 0u) return false;
+    for (const auto& slot : g_call_ended_hashes) {
+        if (slot.load(std::memory_order_acquire) == hash) return true;
+    }
+    return false;
+}
+
+void remember_call_ended_hash(uint32_t hash) noexcept {
+    if (hash == 0u) return;
+    for (const auto& slot : g_call_ended_hashes) {
+        if (slot.load(std::memory_order_acquire) == hash) return;
+    }
+    for (auto& slot : g_call_ended_hashes) {
+        uint32_t expected = 0u;
+        if (slot.compare_exchange_strong(expected, hash, std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+std::size_t call_ended_hashes_snapshot(uint32_t* out, std::size_t cap) noexcept {
+    if (!out || cap == 0u) return 0u;
+    std::size_t n = 0u;
+    for (const auto& slot : g_call_ended_hashes) {
+        const uint32_t hash = slot.load(std::memory_order_acquire);
+        if (hash == 0u) continue;
+        if (n >= cap) break;
+        out[n++] = hash;
+    }
+    return n;
+}
+
+const char* call_ended_replacement() noexcept {
+    return kHandsfreeContinueText;
+}
+
 void set_clock_for_tests(Engine::ClockFn fn) noexcept {
     g_runtime.set_clock(fn);
 }
@@ -2624,6 +2751,15 @@ void Engine::tick() {
             if (!backend_->provider_bound_any_thread()) item = Item{};
         }
     }
+    // AC26 handsfree: while the title's misleading ended-call text is suppressed, sweep any
+    // matching title-ended notification row out of the HUD feed (Vicord rows are skipped).
+    if (call_ended_suppression_active()) {
+        uint32_t hashes[kMaxCallEndedHashes] = {};
+        const std::size_t count = call_ended_hashes_snapshot(hashes, kMaxCallEndedHashes);
+        if (count > 0u && backend_->refresh()) {
+            backend_->suppress_call_ended_rows(hashes, count);
+        }
+    }
 }
 
 void Engine::shutdown() {
@@ -2668,11 +2804,41 @@ void publish_picture_for_tests(uint64_t key, uint32_t texture_hash, uint32_t wid
 // Global mod API
 // ---------------------------------------------------------------------------
 
+bool call_ended_text_matches(const char* text) noexcept {
+    if (!text) return false;
+    char norm[96];
+    std::size_t n = 0u;
+    for (std::size_t i = 0; text[i] != '\0' && i < 128u && n + 1u < sizeof(norm); ++i) {
+        unsigned char c = static_cast<unsigned char>(text[i]);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        if (c >= 'a' && c <= 'z') norm[n++] = static_cast<char>(c);
+    }
+    norm[n] = '\0';
+    if (n == 0u) return false;
+    if (n == 5u && std::memcmp(norm, "ended", 5u) == 0) return true;
+    return std::strstr(norm, "callended") != nullptr;
+}
+
+bool call_ended_hash_known_for_tests(uint32_t hash) noexcept {
+    return game_notify::call_ended_hash_known(hash);
+}
+
+void reset_call_ended_for_tests() noexcept {
+    using namespace game_notify;
+    g_call_ended_suppress.store(false, std::memory_order_release);
+    g_call_ended_capture_until_ms.store(0u, std::memory_order_release);
+    for (auto& slot : g_call_ended_hashes) slot.store(0u, std::memory_order_release);
+}
+
 extern "C" VICORD_MS_ABI const uint8_t* vicord_ctext_get(void* ctx, uint32_t hash,
                                                          uint32_t flag) noexcept {
     using namespace game_notify;
     if (const char* text = lookup_text(hash)) {
         return reinterpret_cast<const uint8_t*>(text);
+    }
+    const bool suppress = call_ended_suppression_active();
+    if (suppress && call_ended_hash_known(hash)) {
+        return reinterpret_cast<const uint8_t*>(kHandsfreeContinueText);
     }
     const uintptr_t original = __atomic_load_n(&g_ctext_original, __ATOMIC_ACQUIRE);
     if (!original) return nullptr;
@@ -2680,7 +2846,13 @@ extern "C" VICORD_MS_ABI const uint8_t* vicord_ctext_get(void* ctx, uint32_t has
     OriginalFn fn = nullptr;
     static_assert(sizeof(fn) == sizeof(original), "function pointer size");
     std::memcpy(&fn, &original, sizeof(fn));
-    return fn(ctx, hash, flag);
+    const uint8_t* result = fn(ctx, hash, flag);
+    if (result && suppress && call_ended_capture_active() &&
+        call_ended_text_matches(reinterpret_cast<const char*>(result))) {
+        remember_call_ended_hash(hash);
+        return reinterpret_cast<const uint8_t*>(kHandsfreeContinueText);
+    }
+    return result;
 }
 
 bool game_notify_init(const pengvin_host_api_t* host) {
@@ -2715,6 +2887,9 @@ bool game_notify_init(const pengvin_host_api_t* host) {
     g_prompt_created.store(false, std::memory_order_release);
     g_prompt_handle.store(0u, std::memory_order_release);
     g_append_picture_key.store(0u, std::memory_order_release);
+    g_call_ended_suppress.store(false, std::memory_order_release);
+    g_call_ended_capture_until_ms.store(0u, std::memory_order_release);
+    for (auto& slot : g_call_ended_hashes) slot.store(0u, std::memory_order_release);
     g_host.store(nullptr, std::memory_order_release);
     g_backend.reset();
     g_pictures.reset();
@@ -2784,6 +2959,26 @@ void game_notify_set_image(uint32_t image_id, uint16_t width, uint16_t height,
 
 bool game_notify_has_message() { return game_notify::g_runtime.has_message(); }
 
+void game_notify_set_call_ended_suppression(bool active) {
+    using namespace game_notify;
+    if (active) {
+        if (!g_call_ended_suppress.exchange(true, std::memory_order_acq_rel)) {
+            g_call_ended_capture_until_ms.store(steady_now_ms() + kCallEndedCaptureWindowMs,
+                                                std::memory_order_release);
+        }
+        g_tick_needed.store(1u, std::memory_order_release);
+    } else {
+        if (g_call_ended_suppress.exchange(false, std::memory_order_acq_rel)) {
+            g_call_ended_capture_until_ms.store(0u, std::memory_order_release);
+            g_tick_needed.store(1u, std::memory_order_release);
+        }
+    }
+}
+
+bool game_notify_call_ended_suppression_active() {
+    return game_notify::call_ended_suppression_active();
+}
+
 bool game_notify_take_message(std::string& channel_out) {
     if (!game_notify::g_runtime.take_message(channel_out)) return false;
     game_notify::g_tick_needed.store(1u, std::memory_order_release);
@@ -2835,7 +3030,8 @@ void game_notify_tick(bool phone_up) {
         }
         const bool message_visible = g_runtime.has_visible_message();
         update_contextual_prompt(host, phone_up, message_visible);
-        const uint32_t need = g_runtime.has_work() ? 1u : 0u;
+        const uint32_t need =
+            (g_runtime.has_work() || call_ended_suppression_active()) ? 1u : 0u;
         g_tick_needed.store(need, std::memory_order_release);
         // Close the race with a concurrent push that set the flag while we were storing 0:
         // any push whose flag store could be overwritten here already enqueued its item.
@@ -2849,6 +3045,8 @@ void game_notify_tick(bool phone_up) {
 
 void game_notify_shutdown() {
     using namespace game_notify;
+    g_call_ended_suppress.store(false, std::memory_order_release);
+    g_call_ended_capture_until_ms.store(0u, std::memory_order_release);
     const pengvin_host_api_t* const host = g_host.load(std::memory_order_acquire);
     // Delete the contextual prompt first, then remove feed rows, then disable the detour.
     try {

@@ -341,6 +341,7 @@ struct OriginalRecorder {
     uint32_t last_flag = 0;
 };
 OriginalRecorder g_original;
+const char* g_original_text = "original-text";
 
 extern "C" VICORD_MS_ABI const uint8_t* fake_ctext_original(void* ctx, uint32_t hash,
                                                             uint32_t flag) {
@@ -348,7 +349,7 @@ extern "C" VICORD_MS_ABI const uint8_t* fake_ctext_original(void* ctx, uint32_t 
     g_original.last_ctx = ctx;
     g_original.last_hash = hash;
     g_original.last_flag = flag;
-    return reinterpret_cast<const uint8_t*>("original-text");
+    return reinterpret_cast<const uint8_t*>(g_original_text);
 }
 
 // ---------------------------------------------------------------------------
@@ -388,6 +389,8 @@ struct FakeBackend : game_notify::FeedBackend {
     };
     std::vector<AppendRec> appends;
     std::vector<RemoveRec> removes;
+    int suppress_calls = 0;
+    std::vector<uint32_t> suppress_hashes;
 
     void begin_tick() override { ++begin_ticks; }
     bool refresh() override {
@@ -404,6 +407,10 @@ struct FakeBackend : game_notify::FeedBackend {
         ++remove_calls;
         removes.push_back({uid, header_hash});
         return true;
+    }
+    void suppress_call_ended_rows(const uint32_t* hashes, std::size_t count) override {
+        ++suppress_calls;
+        suppress_hashes.assign(hashes, hashes + count);
     }
     bool provider_bound_any_thread() override {
         ++probe_calls;
@@ -1214,6 +1221,80 @@ void test_ctext_detour_callback() {
     CHECK(g_original.calls == calls_before);
     CHECK(std::strcmp(reinterpret_cast<const char*>(vicord_ctext_get(nullptr, h1, 0u)),
                       "Alex") == 0);
+    reset_global();
+}
+
+void test_call_ended_suppression_detour_and_engine() {
+    using namespace game_notify;
+    reset_global();
+    reset_text_pool_for_tests();
+    reset_call_ended_for_tests();
+
+    // Matcher: recognizes the title's ended-call text however the banner capitalizes/punctuates
+    // it, but never ordinary call/status strings.
+    CHECK(call_ended_text_matches("Call ended"));
+    CHECK(call_ended_text_matches("Call Ended."));
+    CHECK(call_ended_text_matches("  the call ended  "));
+    CHECK(call_ended_text_matches("ENDED"));
+    CHECK(!call_ended_text_matches(nullptr));
+    CHECK(!call_ended_text_matches(""));
+    CHECK(!call_ended_text_matches("Calling Alex…"));
+    CHECK(!call_ended_text_matches("Handsfree - call continues"));
+    CHECK(!call_ended_text_matches("In call with Alex"));
+
+    // CText::Get detour: while suppression is active and inside the capture window, a foreign
+    // hash resolving to "Call ended" is remembered and answered with the handsfree text; other
+    // texts pass through unchanged; after suppression clears the title's own text returns.
+    g_original = OriginalRecorder{};
+    g_original_text = "Call ended";
+    set_ctext_original_for_tests(reinterpret_cast<const void*>(&fake_ctext_original));
+    game_notify_set_call_ended_suppression(true);
+    CHECK(game_notify_call_ended_suppression_active());
+    const uint32_t ended_hash = 0x1234ABCDu;
+    const uint8_t* first =
+        vicord_ctext_get(reinterpret_cast<void*>(0x1111), ended_hash, 0u);
+    CHECK(first != nullptr);
+    CHECK(std::strcmp(reinterpret_cast<const char*>(first), kHandsfreeContinueText) == 0);
+    CHECK(g_original.calls == 1);
+    CHECK(call_ended_hash_known_for_tests(ended_hash));
+    // Known hash is answered directly for the whole suppression window (no original call).
+    const uint8_t* second = vicord_ctext_get(nullptr, ended_hash, 0u);
+    CHECK(second != nullptr);
+    CHECK(std::strcmp(reinterpret_cast<const char*>(second), kHandsfreeContinueText) == 0);
+    CHECK(g_original.calls == 1);
+    // Unrelated text passes through untouched even while suppression is active.
+    g_original_text = "Alex";
+    const uint8_t* other = vicord_ctext_get(nullptr, 0x2222BBBBu, 0u);
+    CHECK(other != nullptr);
+    CHECK(std::strcmp(reinterpret_cast<const char*>(other), "Alex") == 0);
+    CHECK(!call_ended_hash_known_for_tests(0x2222BBBBu));
+    g_original_text = "Call ended";
+    // Once the helper call ends, suppression clears and real titles show "Call ended" normally.
+    game_notify_set_call_ended_suppression(false);
+    CHECK(!game_notify_call_ended_suppression_active());
+    const uint8_t* after = vicord_ctext_get(nullptr, ended_hash, 0u);
+    CHECK(after != nullptr);
+    CHECK(std::strcmp(reinterpret_cast<const char*>(after), "Call ended") == 0);
+    CHECK(g_original.calls == 3);
+
+    // Engine sweep hook: an active suppression tick passes the captured hash to the backend even
+    // with no Vicord notifications queued; clearing suppression stops the sweep.
+    FakeBackend fb;
+    Engine e;
+    g_now = 5000;
+    e.configure(&fb, &fake_clock);
+    e.set_available(true);
+    game_notify_set_call_ended_suppression(true);
+    e.tick();
+    CHECK(fb.suppress_calls == 1);
+    CHECK(fb.suppress_hashes.size() == 1 && fb.suppress_hashes[0] == ended_hash);
+    game_notify_set_call_ended_suppression(false);
+    e.tick();
+    CHECK(fb.suppress_calls == 1);
+
+    set_ctext_original_for_tests(nullptr);
+    g_original_text = "original-text";
+    reset_call_ended_for_tests();
     reset_global();
 }
 
@@ -3508,6 +3589,61 @@ void test_picture_override_hooks() {
 
 }  // namespace
 
+void test_real_feed_suppresses_call_ended_row() {
+    using namespace game_notify;
+    reset_global();
+    reset_text_pool_for_tests();
+    reset_call_ended_for_tests();
+    FakeHost fake;
+    FakeGame game;
+    CHECK(game.setup(fake));
+    if (!game.ok()) return;
+    fake.fake_original = reinterpret_cast<uintptr_t>(&fake_ctext_original);
+    pengvin_host_api_t host = make_host(fake);
+    host.title_base = reinterpret_cast<uintptr_t>(game.image);
+    host.title_image_size = static_cast<uint32_t>(game.image_size);
+    g_fake_host = &fake;
+    g_now = 800000;
+    g_original_text = "Call ended";
+    CHECK(game_notify_init(&host));
+    set_clock_for_tests(&fake_clock);
+    game_notify_tick(false);
+    CHECK(game_notify_available());
+
+    // Publish one real CondensedMessage row, then turn it into a title-owned ended-call banner:
+    // uid outside Vicord's range, header hash resolving to the title's "Call ended" text.
+    CHECK(game_notify_push(kKindCall, "Alex", "In call with Alex", 30000, std::string(), 0u));
+    game_notify_tick(false);
+    CHECK(game.list_count() == 1);
+    const uint64_t outer = game.element(0);
+    const uint64_t msg = fake.rd<uint64_t>(outer + 8u);
+    CHECK(msg != 0);
+    const uint32_t ended_hash = 0x76540001u;
+    fake.wr<uint32_t>(msg + 8u, 0x76543210u);
+    fake.wr<uint32_t>(msg + 0x14u, ended_hash);
+
+    game_notify_set_call_ended_suppression(true);
+    CHECK(game_notify_call_ended_suppression_active());
+    const uint8_t* replaced = vicord_ctext_get(nullptr, ended_hash, 0u);
+    CHECK(replaced != nullptr);
+    CHECK(std::strcmp(reinterpret_cast<const char*>(replaced), kHandsfreeContinueText) == 0);
+    CHECK(call_ended_hash_known_for_tests(ended_hash));
+
+    const size_t removed_before = game.removed_calls.size();
+    game_notify_tick(false);
+    CHECK(game.list_count() == 0);
+    CHECK(game.removed_calls.size() > removed_before);
+
+    game_notify_set_call_ended_suppression(false);
+    game_notify_tick(false);
+    game_notify_shutdown();
+    g_fake_host = nullptr;
+    set_clock_for_tests(nullptr);
+    g_original_text = "original-text";
+    reset_call_ended_for_tests();
+    game.destroy();
+}
+
 void test_avatar_circular_mask() {
     using namespace game_notify;
     reset_global();
@@ -3576,6 +3712,7 @@ int main() {
     test_picture_key();
     test_text_pool();
     test_ctext_detour_callback();
+    test_call_ended_suppression_detour_and_engine();
     test_ctext_detour_install_paths();
     test_engine_basic_publish_and_expiry();
     test_engine_duration_clamp();
@@ -3593,6 +3730,7 @@ int main() {
     test_avatar_picture_fallbacks_and_lru();
     test_avatar_publish_grace_and_diagnostics();
     test_picture_override_hooks();
+    test_real_feed_suppresses_call_ended_row();
     test_avatar_circular_mask();
 
     std::printf("game_notify_tests: %d checks, %d failed\n", g_checks, g_failed);
