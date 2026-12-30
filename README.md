@@ -206,9 +206,10 @@ a controller, or the real keyboard:
   bar shows `Ringing…` until someone answers, then the connected timer. They use the game's own
   call UI in dialling mode, so the actual in-game call toast/call screen with the running timer
   appears for the call (with the contact/group/channel name and picture); the Discord call audio
-  still plays through the game audio as usual. Pressing **Y** / **Tab** (handsfree) ends only the
-  game call screen while the Discord call keeps running in the background. If the game calls
-  interface is unavailable, Vicord falls back to a call-style notification toast
+  still plays through the game audio as usual. Pressing **Y** / **Tab** (handsfree) works at any
+  point of an outgoing/voice-channel call — including during the calling animation — and ends
+  only the game call screen while the Discord call keeps running in the background. If the game
+  calls interface is unavailable, Vicord falls back to a call-style notification toast
   (`Calling <name>…` / `Voice connected · #channel`).
 - A call keeps running while you close Vicord, open another phone app or put the phone away;
   reopening Vicord shows the call bar with the running timer. The phone is never closed or lowered
@@ -275,7 +276,8 @@ In **Pause → Settings → PengVIn → Mods → Vicord**:
   settings and login live only in `<mods folder>/.pengvin/data/vicord/`.
 - **Incoming calls use PengVIn's calls interface** (`host->calls`, ABI 1.9) so the game shows its
   own incoming-call UI and ringtone, kept in sync with Discord (answer/decline/hang-up on either
-  side); handsfree (controller Y / keyboard Tab once the title call is answered) ends only that
+  side); handsfree (controller Y / keyboard Tab — after an incoming call is answered, or at any
+  point of an outgoing/voice-channel call including the calling animation) ends only that
   title call UI (`calls.end`) while the Discord call stays in Vicord's background audio stream.
   **Outgoing calls and server voice channels** use the same calls interface in dialling mode so
   the actual in-game call toast/timer is shown, with a call-style notification toast only as a

@@ -646,15 +646,39 @@
         CHECK(vgc.flags == PENGVIN_CALL_DIALS);
         CHECK(!vgc.name.empty() && vgc.name[0] == '#');
         CHECK(vgc.on_news != nullptr && vgc.user != 0);
-        // Title auto-answer of a DIALS call must NOT send call_answer (there is no incoming call).
-        const int answers_before = count_cmd([](const vicord::JsonValue& v) {
-            return v.str("t") == "call_answer";
+        // Handsfree works immediately for an outgoing/voice-channel DIALS call even before the
+        // title's auto-ANSWERED (during its calling animation): gamepad Y ends only the title
+        // call UI via calls.end, leaves the Discord voice call running, and later helper events
+        // (connected) do not restart the title call UI.
+        const int vends_before_hf = [&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.calls_end_calls;
+        }();
+        const int vhangup_before_hf = count_cmd([](const vicord::JsonValue& v) {
+            return v.str("t") == "call_hangup";
         });
-        CHECK(fake.fire_call_news(vgc.id, PENGVIN_CALL_ANSWERED));
-        sleep_ms(150);
+        {
+            pengvin_pad_t pad{};
+            pad.buttons = PENGVIN_PAD_Y;
+            CHECK(mh.gamepad(0, true, &pad) == PENGVIN_PAD_Y);
+            pad.buttons = 0;
+            CHECK(mh.gamepad(0, true, &pad) == 0);
+        }
+        CHECK(wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.calls_end_calls > vends_before_hf;
+        }, 2000));
+        {
+            auto ends = fake.game_call_end_ids();
+            bool found = false;
+            for (uint32_t id : ends)
+                if (id == vgc.id) found = true;
+            CHECK(found);
+        }
         CHECK(count_cmd([](const vicord::JsonValue& v) {
-            return v.str("t") == "call_answer";
-        }) == answers_before);
+            return v.str("t") == "call_hangup";
+        }) == vhangup_before_hf);
+        const size_t vcalls_after_hf = fake.game_call_count();
         std::string voice_channel_id;
         for (const auto& js : fake.commands()) {
             bool ok = false;
@@ -675,22 +699,17 @@
             std::lock_guard<std::mutex> lk(fake.mu);
             return fake.paint_count > paints_before;
         }, 2000));
+        // Helper's later connecting -> connected events must NOT restart the title call UI after
+        // handsfree dismissed it.
+        CHECK(fake.game_call_count() == vcalls_after_hf);
 
-        // Hang up from the guild call bar: walk UP to the top channel, then UP into the call bar.
+        // Hang up the (now handsfree) guild call from the call bar.
         for (int i = 0; i < 9; ++i) mh.press(PENGVIN_PHONE_UP);
         mh.press(PENGVIN_PHONE_UP);  // enters the call bar on Mute
         mh.press(PENGVIN_PHONE_RIGHT);
-        const int voice_ends_before = [&] {
-            std::lock_guard<std::mutex> lk(fake.mu);
-            return fake.calls_end_calls;
-        }();
         mh.press(PENGVIN_PHONE_ACCEPT);
         CHECK(fake.wait_command([](const vicord::JsonValue& v) {
             return v.str("t") == "call_hangup";
         }, 2000));
-        CHECK(wait_until([&] {
-            std::lock_guard<std::mutex> lk(fake.mu);
-            return fake.calls_end_calls > voice_ends_before;
-        }, 3000));
         sleep_ms(400);
     }

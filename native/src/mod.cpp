@@ -505,9 +505,12 @@ void push_call_toast(Mod& m, const HelperCall& c, const std::string& header,
     }
 }
 
-bool has_answered_game_call(Mod& m) {
+// Handsfree is allowed once an incoming call is answered, and at any active state for
+// outgoing/voice-channel title calls (their dialling/calling animation starts before ANSWERED).
+bool can_activate_handsfree(Mod& m) {
     std::lock_guard<std::mutex> lk(m.call_mu);
-    return m.game_call_id != 0 && m.game_call_answered;
+    if (m.game_call_id == 0) return false;
+    return m.game_call_answered || !m.game_call_incoming;
 }
 
 // AC26: ends only the title's native call screen (stops the held-phone animation) while the
@@ -517,7 +520,8 @@ bool activate_handsfree(Mod& m) {
     uint32_t id = 0;
     {
         std::lock_guard<std::mutex> lk(m.call_mu);
-        if (m.game_call_id == 0 || !m.game_call_answered) return false;
+        if (m.game_call_id == 0) return false;
+        if (!m.game_call_answered && m.game_call_incoming) return false;
         const std::string key = m.game_call_helper_key;
         id = take_game_call_locked(m);
         // Remember this helper call was switched to handsfree so later helper call events do not
@@ -1374,7 +1378,7 @@ bool cb_on_key(uintptr_t user, uint8_t vk, bool down, uint16_t repeats, uint8_t 
         // AC26: while a call answered on the title's native call screen is active, Tab (the
         // keyboard equivalent of controller Y) switches it to handsfree without ending Discord.
         if (down && repeats == 0 && vk == PENGVIN_VK_TAB &&
-            !m->typing_wanted.load(std::memory_order_acquire) && has_answered_game_call(*m)) {
+            !m->typing_wanted.load(std::memory_order_acquire) && can_activate_handsfree(*m)) {
             if (activate_handsfree(*m)) {
                 m->keys_ours.insert(vk);
                 return true;
@@ -1530,7 +1534,7 @@ uint32_t cb_gamepad(uintptr_t user, uint32_t slot, bool connected, pengvin_pad_t
                       : m->pad_y_prev.fetch_and(~bit, std::memory_order_acq_rel);
             const bool y_pressed = cur_y && (old_y & bit) == 0;
             if (y_pressed && !m->stopping.load(std::memory_order_acquire) &&
-                has_answered_game_call(*m)) {
+                can_activate_handsfree(*m)) {
                 if (activate_handsfree(*m)) return PENGVIN_PAD_Y;
             }
         }
