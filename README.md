@@ -135,8 +135,11 @@ a controller, or the real keyboard:
   closes and sends in one press). With an empty draft, Y starts a DM/group call (same as the Call
   button in the top bar) and does nothing in a server text channel. **UP** from the composer
   enters the message list; UP scrolls older messages and, once at the top, UP again moves to the
-  top bar (Call/Back); UP from there enters the call bar. Inside the message list, **LEFT/RIGHT**
-  selects a message (highlighted), **ACCEPT** opens its action sheet:
+  top bar (Call/Back); UP from there enters the call bar. Entering the message list highlights
+  the newest message immediately; **UP/DOWN** (or **LEFT/RIGHT**) moves the highlight through
+  messages and scrolls automatically, **ACCEPT** opens the highlighted message's action sheet,
+  and **BACK** returns to the composer (pressing UP at the oldest message loads older history and
+  moves to the top bar/call bar):
   - **Add reaction** opens the emoji picker in reaction mode; pick any Unicode emoji or switch to
     the server's **Server** custom-emoji tab with **X** and press ACCEPT to add/remove your
     reaction. Existing reactions show under each message with counts and a blurple highlight
@@ -199,9 +202,13 @@ a controller, or the real keyboard:
 - **Outgoing calls and server voice channels** are started and controlled inside Vicord (Call
   button in the chat, channel list for server voice, call bar for Mute and red Hang up). Starting a
   DM/group call rings the other side's Discord as soon as the voice connection is set up; the call
-  bar shows `Ringing…` until someone answers, then the connected timer. They never open the
-  game's call UI; instead the game shows a call-style toast ("Calling <name>…", or "Voice
-  connected · #channel" with the server name when you join a server voice channel) with no chime.
+  bar shows `Ringing…` until someone answers, then the connected timer. They use the game's own
+  call UI in dialling mode, so the actual in-game call toast/call screen with the running timer
+  appears for the call (with the contact/group/channel name and picture); the Discord call audio
+  still plays through the game audio as usual. Pressing **Y** / **Tab** (handsfree) ends only the
+  game call screen while the Discord call keeps running in the background. If the game calls
+  interface is unavailable, Vicord falls back to a call-style notification toast
+  (`Calling <name>…` / `Voice connected · #channel`).
 - A call keeps running while you close Vicord, open another phone app or put the phone away;
   reopening Vicord shows the call bar with the running timer. The phone is never closed or lowered
   automatically on a call, the phone's put-away key is never injected and the game's phone-line
@@ -229,12 +236,12 @@ chime:
 - **Incoming group call**: likewise rings on the game's own incoming-call screen; the fallback
   notification reads `Alex started a group call · Alex, Sam, Jo` (first three names, then ` +N` if
   more) in the incoming-call notification style
-- **Call-style toasts for outgoing calls / voice channels (no chime):** opening an outgoing
-  DM/group call shows `Calling <name>…` (or `In call with <name>` if already connected); joining
-  a server voice channel shows `Voice connected · #channel` with the server name. These use the
-  game's own green call-badge notification feed (with PengVIn's built-in corner toast only as
-  fallback), never open the title call screen, and add no toast for incoming calls — those stay
-  the game's native incoming-call UI.
+- **Outgoing calls / own voice-channel joins** use the game's real call UI (the actual in-game
+  call toast with the running timer, via PengVIn's calls interface in dialling mode), not a
+  message-style notification. Incoming calls keep the game's native incoming-call notification
+  and ringtone as before. If the calls interface is unavailable/refused, Vicord falls back to a
+  call-style notification toast (`Calling <name>…` or `Voice connected · #channel` with the
+  server name; no chime).
 
 A notification is suppressed for the conversation you currently have open on the phone (closing
 the phone or leaving that chat lets its notifications appear again). Only DM and @mention
@@ -267,10 +274,11 @@ In **Pause → Settings → PengVIn → Mods → Vicord**:
   settings and login live only in `<mods folder>/.pengvin/data/vicord/`.
 - **Incoming calls use PengVIn's calls interface** (`host->calls`, ABI 1.9) so the game shows its
   own incoming-call UI and ringtone, kept in sync with Discord (answer/decline/hang-up on either
-  side); handsfree (controller Y / keyboard Tab while that game call is active) ends only that
-  title call UI (`calls.end`) while the Discord call stays in Vicord's background audio stream. **Outgoing calls and server voice channels never use
-  the game call UI** — they stay in Vicord's call bar and background audio stream, with a
-  call-style notification toast.
+  side); handsfree (controller Y / keyboard Tab once the title call is answered) ends only that
+  title call UI (`calls.end`) while the Discord call stays in Vicord's background audio stream.
+  **Outgoing calls and server voice channels** use the same calls interface in dialling mode so
+  the actual in-game call toast/timer is shown, with a call-style notification toast only as a
+  fallback when that interface is unavailable.
 - The phone's close/put-away key is never injected, the phone is never closed or lowered by
   Vicord, and the game's phone-line state (`host->line`) is never touched.
 - No telemetry.

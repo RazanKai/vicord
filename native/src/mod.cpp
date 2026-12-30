@@ -157,11 +157,14 @@ struct Mod {
     std::mutex call_mu;
     uint32_t game_call_id = 0;
     bool game_call_answered = false;
+    bool game_call_incoming = false;  // title call started for an incoming Discord call
     std::string game_call_helper_key;
+    std::string game_call_handsfree_key;  // helper call key dismissed via handsfree (no restart)
     // Worker-only helper call tracking.
     HelperCall current_call;
     std::string incoming_ring_key;
     bool incoming_start_failed = false;
+    std::string call_native_refused_key;  // outgoing/VC call whose calls.start failed (fallback toast)
     CallNotifyPayload pending_call_notify;
     // Worker-only call toast tracking (AC27).
     std::string call_toast_key;
@@ -202,7 +205,8 @@ struct Mod {
     void handle_helper_down(const std::string& reason);
     void on_ui_send(const std::string& json);
     void process_call_event(const HelperCall& c, int64_t now);
-    bool ensure_game_call_started(const HelperCall& c, const std::string& key);
+    bool ensure_game_call_started(const HelperCall& c, const std::string& key, bool dials,
+                                  bool incoming);
     void queue_pending_open(const std::string& channel);
     void store_image(uint32_t id, uint16_t w, uint16_t h, const std::vector<uint8_t>& rgba);
     bool get_image_copy(uint32_t id, CachedImage& out);
@@ -428,6 +432,7 @@ uint32_t take_game_call_locked(Mod& m) {
     const uint32_t id = m.game_call_id;
     m.game_call_id = 0;
     m.game_call_answered = false;
+    m.game_call_incoming = false;
     m.game_call_helper_key.clear();
     return id;
 }
@@ -513,7 +518,11 @@ bool activate_handsfree(Mod& m) {
     {
         std::lock_guard<std::mutex> lk(m.call_mu);
         if (m.game_call_id == 0 || !m.game_call_answered) return false;
+        const std::string key = m.game_call_helper_key;
         id = take_game_call_locked(m);
+        // Remember this helper call was switched to handsfree so later helper call events do not
+        // restart the title call UI for the same call.
+        if (!key.empty()) m.game_call_handsfree_key = key;
     }
     end_game_call(m, id, "handsfree");
     return true;
@@ -638,8 +647,9 @@ void Mod::queue_pending_open(const std::string& channel) {
     pending_open_channel = channel;
 }
 
-bool Mod::ensure_game_call_started(const HelperCall& c, const std::string& key) {
-    // Already ringing a game call for this incoming call?
+bool Mod::ensure_game_call_started(const HelperCall& c, const std::string& key, bool dials,
+                                   bool incoming) {
+    // Already showing a title call for this helper call?
     uint32_t stale = 0;
     {
         std::lock_guard<std::mutex> lk(call_mu);
@@ -648,16 +658,19 @@ bool Mod::ensure_game_call_started(const HelperCall& c, const std::string& key) 
             stale = take_game_call_locked(*this);
         }
     }
-    if (stale != 0) end_game_call(*this, stale, "replaced by a new incoming call");
-    if (incoming_start_failed) return false;
+    if (stale != 0) end_game_call(*this, stale, "replaced by a new call");
+    if (incoming && incoming_start_failed) return false;
+    if (!incoming && call_native_refused_key == key) return false;
     if (!host || !host->calls.start || !host->calls.end) {
-        incoming_start_failed = true;
-        log_warn(this, "incoming call: host calls API unavailable; using notification fallback");
+        if (incoming) incoming_start_failed = true;
+        else call_native_refused_key = key;
+        log_warn(this, incoming ? "incoming call: host calls API unavailable; using notification fallback"
+                                : "outgoing/voice call: host calls API unavailable; using toast fallback");
         return false;
     }
 
     std::string name = sanitize_utf8_truncate(c.title, 128);
-    if (name.empty()) name = "Incoming call";
+    if (name.empty()) name = incoming ? "Incoming call" : "Voice call";
     CachedImage pic;
     if (c.avatar != 0 && !get_image_copy(c.avatar, pic)) prime_notify_avatar(*this, c.avatar);
     const bool have_pic = c.avatar != 0 && get_image_copy(c.avatar, pic) && pic.w > 0 &&
@@ -666,7 +679,7 @@ bool Mod::ensure_game_call_started(const HelperCall& c, const std::string& key) 
                           pic.rgba.size() == static_cast<size_t>(pic.w) * pic.h * 4u;
     pengvin_call_t call{};
     call.size = sizeof(call);
-    call.flags = 0;  // rings on the title's incoming-call UI
+    call.flags = dials ? PENGVIN_CALL_DIALS : 0;  // dial (outgoing/VC) or ring (incoming)
     call.name = utf8_view(name);
     call.picture = have_pic ? pic.rgba.data() : nullptr;
     call.picture_width = have_pic ? pic.w : 0;
@@ -676,18 +689,24 @@ bool Mod::ensure_game_call_started(const HelperCall& c, const std::string& key) 
     call.user = reinterpret_cast<uintptr_t>(this);
     const uint32_t id = host->calls.start(host->calls.ctx, &call);
     if (id == 0) {
-        incoming_start_failed = true;
-        log_warn(this, "incoming call: game calls API refused; using notification fallback");
+        if (incoming) incoming_start_failed = true;
+        else call_native_refused_key = key;
+        log_warn(this, incoming
+                           ? "incoming call: game calls API refused; using notification fallback"
+                           : "outgoing/voice call: game calls API refused; using toast fallback");
         return false;
     }
     {
         std::lock_guard<std::mutex> lk(call_mu);
         game_call_id = id;
         game_call_answered = false;
+        game_call_incoming = incoming;
         game_call_helper_key = key;
     }
-    incoming_start_failed = false;
-    log_info(this, "incoming call: started native game call (id " + std::to_string(id) + ")");
+    if (incoming) incoming_start_failed = false;
+    log_info(this, std::string(incoming ? "incoming call" : "outgoing/voice call") +
+                       ": started native game call (id " + std::to_string(id) +
+                       (dials ? ", dials" : "") + ")");
     return true;
 }
 
@@ -695,17 +714,23 @@ void Mod::process_call_event(const HelperCall& c, int64_t /*now*/) {
     const std::string key = call_key(c);
     const bool idle = key.empty();
 
-    // Track call toast state per call (AC27). Ringing-in stays the native title call UI.
+    // Track call orientation/toast state per call (AC27/AC31).
     if (idle) {
         call_toast_key.clear();
         call_toast_incoming = false;
         call_toast_start_sent = false;
         call_toast_connected_sent = false;
+        call_native_refused_key.clear();
+        std::lock_guard<std::mutex> lk(call_mu);
+        game_call_handsfree_key.clear();
     } else if (key != call_toast_key) {
         call_toast_key = key;
         call_toast_incoming = call_is_incoming(c);
         call_toast_start_sent = false;
         call_toast_connected_sent = false;
+        call_native_refused_key.clear();
+        std::lock_guard<std::mutex> lk(call_mu);
+        if (game_call_handsfree_key != key) game_call_handsfree_key.clear();
     } else if (call_is_incoming(c)) {
         call_toast_incoming = true;
     }
@@ -727,6 +752,7 @@ void Mod::process_call_event(const HelperCall& c, int64_t /*now*/) {
     if (idle) {
         incoming_ring_key.clear();
         incoming_start_failed = false;
+        call_native_refused_key.clear();
         pending_call_notify = CallNotifyPayload{};
         return;
     }
@@ -736,7 +762,7 @@ void Mod::process_call_event(const HelperCall& c, int64_t /*now*/) {
             incoming_ring_key = key;
             incoming_start_failed = false;
         }
-        const bool active = ensure_game_call_started(c, key);
+        const bool active = ensure_game_call_started(c, key, /*dials=*/false, /*incoming=*/true);
         if (pending_call_notify.active) {
             if (active) {
                 // Native incoming-call UI + ringtone owns the ring: suppress feed notification.
@@ -755,7 +781,7 @@ void Mod::process_call_event(const HelperCall& c, int64_t /*now*/) {
     // Not ringing_in anymore: a deferred call notification is stale.
     if (pending_call_notify.active) pending_call_notify = CallNotifyPayload{};
 
-    if (c.state == "connecting" || c.state == "connected") {
+    if (call_toast_incoming && (c.state == "connecting" || c.state == "connected")) {
         // Incoming call we started: if the player answered in Vicord (in-app card) rather than on
         // the title call UI, take back the ringing game call; if answered on the title UI, keep it.
         uint32_t take_back = 0;
@@ -766,40 +792,56 @@ void Mod::process_call_event(const HelperCall& c, int64_t /*now*/) {
             }
         }
         if (take_back != 0) end_game_call(*this, take_back, "answered in Vicord");
-    } else if (c.state == "ringing_out") {
-        // Outgoing calls from Vicord never use a game call; drop any stale one for this key.
-        uint32_t take_back = 0;
-        {
-            std::lock_guard<std::mutex> lk(call_mu);
-            if (game_call_id != 0 && game_call_helper_key == key) {
-                take_back = take_game_call_locked(*this);
-            }
-        }
-        if (take_back != 0) end_game_call(*this, take_back, "call changed to outgoing");
     }
 
-    // AC27: call-style toasts for outgoing DM/group calls and own server voice-channel joins.
-    // Incoming calls keep the title's native incoming-call UI (no synthesized toast).
-    if (!call_toast_incoming && (c.kind == "dm" || c.kind == "group")) {
-        if (!call_toast_start_sent) {
-            const std::string title = c.title.empty() ? "Voice call" : c.title;
-            const std::string body = c.kind == "group" ? "Group call" : "Voice call";
-            std::string header;
-            if (c.state == "connected") {
-                header = "In call with " + title;
-            } else {
-                header = "Calling " + title + "…";
-            }
-            push_call_toast(*this, c, header, body, 5000);
-            call_toast_start_sent = true;
-            call_toast_connected_sent = (c.state == "connected");
+    // AC27: outgoing DM/group calls and own server voice-channel joins use the title's real call
+    // UI (DIALS: dials then auto-answers, showing the actual in-game call toast/pill with timer).
+    // If the calls interface refuses/unavailable, fall back to a call-style notification toast.
+    bool fallback_toast = false;
+    if (!call_toast_incoming && (c.kind == "dm" || c.kind == "group" || c.kind == "guild")) {
+        const bool active_state = (c.kind == "guild")
+                                      ? (c.state == "connecting" || c.state == "connected")
+                                      : (c.state == "ringing_out" || c.state == "connecting" ||
+                                         c.state == "connected");
+        bool handsfree_done = false;
+        {
+            std::lock_guard<std::mutex> lk(call_mu);
+            handsfree_done = !game_call_handsfree_key.empty() && game_call_handsfree_key == key;
         }
-    } else if (c.kind == "guild") {
-        if (c.state == "connected" && !call_toast_connected_sent) {
-            const std::string title = c.title.empty() ? "Voice channel" : c.title;
-            const std::string body = c.subtitle.empty() ? "Voice channel" : c.subtitle;
-            push_call_toast(*this, c, "Voice connected · " + title, body, 5000);
-            call_toast_connected_sent = true;
+        if (active_state && !handsfree_done) {
+            bool already_active = false;
+            {
+                std::lock_guard<std::mutex> lk(call_mu);
+                already_active = game_call_id != 0 && game_call_helper_key == key;
+            }
+            if (!already_active) {
+                const bool started = ensure_game_call_started(c, key, /*dials=*/true, /*incoming=*/false);
+                fallback_toast = !started && call_native_refused_key == key;
+            }
+        }
+    }
+    if (fallback_toast) {
+        if (c.kind == "dm" || c.kind == "group") {
+            if (!call_toast_start_sent) {
+                const std::string title = c.title.empty() ? "Voice call" : c.title;
+                const std::string body = c.kind == "group" ? "Group call" : "Voice call";
+                std::string header;
+                if (c.state == "connected") {
+                    header = "In call with " + title;
+                } else {
+                    header = "Calling " + title + "…";
+                }
+                push_call_toast(*this, c, header, body, 5000);
+                call_toast_start_sent = true;
+                call_toast_connected_sent = (c.state == "connected");
+            }
+        } else if (c.kind == "guild") {
+            if (c.state == "connected" && !call_toast_connected_sent) {
+                const std::string title = c.title.empty() ? "Voice channel" : c.title;
+                const std::string body = c.subtitle.empty() ? "Voice channel" : c.subtitle;
+                push_call_toast(*this, c, "Voice connected · " + title, body, 5000);
+                call_toast_connected_sent = true;
+            }
         }
     }
 }
@@ -933,7 +975,8 @@ void Mod::handle_event(const vicord::JsonValue& ev) {
                     incoming_ring_key = key;
                     incoming_start_failed = false;
                 }
-                if (!incoming_start_failed) ensure_game_call_started(current_call, key);
+                if (!incoming_start_failed)
+                    ensure_game_call_started(current_call, key, /*dials=*/false, /*incoming=*/true);
                 bool gc_now = false;
                 {
                     std::lock_guard<std::mutex> lk(call_mu);
@@ -1424,19 +1467,33 @@ void cb_call_news(uintptr_t user, uint32_t id, uint32_t news) {
         if (!ours) return;
 
         if (news == PENGVIN_CALL_ANSWERED) {
+            bool incoming = false;
             {
                 std::lock_guard<std::mutex> lk(m->call_mu);
                 if (m->game_call_id != id) return;
                 m->game_call_answered = true;
+                incoming = m->game_call_incoming;
             }
-            m->bridge.send_json("{\"t\":\"call_answer\"}");
-            log_info(m, "title call answered; answering Discord call");
+            if (incoming) {
+                m->bridge.send_json("{\"t\":\"call_answer\"}");
+                log_info(m, "title call answered; answering Discord call");
+            } else {
+                // Outgoing/voice-channel title call dialled and auto-answered: the helper's
+                // Discord call is already running (ringing or connected); nothing to answer.
+                log_info(m, "title dialling call auto-answered; keeping Discord call");
+            }
             return;
         }
 
         const char* command = nullptr;
+        bool incoming = false;
+        {
+            std::lock_guard<std::mutex> lk(m->call_mu);
+            if (m->game_call_id != id) return;
+            incoming = m->game_call_incoming;
+        }
         if (news == PENGVIN_CALL_DECLINED || news == PENGVIN_CALL_MISSED) {
-            command = "{\"t\":\"call_decline\"}";
+            command = incoming ? "{\"t\":\"call_decline\"}" : "{\"t\":\"call_hangup\"}";
         } else if (news == PENGVIN_CALL_HUNG_UP) {
             command = "{\"t\":\"call_hangup\"}";
         } else if (news == PENGVIN_CALL_OVER || news == PENGVIN_CALL_REFUSED) {

@@ -150,9 +150,13 @@
                 }
             }
             CHECK(any_open);
-            // Outgoing calls from Vicord must never use the title's incoming-call API.
-            CHECK(fake.game_calls.empty());
-            CHECK(fake.calls_start_calls == 0);
+            // AC27 (revised): outgoing calls use the title's real call UI in DIALS mode (the
+            // actual in-game call toast/pill with timer), not the incoming ring mode.
+            CHECK(fake.game_calls.size() == 1);
+            CHECK(fake.calls_start_calls == 1);
+            CHECK(fake.game_calls[0].flags == PENGVIN_CALL_DIALS);
+            CHECK(fake.game_calls[0].name == "Alex");
+            CHECK(fake.game_calls[0].on_news != nullptr && fake.game_calls[0].user != 0);
         }
 
         // AC4/AC8: the demo's timed DM from Sam (at helper +3 s) raises one toast with
@@ -173,10 +177,10 @@
                 uint32_t dur = 0;
                 CHECK(count_toasts(fake, dm_toast, &dur) == 1);
                 CHECK(dur >= 2500 && dur <= 8000);
-                // AC27: the outgoing call itself showed one call-style toast ("Calling Alex…")
-                // with no chime; this DM adds exactly one more toast.
-                CHECK(count_toasts(fake, "Calling Alex…") == 1);
-                CHECK(toast_total() == 2);
+                // The outgoing call uses the native title call UI (no synthesized message-style
+                // call toast); this DM is the only toast and the only chime.
+                CHECK(count_toasts(fake, "Calling Alex…") == 0);
+                CHECK(toast_total() == 1);
                 CHECK(count_chime_plays(fake) == 1);
                 std::lock_guard<std::mutex> lk(fake.mu);
                 CHECK(!fake.audio_plays.empty());
@@ -225,8 +229,12 @@
             std::lock_guard<std::mutex> lk(fake.mu);
             return fake.stream_close_calls;
         }();
+        const int ends_before_outgoing = [&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.calls_end_calls;
+        }();
         // RIGHT picks the red hang-up button, ACCEPT hangs up; the mod closes the audio stream
-        // when the helper reports the call idle.
+        // when the helper reports the call idle and takes the title DIALS call back via calls.end.
         mh.press(PENGVIN_PHONE_RIGHT);
         mh.press(PENGVIN_PHONE_ACCEPT);
         CHECK(fake.wait_command([](const vicord::JsonValue& v) {
@@ -239,6 +247,10 @@
                 if (kv.second.open) return false;
             return true;
         }, 4000));
+        CHECK(wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.calls_end_calls > ends_before_outgoing;
+        }, 3000));
     }
     std::printf("entry_smoke: first call started at %lld ms, ended before %lld ms\n",
                 static_cast<long long>(call_start_ms), static_cast<long long>(elapsed_ms()));
@@ -285,12 +297,13 @@
     // With host->calls.start succeeding, the mod rings the title's native incoming-call UI
     // (name + caller picture + on_news) and suppresses the fallback toast/chime (the title's
     // ringtone owns the ring). Title call news is synced to the helper: ANSWERED -> call_answer,
-    // HUNG_UP -> call_hangup. Outgoing calls never use this API.
-    CHECK(fake.game_call_count() == 0);  // outgoing call above did not create a game call
+    // HUNG_UP -> call_hangup. Outgoing calls use calls.start in DIALS mode (id 1 above, now ended).
+    CHECK(fake.game_call_count() == 1);  // only the outgoing DIALS call above
     {
         const int toasts_before = toast_total();
         const int chimes_before = count_chime_plays(fake);
         const size_t marks_before = mark_history().size();
+        const size_t gc_before = fake.game_call_count();
         const int starts_before = [&] {
             std::lock_guard<std::mutex> lk(fake.mu);
             return fake.calls_start_calls;
@@ -298,7 +311,8 @@
         CHECK(inject_demo("{\"t\":\"demo_incoming\",\"kind\":\"dm\"}"));
         CHECK(wait_until([&] {
             std::lock_guard<std::mutex> lk(fake.mu);
-            return fake.game_calls.size() == 1 && fake.calls_start_calls == starts_before + 1;
+            return fake.game_calls.size() == gc_before + 1 &&
+                   fake.calls_start_calls == starts_before + 1;
         }, 4000));
         FakeHost::GameCall gc;
         CHECK(fake.last_game_call(gc));
@@ -332,7 +346,7 @@
         }, 7000));
         {
             std::lock_guard<std::mutex> lk(fake.mu);
-            CHECK(fake.game_call_ends.empty());  // answered on title UI: game call kept
+            CHECK(!fake.game_calls.back().ended);  // answered on title UI: game call kept
             bool ended = false;
             for (const auto& c : fake.game_calls)
                 if (c.id == dm_call_id) ended = c.ended;
@@ -559,7 +573,7 @@
         sleep_ms(200);
     }
 
-    // --- AC6/AC27: own server voice join shows a call-style toast (no chime); hang-up leaves --
+    // --- AC6/AC27: own server voice join uses the title's real call UI (DIALS), no chime ------
     {
         const size_t game_calls_before_voice = fake.game_call_count();
         // Leaving the chat sends `open dms` so the helper knows no conversation is open on
@@ -623,7 +637,24 @@
             sleep_ms(60);
         }
         CHECK(joined_voice);
-        CHECK(fake.game_call_count() == game_calls_before_voice);  // server voice = no game call
+        CHECK(wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.game_calls.size() == game_calls_before_voice + 1;
+        }, 3000));
+        FakeHost::GameCall vgc;
+        CHECK(fake.last_game_call(vgc));
+        CHECK(vgc.flags == PENGVIN_CALL_DIALS);
+        CHECK(!vgc.name.empty() && vgc.name[0] == '#');
+        CHECK(vgc.on_news != nullptr && vgc.user != 0);
+        // Title auto-answer of a DIALS call must NOT send call_answer (there is no incoming call).
+        const int answers_before = count_cmd([](const vicord::JsonValue& v) {
+            return v.str("t") == "call_answer";
+        });
+        CHECK(fake.fire_call_news(vgc.id, PENGVIN_CALL_ANSWERED));
+        sleep_ms(150);
+        CHECK(count_cmd([](const vicord::JsonValue& v) {
+            return v.str("t") == "call_answer";
+        }) == answers_before);
         std::string voice_channel_id;
         for (const auto& js : fake.commands()) {
             bool ok = false;
@@ -636,13 +667,10 @@
             std::lock_guard<std::mutex> lk(fake.mu);
             return fake.paint_count;
         }();
-        const int voice_toasts_before = count_toasts_containing(fake, "Voice connected · #");
         sleep_ms(900);  // helper reports the guild voice call (connecting -> connected)
-        CHECK(wait_until([&] {
-            return count_toasts_containing(fake, "Voice connected · #") == voice_toasts_before + 1;
-        }, 2000));
-        CHECK(toast_total() == toasts_pre_voice + 1);  // exactly one call-style voice toast
-        CHECK(count_chime_plays(fake) == chimes_pre_voice);  // no chime for the call toast
+        // Native title call UI owns the voice call toast/timer: no synthesized toast or chime.
+        CHECK(toast_total() == toasts_pre_voice);
+        CHECK(count_chime_plays(fake) == chimes_pre_voice);
         CHECK(wait_until([&] {
             std::lock_guard<std::mutex> lk(fake.mu);
             return fake.paint_count > paints_before;
@@ -652,9 +680,17 @@
         for (int i = 0; i < 9; ++i) mh.press(PENGVIN_PHONE_UP);
         mh.press(PENGVIN_PHONE_UP);  // enters the call bar on Mute
         mh.press(PENGVIN_PHONE_RIGHT);
+        const int voice_ends_before = [&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.calls_end_calls;
+        }();
         mh.press(PENGVIN_PHONE_ACCEPT);
         CHECK(fake.wait_command([](const vicord::JsonValue& v) {
             return v.str("t") == "call_hangup";
         }, 2000));
+        CHECK(wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.calls_end_calls > voice_ends_before;
+        }, 3000));
         sleep_ms(400);
     }

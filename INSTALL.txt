@@ -1,9 +1,9 @@
-Vicord 0.3.0 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
+Vicord 0.3.1 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
 ====================================================================================
 
 WHAT IS IN THIS FOLDER
 - package/              the Vicord PengVIn mod: copy this folder into PengVIn's mods folder as "vicord"
-- Vicord-0.3.0.zip      the same package zipped
+- Vicord-0.3.1.zip      the same package zipped
 - INSTALL.txt           this file
 
 WHAT YOU NEED
@@ -63,15 +63,19 @@ USING VICORD IN GAME
   closed by the game during that call screen, so the shortcut is the handsfree option.)
 - Outgoing DM/group calls and server voice channels are started and controlled inside Vicord (the
   Call button in a chat, the voice channel in a server's channel list, and the Discord-style call
-  bar with Mute and red Hang up). Starting an outgoing call shows a game call-style toast
-  "Calling <name>…"; joining a server voice channel shows "Voice connected · #channel" with the
-  server name in the game's own notification feed (no chime, no held-phone animation, no custom
-  overlay). Incoming calls keep the game's own incoming-call notification/ringtone. Closing
-  Vicord or putting the phone away keeps the call connected.
+  bar with Mute and red Hang up). They use the game's own call UI in dialling mode, so the
+  actual in-game call toast/screen with the running timer appears (no message-style toast). If
+  you do not want to hold the phone, press Y (controller) or Tab (keyboard) once it is answered
+  to switch to handsfree; the Discord call keeps running. Incoming calls keep the game's own
+  incoming-call notification/ringtone. If the game calls interface is unavailable, Vicord falls
+  back to a call-style notification toast. Closing Vicord or putting the phone away keeps the
+  call connected.
 - Reactions: messages show Unicode and server custom-emoji reaction chips with counts (your own
-  highlighted, live updates). In chat, UP enters the message list, LEFT/RIGHT selects a message,
-  ACCEPT opens actions (Add reaction / Reply / Forward). The emoji picker in reaction mode has a
-  Server tab for the current server's custom emojis (X switches tabs); ACCEPT adds/removes it.
+  highlighted, live updates). In chat, UP enters the message list with the newest message
+  highlighted; UP/DOWN (or LEFT/RIGHT) moves the highlight through messages and scrolls
+  automatically; ACCEPT opens actions for the highlighted message (Add reaction / Reply /
+  Forward). The emoji picker in reaction mode has a Server tab for the current server's custom
+  emojis (X switches tabs); ACCEPT adds/removes it.
 - Reply/Forward: choose Reply to get a reply banner above the composer (BACK cancels); sending
   posts a real Discord reply. Choose Forward to pick a DM/group DM or current server text channel;
   ACCEPT forwards the message and flashes "Forwarded". Received replies show author + snippet and
@@ -92,9 +96,10 @@ USING VICORD IN GAME
   short chime; message notifications show the sender's circular avatar, and while one is live
   with the phone put away, pressing Up opens Vicord at that conversation. Other people's server
   voice-channel activity never shows a notification (it only shows the connected members and a
-  green voice badge in Vicord); your own outgoing call and voice-channel join show call-style
-  toasts in the game's notification feed without a chime. Handsfree adds no extra toast. If notifications ever appear as the small corner toast
-  instead, check
+  green voice badge in Vicord); your own outgoing call and voice-channel join use the game's
+  real call UI/timer (fallback call-style notification toast only if that interface is
+  unavailable). Handsfree adds no extra toast. If notifications ever appear as the small corner
+  toast instead, check
   .../PengVIn/mods/.pengvin/logs/vicord.log for "game notify" lines and tell me.
 - Settings buttons Reconnect, Sign out and Sign in again are in
   Pause -> Settings -> PengVIn -> Mods -> Vicord.
@@ -102,7 +107,7 @@ USING VICORD IN GAME
 NOTES
 - Vicord never touches game saves, Contacts or the built-in Messages app. Its own settings and
   login live only in <mods folder>/.pengvin/data/vicord/.
-- No video calls, screen sharing, camera, stickers, reactions, non-image file uploads, video
+- No video calls, screen sharing, camera, stickers, non-image file uploads, video
   attachments or an in-app GIF search picker in this version.
 - The helper exits by itself within 2 seconds when Vicord unloads or the game closes; no
   background process is left behind.

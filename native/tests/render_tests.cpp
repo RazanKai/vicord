@@ -741,10 +741,9 @@ static void test_reactions_reply_forward_custom_render(const std::string& mod_di
     CHECK(count_if(*h.ui, Rect{88, 850, 170, 884}, purple) > 40);
     CHECK(count_if(*h.ui, Rect{70, 884, 190, 912}, purple) > 25);
 
-    // Message action sheet overlay.
+    // Message action sheet overlay (UP enters messages with the newest message highlighted).
     h.snapshot();
-    h.press(PRESS_UP);     // composer -> messages
-    h.press(PRESS_RIGHT);  // select message
+    h.press(PRESS_UP);     // composer -> messages (newest selected)
     h.press(PRESS_ACCEPT); // action sheet
     h.render(T0 + 1100);
     CHECK(h.diff_with_snapshot() > 150);
@@ -760,8 +759,7 @@ static void test_reactions_reply_forward_custom_render(const std::string& mod_di
     // Picker Server tab shows the server custom emoji image.
     h.snapshot();
     h.ui->apply_image(701, 4, 4, solid_image(4, 4, 150, 60, 220));
-    h.press(PRESS_BACK);   // cancel reply
-    h.press(PRESS_DOWN);   // messages -> composer
+    h.press(PRESS_BACK);   // cancel reply (back on composer)
     h.press(PRESS_FIRST);  // picker Insert (Unicode tab)
     h.press(PRESS_FIRST);  // X -> Server tab
     h.render(T0 + 1300);

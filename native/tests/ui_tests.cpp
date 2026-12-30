@@ -607,8 +607,9 @@ static void test_call_bar_incoming_and_survive(const std::string& mod_dir) {
         r.render(T0 + 60000);
         CHECK(r.ui.wants_text());
         r.clear();
-        r.press(PRESS_UP, T0 + 61000);  // composer -> messages
-        r.press(PRESS_UP, T0 + 62000);  // at top -> top bar (Call button)
+        r.press(PRESS_UP, T0 + 61000);  // composer -> messages (newest selected)
+        r.press(PRESS_UP, T0 + 61500);  // older message selected
+        r.press(PRESS_UP, T0 + 62000);  // at oldest -> top bar (Call button)
         r.press(PRESS_UP, T0 + 63000);  // top bar -> call bar (mute)
         r.press(PRESS_ACCEPT, T0 + 64000);
         CHECK(r.last("mute") == "{\"t\":\"mute\",\"muted\":true}");
@@ -682,8 +683,8 @@ static void test_mark_read_history_and_messages(const std::string& mod_dir) {
         h.ev(snap);
     }
     h.clear();
-    h.press(PRESS_UP);  // composer -> messages
-    for (int i = 0; i < 14; ++i) h.press(PRESS_UP);
+    h.press(PRESS_UP);  // composer -> messages (newest selected)
+    for (int i = 0; i < 40; ++i) h.press(PRESS_UP);  // walk to oldest then request history
     CHECK(h.count("history") == 1);
     CHECK(h.last("history") == "{\"t\":\"history\",\"channel\":\"c1\",\"before\":\"m1\"}");
     // Extra UP while pending does nothing; go back to messages from top bar then load more.
@@ -1582,10 +1583,10 @@ static void test_reactions_reply_forward_custom_emoji(const std::string& mod_dir
     // Custom emoji images in the chat/reaction are requested lazily via image_need.
     CHECK(count_substr(r.sent, "\"t\":\"image_need\",\"id\":701") == 1);
 
-    // Reply: UP -> message list, RIGHT selects newest (m2), ACCEPT opens actions, RIGHT=Reply.
+    // AC31: UP enters the message list with the newest message already highlighted; ACCEPT
+    // opens its action sheet directly (no separate selection step).
     r.press(PRESS_UP);
-    r.press(PRESS_RIGHT);
-    r.press(PRESS_ACCEPT);          // message actions (default React)
+    r.press(PRESS_ACCEPT);          // message actions for highlighted m2 (default React)
     r.press(PRESS_RIGHT);           // Reply
     r.press(PRESS_ACCEPT);          // start reply
     r.text("my reply");
@@ -1593,8 +1594,7 @@ static void test_reactions_reply_forward_custom_emoji(const std::string& mod_dir
     CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"c1\",\"text\":\"my reply\",\"reply_to\":\"m2\"}");
 
     // Reply cancel: BACK on the composer cancels the reply, leaving a plain send.
-    r.press(PRESS_UP);
-    r.press(PRESS_RIGHT);          // select newest m2
+    r.press(PRESS_UP);             // selects newest m2
     r.press(PRESS_ACCEPT);
     r.press(PRESS_RIGHT);
     r.press(PRESS_ACCEPT);          // start reply
@@ -1605,8 +1605,7 @@ static void test_reactions_reply_forward_custom_emoji(const std::string& mod_dir
 
     // React with a server custom emoji: picker React mode -> X switches to Server tab ->
     // ACCEPT toggles m2's existing 'party' reaction off (add=false because me=true).
-    r.press(PRESS_UP);
-    r.press(PRESS_RIGHT);
+    r.press(PRESS_UP);             // select newest m2
     r.press(PRESS_ACCEPT);          // actions
     r.press(PRESS_ACCEPT);          // React -> picker React mode
     r.press(PRESS_FIRST);           // X -> Server tab
@@ -1615,8 +1614,8 @@ static void test_reactions_reply_forward_custom_emoji(const std::string& mod_dir
     CHECK(r.last("react") ==
           "{\"t\":\"react\",\"channel\":\"c1\",\"message\":\"m2\",\"emoji\":{\"id\":\"9001\",\"name\":\"party\"},\"add\":false}");
 
-    // React with a Unicode emoji on m1: picker React mode default Unicode tab.
-    r.press(PRESS_LEFT);            // selection m2 -> m1
+    // React with a Unicode emoji on m1: UP moves the highlighted selection from m2 to m1.
+    r.press(PRESS_UP);
     r.press(PRESS_ACCEPT);          // actions
     r.press(PRESS_ACCEPT);          // React
     r.clear();
@@ -1634,7 +1633,7 @@ static void test_reactions_reply_forward_custom_emoji(const std::string& mod_dir
     }
 
     // Insert a server custom emoji from the picker's Server tab (X toggles tab).
-    r.press(PRESS_DOWN);            // messages -> composer
+    r.press(PRESS_BACK);            // messages -> composer
     r.press(PRESS_FIRST);           // picker Insert (Unicode tab)
     r.press(PRESS_FIRST);           // Server tab
     r.press(PRESS_ACCEPT);          // append <a:party:9001>
@@ -1643,8 +1642,7 @@ static void test_reactions_reply_forward_custom_emoji(const std::string& mod_dir
     CHECK(r.last("send") == "{\"t\":\"send\",\"channel\":\"c1\",\"text\":\"<a:party:9001>\"}");
 
     // Forward m2 to the second DM in the destination picker.
-    r.press(PRESS_UP);              // messages
-    r.press(PRESS_RIGHT);           // select newest m2
+    r.press(PRESS_UP);              // messages (newest m2 highlighted)
     r.press(PRESS_ACCEPT);          // actions
     r.press(PRESS_RIGHT);           // Reply
     r.press(PRESS_RIGHT);           // Forward
@@ -1657,7 +1655,6 @@ static void test_reactions_reply_forward_custom_emoji(const std::string& mod_dir
     // Forward picker cancel with BACK does not emit.
     r.clear();
     r.press(PRESS_UP);
-    r.press(PRESS_RIGHT);
     r.press(PRESS_ACCEPT);
     r.press(PRESS_RIGHT);
     r.press(PRESS_RIGHT);

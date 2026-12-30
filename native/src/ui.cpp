@@ -2123,6 +2123,31 @@ struct Ui::Impl {
         if (c) c->scroll_bottom = 0.0;
     }
 
+    // AC31: scrolls the message list just enough to keep the highlighted message visible.
+    void ensure_message_visible(int idx) {
+        Conversation* c = current_conv();
+        if (!c || idx < 0 || idx >= static_cast<int>(c->messages.size())) return;
+        std::vector<MsgBox> boxes;
+        float total = 0.0f;
+        build_chat_geom(*c, boxes, total, nullptr);
+        int msgs_top = chat_msgs_top(), msgs_bot = chat_msgs_bottom();
+        float view_h = std::max(40.0f, static_cast<float>(msgs_bot - msgs_top));
+        float max_scroll = std::max(0.0f, total - view_h);
+        const MsgBox& b = boxes[static_cast<size_t>(idx)];
+        const float y_top = static_cast<float>(msgs_bot) - total + b.y;  // at scroll_bottom 0
+        const float y_bot = y_top + b.h;
+        double sb = c->scroll_bottom;
+        const float top_with_scroll = y_top + static_cast<float>(sb);
+        const float bottom_with_scroll = y_bot + static_cast<float>(sb);
+        if (top_with_scroll < static_cast<float>(msgs_top) + 8.0f) {
+            sb += (static_cast<float>(msgs_top) + 8.0f) - top_with_scroll;
+        } else if (bottom_with_scroll > static_cast<float>(msgs_bot) - 8.0f) {
+            sb -= bottom_with_scroll - (static_cast<float>(msgs_bot) - 8.0f);
+        }
+        sb = std::max(0.0, std::min<double>(static_cast<double>(max_scroll), sb));
+        c->scroll_bottom = sb;
+    }
+
     void request_history() {
         Conversation* c = current_conv();
         if (!c || c->history_pending || !c->has_more) return;
@@ -2735,6 +2760,8 @@ struct Ui::Impl {
                     c->messages.insert(c->messages.begin(), std::make_move_iterator(add.begin()),
                                        std::make_move_iterator(add.end()));
                     if (c->unread_divider >= 0) c->unread_divider += added;
+                    if (ch_id == current_conv_id_ && chat_msg_sel_ >= 0)
+                        chat_msg_sel_ += added;
                 }
                 c->has_more = ev.flag("has_more", false);
                 c->history_pending = false;
@@ -3347,44 +3374,45 @@ struct Ui::Impl {
         if (chat_focus_ == CF_Messages) {
             clamp_chat_selection();
             int nmsg = c ? static_cast<int>(c->messages.size()) : 0;
-            if (press == PRESS_LEFT || press == PRESS_RIGHT) {
-                if (nmsg > 0) {
-                    if (chat_msg_sel_ < 0) chat_msg_sel_ = nmsg - 1;
-                    else if (press == PRESS_LEFT && chat_msg_sel_ > 0) --chat_msg_sel_;
-                    else if (press == PRESS_RIGHT && chat_msg_sel_ + 1 < nmsg) ++chat_msg_sel_;
+            if (press == PRESS_UP || press == PRESS_LEFT) {
+                if (nmsg <= 0) {
+                    chat_focus_ = has_call_btn ? CF_Call : CF_Back;
+                    return;
+                }
+                clamp_chat_selection();
+                if (chat_msg_sel_ < 0) chat_msg_sel_ = nmsg - 1;
+                if (chat_msg_sel_ > 0) {
+                    --chat_msg_sel_;
+                    ensure_message_visible(chat_msg_sel_);
+                } else {
+                    // At the oldest loaded message: fetch older history and move to the top bar
+                    // (same path as before to reach the call bar).
+                    request_history();
+                    chat_msg_sel_ = -1;
+                    chat_focus_ = has_call_btn ? CF_Call : CF_Back;
                 }
                 dirty_ = true;
                 return;
             }
-            if (press == PRESS_UP) {
-                bool can_top_bar = true;
-                if (c) {
-                    float max_scroll = chat_max_scroll(*c);
-                    bool at_top = c->scroll_bottom >= max_scroll - 0.5;
-                    if (!at_top) {
-                        c->scroll_bottom = std::min<double>(max_scroll, c->scroll_bottom + 92.0);
-                        if (c->scroll_bottom >= max_scroll - 0.5) request_history();
-                        can_top_bar = false;
-                    } else {
-                        request_history();
-                    }
-                }
-                if (can_top_bar) {
+            if (press == PRESS_DOWN || press == PRESS_RIGHT) {
+                if (nmsg <= 0) {
                     chat_msg_sel_ = -1;
-                    chat_focus_ = has_call_btn ? CF_Call : CF_Back;
+                    chat_focus_ = last_chat_focus_;
+                    return;
                 }
-            } else if (press == PRESS_DOWN) {
-                if (c) {
-                    c->scroll_bottom = std::max<double>(0.0, c->scroll_bottom - 92.0);
-                    if (c->scroll_bottom <= 0.5) {
-                        chat_msg_sel_ = -1;
-                        chat_focus_ = last_chat_focus_;
-                    }
+                clamp_chat_selection();
+                if (chat_msg_sel_ < 0) chat_msg_sel_ = 0;
+                if (chat_msg_sel_ + 1 < nmsg) {
+                    ++chat_msg_sel_;
+                    ensure_message_visible(chat_msg_sel_);
                 } else {
                     chat_msg_sel_ = -1;
                     chat_focus_ = last_chat_focus_;
                 }
-            } else if (press == PRESS_BACK) {
+                dirty_ = true;
+                return;
+            }
+            if (press == PRESS_BACK) {
                 chat_msg_sel_ = -1;
                 chat_focus_ = last_chat_focus_;
             } else if (press == PRESS_ACCEPT) {
@@ -3407,6 +3435,11 @@ struct Ui::Impl {
             } else if (press == PRESS_DOWN) {
                 chat_focus_ = CF_Messages;
                 last_chat_focus_ = CF_Messages;
+                if (c && !c->messages.empty()) {
+                    chat_msg_sel_ = 0;
+                    c->scroll_bottom = chat_max_scroll(*c);
+                    ensure_message_visible(chat_msg_sel_);
+                }
                 return;
             } else if (press == PRESS_LEFT || press == PRESS_RIGHT) {
                 if (chat_focus_ == CF_Back) {
@@ -3449,6 +3482,10 @@ struct Ui::Impl {
         if (press == PRESS_UP) {
             last_chat_focus_ = chat_focus_;
             chat_focus_ = CF_Messages;
+            if (c && !c->messages.empty()) {
+                chat_msg_sel_ = static_cast<int>(c->messages.size()) - 1;
+                ensure_message_visible(chat_msg_sel_);
+            }
             return;
         }
         if (press == PRESS_BACK) {
@@ -5685,11 +5722,8 @@ struct Ui::Impl {
             if (osk_open_ || picker_open_) return "";
             if (chat_focus_ == CF_Back || chat_focus_ == CF_Call)
                 return "←→ Back / Call · ↓ Messages · ↑ Call bar";
-            if (chat_focus_ == CF_Messages) {
-                if (chat_msg_sel_ >= 0)
-                    return "↑↓ Scroll · ←→ Select · ACCEPT Actions · BACK Composer";
-                return "↑↓ Scroll · ←→ Select · BACK Composer";
-            }
+            if (chat_focus_ == CF_Messages)
+                return "↑↓ Select Message · ACCEPT Actions · BACK Composer";
             {
                 const Conversation* c = current_conv();
                 if (c && !c->reply_id.empty())

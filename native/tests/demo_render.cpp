@@ -427,8 +427,7 @@ int main(int argc, char** argv) {
         send_event(*ui, kGuild);
         ui->on_press(PRESS_ACCEPT, false, now);
         send_event(*ui, kChannelSocial);
-        ui->on_press(PRESS_UP, false, now);   // composer -> messages
-        ui->on_press(PRESS_RIGHT, false, now);  // select newest
+        ui->on_press(PRESS_UP, false, now);      // composer -> messages (newest selected)
         ui->on_press(PRESS_ACCEPT, false, now); // action sheet
         save(*ui, "17_message_actions");
     }
@@ -443,8 +442,7 @@ int main(int argc, char** argv) {
         send_event(*ui, kGuild);
         ui->on_press(PRESS_ACCEPT, false, now);
         send_event(*ui, kChannelSocial);
-        ui->on_press(PRESS_UP, false, now);
-        ui->on_press(PRESS_RIGHT, false, now);
+        ui->on_press(PRESS_UP, false, now);      // messages (newest selected)
         ui->on_press(PRESS_ACCEPT, false, now);
         ui->on_press(PRESS_RIGHT, false, now);   // Reply
         ui->on_press(PRESS_ACCEPT, false, now);
@@ -461,8 +459,7 @@ int main(int argc, char** argv) {
         send_event(*ui, kGuild);
         ui->on_press(PRESS_ACCEPT, false, now);
         send_event(*ui, kChannelSocial);
-        ui->on_press(PRESS_UP, false, now);
-        ui->on_press(PRESS_RIGHT, false, now);
+        ui->on_press(PRESS_UP, false, now);      // messages (newest selected)
         ui->on_press(PRESS_ACCEPT, false, now);
         ui->on_press(PRESS_RIGHT, false, now);
         ui->on_press(PRESS_RIGHT, false, now);   // Forward
