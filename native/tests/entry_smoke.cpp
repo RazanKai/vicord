@@ -1256,6 +1256,16 @@ static int count_toasts(FakeHost& f, const std::string& text, uint32_t* duration
     return n;
 }
 
+// Count toasts whose text contains the given substring.
+static int count_toasts_containing(FakeHost& f, const std::string& needle) {
+    std::lock_guard<std::mutex> lk(f.mu);
+    int n = 0;
+    for (const auto& t : f.toasts) {
+        if (t.first.find(needle) != std::string::npos) ++n;
+    }
+    return n;
+}
+
 static int count_chime_plays(FakeHost& f) {
     std::lock_guard<std::mutex> lk(f.mu);
     int n = 0;

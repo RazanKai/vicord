@@ -715,6 +715,28 @@ static void test_media_render(const std::string& mod_dir) {
     }
 }
 
+// AC26: with a call answered on the title's native call screen, the call bar shows the speaker
+// Handsfree button left of Mute/Hang up (three buttons; timer/title area shifts left).
+static void test_handsfree_button_render(const std::string& mod_dir) {
+    Rig h;
+    CHECK(h.init(mod_dir));
+    setup_online(h);
+    h.ev("{\"t\":\"call\",\"state\":\"connected\",\"kind\":\"dm\",\"id\":\"c1\",\"title\":\"Alex\","
+         "\"subtitle\":\"Voice call\",\"guild\":\"\",\"channel\":\"\",\"participants\":[],"
+         "\"started_at\":" + std::to_string(T0 - 65000) + ",\"muted\":false,\"privacy_code\":\"\"}");
+    h.render(T0 + 1000);
+    // Without the native answered call: no speaker button at x=375 (that area is the title/timer).
+    CHECK(count_if(*h.ui, Rect{356, 18, 394, 54}, is_bright) < 20);
+    h.ui->set_handsfree_available(true);
+    h.render(T0 + 1000);
+    CHECK(count_if(*h.ui, Rect{356, 18, 394, 54}, is_bright) > 20);  // white speaker icon
+    CHECK(count_if(*h.ui, Rect{356, 18, 394, 54}, is_red) == 0);
+    CHECK(count_if(*h.ui, Rect{410, 16, 446, 56}, is_bright) > 15);  // mute icon still there
+    CHECK(count_if(*h.ui, Rect{462, 16, 500, 56}, is_red) > 120);    // red hang-up still there
+    // Timer text (green) is now right-aligned before the Handsfree button (~x 300..350).
+    CHECK(count_if(*h.ui, Rect{280, 12, 352, 56}, is_green) > 6);
+}
+
 int main(int argc, char** argv) {
     std::string mod_dir = argc > 1 ? argv[1] : ".";
     test_assets_and_png(mod_dir);
@@ -725,6 +747,7 @@ int main(int argc, char** argv) {
     test_flash_and_misc_render(mod_dir);
     test_extra_events_render(mod_dir);
     test_media_render(mod_dir);
+    test_handsfree_button_render(mod_dir);
     if (g_failed) {
         std::fprintf(stderr, "render_tests: %d/%d checks failed\n", g_failed, g_checks);
         return 1;

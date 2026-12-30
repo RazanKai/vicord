@@ -158,11 +158,22 @@ struct Mod {
     uint32_t game_call_id = 0;
     bool game_call_answered = false;
     std::string game_call_helper_key;
+    // Handsfree request from the UI call bar (on_ui_send -> worker) and confirmation toast.
+    std::atomic<bool> handsfree_requested{false};
+    std::atomic<bool> handsfree_toast_pending{false};
     // Worker-only helper call tracking.
     HelperCall current_call;
     std::string incoming_ring_key;
     bool incoming_start_failed = false;
     CallNotifyPayload pending_call_notify;
+    // Worker-only call toast tracking (AC27).
+    std::string call_toast_key;
+    bool call_toast_incoming = false;
+    bool call_toast_start_sent = false;
+    bool call_toast_connected_sent = false;
+    // Worker-only game-call UI/handsfree tracking (AC26).
+    bool last_ui_handsfree = false;
+    uint32_t hint_toast_game_call_id = 0;
 
     // Bounded image cache (bounded id -> RGBA) for calls.start pictures and chat photos. Small
     // avatar images are also forwarded to game_notify_set_image; large photos are not.
@@ -178,6 +189,7 @@ struct Mod {
     std::string pending_open_channel;
     std::atomic<bool> phone_up{true};
     std::atomic<uint32_t> pad_prev{0};
+    std::atomic<uint32_t> pad_y_prev{0};
 
     // Worker-only fields.
     std::thread worker;
@@ -477,6 +489,50 @@ void deliver_call_notify(Mod& m, const CallNotifyPayload& p) {
     m.audio.play_notify_chime();
 }
 
+// Shows a call-style native feed toast (green call badge) with host->toast fallback. No chime:
+// synthesized call toasts are informational (outgoing start, voice connected, handsfree hint).
+void push_call_toast(Mod& m, const HelperCall& c, const std::string& header,
+                     const std::string& body, uint32_t duration_ms) {
+    if (header.empty()) return;
+    prime_notify_avatar(m, c.avatar);
+    bool queued = false;
+    try {
+        queued = game_notify_push(game_notify::kKindCall, header, body, duration_ms, c.id, c.avatar);
+    } catch (...) {
+        queued = false;
+    }
+    if (!queued && m.host && m.host->toast) {
+        m.host->toast(m.host->ctx, utf8_view(header), duration_ms);
+    }
+}
+
+bool has_answered_game_call(Mod& m) {
+    std::lock_guard<std::mutex> lk(m.call_mu);
+    return m.game_call_id != 0 && m.game_call_answered;
+}
+
+// AC26: ends only the title's native call screen (stops the held-phone animation) while the
+// helper's Discord call, audio stream, mute and hang-up stay active like an outgoing call.
+// The title's subsequent OVER news is ignored because the game call id was already cleared.
+bool activate_handsfree(Mod& m) {
+    uint32_t id = 0;
+    {
+        std::lock_guard<std::mutex> lk(m.call_mu);
+        if (m.game_call_id == 0 || !m.game_call_answered) return false;
+        id = take_game_call_locked(m);
+    }
+    end_game_call(m, id, "handsfree");
+    m.handsfree_toast_pending.store(true, std::memory_order_release);
+    return true;
+}
+
+void push_handsfree_hint_toast(Mod& m) {
+    std::string title = m.current_call.title;
+    if (title.empty()) title = m.current_call.kind == "group" ? "Group call" : "Call";
+    push_call_toast(m, m.current_call, "In call with " + title,
+                    "Press Y / Tab for handsfree", 6000);
+}
+
 // ---------------------------------------------------------------------------
 // Prompt guard (title prompt-bar hide/restore while Vicord is open), Pingu's verified approach.
 // ---------------------------------------------------------------------------
@@ -538,6 +594,11 @@ void Mod::on_ui_send(const std::string& json) {
     try {
         bool ok = false;
         const vicord::JsonValue v = vicord::JsonValue::parse(json, &ok);
+        if (ok && v.is_object() && v.str("t") == "call_handsfree") {
+            // Handled locally by the mod (ends only the title call screen); never forwarded.
+            handsfree_requested.store(true, std::memory_order_release);
+            return;
+        }
         if (ok && v.is_object() && v.str("t") == "open") {
             std::lock_guard<std::mutex> lk(send_mu);
             last_open_json = json;
@@ -653,6 +714,21 @@ void Mod::process_call_event(const HelperCall& c, int64_t /*now*/) {
     const std::string key = call_key(c);
     const bool idle = key.empty();
 
+    // Track call toast state per call (AC27). Ringing-in stays the native title call UI.
+    if (idle) {
+        call_toast_key.clear();
+        call_toast_incoming = false;
+        call_toast_start_sent = false;
+        call_toast_connected_sent = false;
+    } else if (key != call_toast_key) {
+        call_toast_key = key;
+        call_toast_incoming = call_is_incoming(c);
+        call_toast_start_sent = false;
+        call_toast_connected_sent = false;
+    } else if (call_is_incoming(c)) {
+        call_toast_incoming = true;
+    }
+
     // Helper call ended or changed to a different call while a game call is still active: take it
     // back (remote declined/cancelled, or the player ended it in Vicord). The resulting OVER/REFUSED
     // news is ignored because our id is already cleared.
@@ -719,6 +795,45 @@ void Mod::process_call_event(const HelperCall& c, int64_t /*now*/) {
             }
         }
         if (take_back != 0) end_game_call(*this, take_back, "call changed to outgoing");
+    }
+
+    // AC27: call-style toasts for outgoing DM/group calls and own server voice-channel joins.
+    if (c.kind == "dm" || c.kind == "group") {
+        bool game_answered = false;
+        {
+            std::lock_guard<std::mutex> lk(call_mu);
+            game_answered = game_call_id != 0 && game_call_answered;
+        }
+        if (!call_toast_incoming) {
+            if (!call_toast_start_sent) {
+                const std::string title = c.title.empty() ? "Voice call" : c.title;
+                const std::string body = c.kind == "group" ? "Group call" : "Voice call";
+                std::string header;
+                if (c.state == "connected") {
+                    header = "In call with " + title;
+                } else {
+                    header = "Calling " + title + "…";
+                }
+                push_call_toast(*this, c, header, body, 5000);
+                call_toast_start_sent = true;
+                call_toast_connected_sent = (c.state == "connected");
+            }
+        } else if (c.state == "connected") {
+            if (!call_toast_connected_sent && !game_answered) {
+                // Incoming call answered inside Vicord (not on the title call screen).
+                const std::string title = c.title.empty() ? "Voice call" : c.title;
+                const std::string body = c.kind == "group" ? "Group call" : "Voice call";
+                push_call_toast(*this, c, "In call with " + title, body, 5000);
+            }
+            call_toast_connected_sent = true;
+        }
+    } else if (c.kind == "guild") {
+        if (c.state == "connected" && !call_toast_connected_sent) {
+            const std::string title = c.title.empty() ? "Voice channel" : c.title;
+            const std::string body = c.subtitle.empty() ? "Voice channel" : c.subtitle;
+            push_call_toast(*this, c, "Voice connected · " + title, body, 5000);
+            call_toast_connected_sent = true;
+        }
     }
 }
 
@@ -1010,6 +1125,42 @@ void Mod::worker_main() {
             const int64_t now = now_ms();
             audio.service(now);
 
+            // AC26: handsfree requests from the Vicord call bar, UI availability sync and the
+            // on-answer hint toast for calls answered on the title's native call screen.
+            if (handsfree_requested.exchange(false, std::memory_order_acq_rel)) {
+                activate_handsfree(*this);
+            }
+            {
+                bool answered = false;
+                uint32_t answered_id = 0;
+                {
+                    std::lock_guard<std::mutex> lk(call_mu);
+                    if (game_call_id != 0 && game_call_answered) {
+                        answered = true;
+                        answered_id = game_call_id;
+                    }
+                }
+                if (answered != last_ui_handsfree) {
+                    last_ui_handsfree = answered;
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (ui_ready) {
+                        ui.set_handsfree_available(answered);
+                        ui.mark_dirty();
+                    }
+                    dirty = true;
+                }
+                if (answered && answered_id != hint_toast_game_call_id) {
+                    hint_toast_game_call_id = answered_id;
+                    push_handsfree_hint_toast(*this);
+                } else if (!answered && hint_toast_game_call_id != 0) {
+                    hint_toast_game_call_id = 0;
+                }
+                if (handsfree_toast_pending.exchange(false, std::memory_order_acq_rel)) {
+                    push_call_toast(*this, current_call, "Handsfree",
+                                    "Call continues · open Vicord to mute or hang up", 3500);
+                }
+            }
+
             bool do_paint = false;
             bool do_mark = false;
             bool mark_value = false;
@@ -1246,6 +1397,15 @@ bool cb_on_key(uintptr_t user, uint8_t vk, bool down, uint16_t repeats, uint8_t 
     if (!m) return false;
     try {
         if (m->stopping.load(std::memory_order_acquire)) return false;
+        // AC26: while a call answered on the title's native call screen is active, Tab (the
+        // keyboard equivalent of controller Y) switches it to handsfree without ending Discord.
+        if (down && repeats == 0 && vk == PENGVIN_VK_TAB &&
+            !m->typing_wanted.load(std::memory_order_acquire) && has_answered_game_call(*m)) {
+            if (activate_handsfree(*m)) {
+                m->keys_ours.insert(vk);
+                return true;
+            }
+        }
         // Interactive message notification: while the phone is away and a Vicord message
         // notification is live, Up consumes the press and opens Vicord at that conversation.
         if (down && repeats == 0 && vk == PENGVIN_VK_UP &&
@@ -1373,6 +1533,19 @@ uint32_t cb_gamepad(uintptr_t user, uint32_t slot, bool connected, pengvin_pad_t
     try {
         if (slot >= 32) return 0;
         const uint32_t bit = 1u << slot;
+        // AC26: controller Y while a title game call is answered switches to handsfree.
+        {
+            const bool cur_y =
+                connected && pad != nullptr && (pad->buttons & PENGVIN_PAD_Y) != 0;
+            const uint32_t old_y =
+                cur_y ? m->pad_y_prev.fetch_or(bit, std::memory_order_acq_rel)
+                      : m->pad_y_prev.fetch_and(~bit, std::memory_order_acq_rel);
+            const bool y_pressed = cur_y && (old_y & bit) == 0;
+            if (y_pressed && !m->stopping.load(std::memory_order_acquire) &&
+                has_answered_game_call(*m)) {
+                if (activate_handsfree(*m)) return PENGVIN_PAD_Y;
+            }
+        }
         const bool cur_up =
             connected && pad != nullptr && (pad->buttons & PENGVIN_PAD_DPAD_UP) != 0;
         const uint32_t old = cur_up ? m->pad_prev.fetch_or(bit, std::memory_order_acq_rel)

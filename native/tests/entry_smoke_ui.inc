@@ -173,7 +173,10 @@
                 uint32_t dur = 0;
                 CHECK(count_toasts(fake, dm_toast, &dur) == 1);
                 CHECK(dur >= 2500 && dur <= 8000);
-                CHECK(toast_total() == 1);  // exactly one toast for the DM event
+                // AC27: the outgoing call itself showed one call-style toast ("Calling Alex…")
+                // with no chime; this DM adds exactly one more toast.
+                CHECK(count_toasts(fake, "Calling Alex…") == 1);
+                CHECK(toast_total() == 2);
                 CHECK(count_chime_plays(fake) == 1);
                 std::lock_guard<std::mutex> lk(fake.mu);
                 CHECK(!fake.audio_plays.empty());
@@ -354,6 +357,95 @@
         sleep_ms(150);
     }
 
+    // --- AC26: handsfree — Y ends only the title call UI, Discord call keeps running ---------
+    {
+        const size_t gc_before = [&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.game_calls.size();
+        }();
+        inject_demo("{\"t\":\"demo_incoming\",\"kind\":\"dm\"}");
+        CHECK(wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.game_calls.size() == gc_before + 1;
+        }, 4000));
+        FakeHost::GameCall gc;
+        CHECK(fake.last_game_call(gc));
+        const uint32_t hf_call_id = gc.id;
+        sleep_ms(150);
+        const int opens_before = [&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.stream_open_calls;
+        }();
+        CHECK(fake.fire_call_news(hf_call_id, PENGVIN_CALL_ANSWERED));
+        CHECK(fake.wait_command([](const vicord::JsonValue& v) {
+            return v.str("t") == "call_answer";
+        }, 2000));
+        CHECK(wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.stream_open_calls > opens_before && fake.stream_total_written > 0;
+        }, 7000));
+        // Answering on the title call screen pops an in-call call toast with the handsfree hint
+        // (fallback host->toast shows the header "In call with Alex").
+        CHECK(wait_until([&] { return count_toasts(fake, "In call with Alex") >= 1; }, 2500));
+        const int ends_before = [&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.calls_end_calls;
+        }();
+        const int hangup_cmds_before = count_cmd([](const vicord::JsonValue& v) {
+            return v.str("t") == "call_hangup";
+        });
+        pengvin_pad_t pad{};
+        pad.buttons = PENGVIN_PAD_Y;
+        CHECK(mh.gamepad(0, true, &pad) == PENGVIN_PAD_Y);  // consumed: handsfree
+        CHECK(wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.calls_end_calls > ends_before;
+        }, 2000));
+        {
+            auto ends = fake.game_call_end_ids();
+            bool found = false;
+            for (uint32_t id : ends)
+                if (id == hf_call_id) found = true;
+            CHECK(found);
+        }
+        pad.buttons = 0;
+        CHECK(mh.gamepad(0, true, &pad) == 0);  // release is not consumed
+        sleep_ms(350);
+        // Only the title call screen ended: no call_hangup was sent, helper audio keeps going.
+        CHECK(count_cmd([](const vicord::JsonValue& v) {
+            return v.str("t") == "call_hangup";
+        }) == hangup_cmds_before);
+        {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            bool any_open = false;
+            for (const auto& kv : fake.streams)
+                if (kv.second.open) any_open = true;
+            CHECK(any_open);
+            CHECK(fake.stream_open_calls > opens_before);
+        }
+        CHECK(wait_until([&] { return count_toasts(fake, "Handsfree") >= 1; }, 1500));
+        // Hang up from Vicord's call bar: chat focus is still on Back from earlier, so UP
+        // enters the call bar on Mute; RIGHT picks Hang up (the Handsfree button is gone).
+        mh.press(PENGVIN_PHONE_UP);
+        mh.press(PENGVIN_PHONE_RIGHT);
+        const int closes_before = [&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.stream_close_calls;
+        }();
+        mh.press(PENGVIN_PHONE_ACCEPT);
+        CHECK(fake.wait_command([](const vicord::JsonValue& v) {
+            return v.str("t") == "call_hangup";
+        }, 2000));
+        CHECK(wait_until([&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            if (fake.stream_close_calls <= closes_before) return false;
+            for (const auto& kv : fake.streams)
+                if (kv.second.open) return false;
+            return true;
+        }, 4000));
+        sleep_ms(150);
+    }
+
     // --- AC7: calls.start refused -> fallback "Alex is calling you" toast + chime ------------
     {
         {
@@ -405,13 +497,21 @@
         FakeHost::GameCall gc;
         CHECK(fake.last_game_call(gc));
         const uint32_t id3 = gc.id;
+        const int ends_before_declined = [&] {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            return fake.calls_end_calls;
+        }();
         sleep_ms(150);
         CHECK(fake.fire_call_news(id3, PENGVIN_CALL_DECLINED));
         CHECK(fake.wait_command([](const vicord::JsonValue& v) {
             return v.str("t") == "call_decline";
         }, 2000));
         sleep_ms(200);
-        CHECK(fake.game_call_end_ids().empty());  // title already declined it, no calls.end
+        {
+            // Title already declined it: the mod must not call calls.end for this call.
+            std::lock_guard<std::mutex> lk(fake.mu);
+            CHECK(fake.calls_end_calls == ends_before_declined);
+        }
 
         // Incoming group call: native game call uses the group name + group icon picture; no
         // fallback toast/chime; declining in the in-app card makes the helper go idle, which
@@ -457,7 +557,7 @@
         sleep_ms(200);
     }
 
-    // --- AC6/AC7: server voice join raises NO toast/chime; call bar hang-up leaves ----------
+    // --- AC6/AC27: own server voice join shows a call-style toast (no chime); hang-up leaves --
     {
         const size_t game_calls_before_voice = fake.game_call_count();
         // Leaving the chat sends `open dms` so the helper knows no conversation is open on
@@ -534,12 +634,13 @@
             std::lock_guard<std::mutex> lk(fake.mu);
             return fake.paint_count;
         }();
+        const int voice_toasts_before = count_toasts_containing(fake, "Voice connected · #");
         sleep_ms(900);  // helper reports the guild voice call (connecting -> connected)
-        {
-            std::lock_guard<std::mutex> lk(fake.mu);
-            CHECK(static_cast<int>(fake.toasts.size()) == toasts_pre_voice);
-        }
-        CHECK(count_chime_plays(fake) == chimes_pre_voice);
+        CHECK(wait_until([&] {
+            return count_toasts_containing(fake, "Voice connected · #") == voice_toasts_before + 1;
+        }, 2000));
+        CHECK(toast_total() == toasts_pre_voice + 1);  // exactly one call-style voice toast
+        CHECK(count_chime_plays(fake) == chimes_pre_voice);  // no chime for the call toast
         CHECK(wait_until([&] {
             std::lock_guard<std::mutex> lk(fake.mu);
             return fake.paint_count > paints_before;
