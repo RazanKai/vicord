@@ -39,9 +39,8 @@
 //               closes the keyboard. The number row includes the @ key ("1234567890@").
 //               Real keyboard typing works in parallel.
 //   Emoji:      arrows move, ACCEPT inserts into the draft, BACK (or SECOND) closes.
-//   Calls:      call bar focus via UP from the top of a screen; LEFT/RIGHT picks
-//               handsfree (when the game call screen is active) / mute / hang-up, ACCEPT
-//               activates / toggles / hangs up, DOWN/BACK leaves the call bar.
+//   Calls:      call bar focus via UP from the top of a screen; LEFT/RIGHT picks mute/hang-up,
+//               ACCEPT toggles mute / hangs up, DOWN/BACK leaves the call bar.
 //   Incoming:   LEFT/RIGHT picks Answer/Decline, ACCEPT confirms, FIRST=Answer, SECOND=Decline.
 //   Sign-in:    UP/DOWN picks [ open page | token field | sign in with token | cancel ];
 //               typing enters the token when the field is focused, ACCEPT opens the keyboard,
@@ -1095,10 +1094,7 @@ struct Ui::Impl {
     std::string current_conv_id_;
     int chat_focus_ = CF_Input;
     int last_chat_focus_ = CF_Input;
-    // -1 none. Without the Handsfree button: 0 mute, 1 hang up. With it: 0 handsfree,
-    // 1 mute, 2 hang up (default focus stays on Mute).
-    int callbar_focus_ = -1;
-    bool handsfree_available_ = false;
+    int callbar_focus_ = -1;  // -1 none, 0 mute, 1 hang up
     int incoming_focus_ = 1;  // 0 decline, 1 answer
     bool osk_open_ = false;
     int kb_row_ = 1, kb_col_ = 0;
@@ -1120,17 +1116,6 @@ struct Ui::Impl {
         return call_.ringing_in();
     }
     bool callbar_visible() const { return call_.active() && !call_.ringing_in(); }
-    bool handsfree_button_visible() const { return handsfree_available_ && callbar_visible(); }
-    int callbar_button_count() const { return handsfree_button_visible() ? 3 : 2; }
-    int callbar_mute_index() const { return handsfree_button_visible() ? 1 : 0; }
-    int callbar_hangup_index() const { return handsfree_button_visible() ? 2 : 1; }
-    void focus_callbar() { callbar_focus_ = callbar_mute_index(); }
-    void set_handsfree_available(bool available) {
-        if (handsfree_available_ == available) return;
-        handsfree_available_ = available;
-        if (callbar_focus_ >= 0) callbar_focus_ = -1;  // button indices changed
-        dirty_ = true;
-    }
     int inset_height() const {
         int h = 0;
         if (callbar_visible()) h += CALLBAR_H;
@@ -1289,7 +1274,6 @@ struct Ui::Impl {
         signin_sel_ = 0;
         call_ = CallInfo{};
         callbar_focus_ = -1;
-        handsfree_available_ = false;
         active_voice_channel_id_.clear();
         incoming_focus_ = 1;
         ever_online_ = false;
@@ -1323,7 +1307,6 @@ struct Ui::Impl {
         }
         bool was_ringing = call_.ringing_in();
         call_ = c;
-        if (!call_.active() || call_.ringing_in()) handsfree_available_ = false;
         if (!call_.active()) {
             active_voice_channel_id_.clear();
             callbar_focus_ = -1;
@@ -1844,14 +1827,6 @@ struct Ui::Impl {
     void hangup_call() {
         emit_cmd("call_hangup");
         flash("Ending call…", 0);
-        callbar_focus_ = -1;
-        dirty_ = true;
-    }
-    void activate_handsfree() {
-        // Local mod command: ends only the title's call screen; the Discord call keeps running.
-        emit_cmd("call_handsfree");
-        flash("Handsfree — call continues", 0, 2200);
-        handsfree_available_ = false;
         callbar_focus_ = -1;
         dirty_ = true;
     }
@@ -2440,20 +2415,10 @@ struct Ui::Impl {
             if (!callbar_visible()) {
                 callbar_focus_ = -1;
             } else {
-                const int count = callbar_button_count();
-                if (callbar_focus_ >= count) callbar_focus_ = count - 1;
-                if (press == PRESS_LEFT) {
-                    callbar_focus_ = (callbar_focus_ + count - 1) % count;
-                } else if (press == PRESS_RIGHT) {
-                    callbar_focus_ = (callbar_focus_ + 1) % count;
+                if (press == PRESS_LEFT || press == PRESS_RIGHT) {
+                    callbar_focus_ = 1 - callbar_focus_;
                 } else if (press == PRESS_ACCEPT) {
-                    if (callbar_focus_ == callbar_mute_index()) {
-                        toggle_mute();
-                    } else if (callbar_focus_ == callbar_hangup_index()) {
-                        hangup_call();
-                    } else if (handsfree_button_visible() && callbar_focus_ == 0) {
-                        activate_handsfree();
-                    }
+                    if (callbar_focus_ == 0) toggle_mute(); else hangup_call();
                 } else if (press == PRESS_DOWN || press == PRESS_BACK) {
                     callbar_focus_ = -1;
                 }
@@ -2575,7 +2540,7 @@ struct Ui::Impl {
             int max_sel = static_cast<int>(servers_.size());
             if (press == PRESS_UP) {
                 if (rail_sel_ == 0 && callbar_visible()) {
-                    focus_callbar();
+                    callbar_focus_ = 0;
                     return;
                 }
                 rail_sel_ = std::max(0, rail_sel_ - 1);
@@ -2601,7 +2566,7 @@ struct Ui::Impl {
             if (press == PRESS_UP) {
                 if (home_sel_ == 0) {
                     if (callbar_visible()) {
-                        focus_callbar();
+                        callbar_focus_ = 0;
                         return;
                     }
                     home_col_ = 0;
@@ -2652,7 +2617,7 @@ struct Ui::Impl {
             int max_sel = static_cast<int>(servers_.size());
             if (press == PRESS_UP) {
                 if (rail_sel_ == 0 && callbar_visible()) {
-                    focus_callbar();
+                    callbar_focus_ = 0;
                     return;
                 }
                 rail_sel_ = std::max(0, rail_sel_ - 1);
@@ -2679,7 +2644,7 @@ struct Ui::Impl {
             if (press == PRESS_UP) {
                 if (guild_sel_ == 0) {
                     if (callbar_visible()) {
-                        focus_callbar();
+                        callbar_focus_ = 0;
                         return;
                     }
                     home_col_ = 0;
@@ -2860,7 +2825,7 @@ struct Ui::Impl {
         if (chat_focus_ == CF_Back || chat_focus_ == CF_Call) {
             if (press == PRESS_UP) {
                 if (callbar_visible()) {
-                    focus_callbar();
+                    callbar_focus_ = 0;
                     return;
                 }
             } else if (press == PRESS_DOWN) {
@@ -4670,8 +4635,7 @@ struct Ui::Impl {
         } else {
             draw_avatar(cx, cy, r, call_.avatar, call_.title, 0, "", false, C_SURFACE);
         }
-        const bool hf_btn = handsfree_button_visible();
-        const float hf_x = 375.0f, mute_x = 428.0f, hang_x = 481.0f, btn_y = 36.0f, btn_r = 21.0f;
+        const float mute_x = 428.0f, hang_x = 481.0f, btn_y = 36.0f, btn_r = 21.0f;
         std::string right_txt;
         Color right_col = C_MUTED;
         if (call_.state == "connected") {
@@ -4683,7 +4647,7 @@ struct Ui::Impl {
             right_txt = "Connecting…";
         }
         float rw = tr_.width(TextRenderer::MEDIUM, 15.0f, right_txt);
-        float text_right = (hf_btn ? hf_x : mute_x) - btn_r * SCREEN_SQUEEZE - 10.0f;
+        float text_right = mute_x - btn_r * SCREEN_SQUEEZE - 10.0f;
         tr_.draw(canvas_, TextRenderer::MEDIUM, 15.0f, right_txt, text_right - rw, 34.0f, right_col);
         float title_x = 68.0f;
         float title_max = std::max(80.0f, text_right - rw - 8.0f - title_x);
@@ -4701,19 +4665,13 @@ struct Ui::Impl {
                      tr_.ellipsize(TextRenderer::REGULAR, 15.0f, sub, std::max(80.0f, text_right - title_x)),
                      title_x, 56.0f, C_MUTED);
         }
-        if (hf_btn) {
-            bool sf = callbar_focus_ == 0;
-            fill_circle(canvas_, hf_x, btn_y, btn_r, rgb(43, 45, 49));
-            if (sf) outline_circle(canvas_, hf_x, btn_y, btn_r + 2.8f, 2.4f, rgb(255, 255, 255, 240));
-            draw_icon("speaker-high", hf_x, btn_y, 26.0f, rgb(255, 255, 255));
-        }
-        bool mf = callbar_focus_ == callbar_mute_index();
+        bool mf = callbar_focus_ == 0;
         fill_circle(canvas_, mute_x, btn_y, btn_r, call_.muted ? C_RED : rgb(43, 45, 49));
         if (mf) outline_circle(canvas_, mute_x, btn_y, btn_r + 2.8f, 2.4f, rgb(255, 255, 255, 240));
         draw_icon(call_.muted ? "microphone-slash" : "microphone", mute_x, btn_y, 26.0f, rgb(255, 255, 255));
-        bool hangf = callbar_focus_ == callbar_hangup_index();
+        bool hf = callbar_focus_ == 1;
         fill_circle(canvas_, hang_x, btn_y, btn_r, C_RED);
-        if (hangf) outline_circle(canvas_, hang_x, btn_y, btn_r + 2.8f, 2.4f, rgb(255, 255, 255, 240));
+        if (hf) outline_circle(canvas_, hang_x, btn_y, btn_r + 2.8f, 2.4f, rgb(255, 255, 255, 240));
         draw_icon("phone-disconnect", hang_x, btn_y, 26.0f, rgb(255, 255, 255));
     }
 
@@ -4807,11 +4765,7 @@ struct Ui::Impl {
 
     std::string current_hints() const {
         if (incoming_visible()) return "←→ Decline / Answer · ACCEPT Confirm · X Answer · Y Decline";
-        if (callbar_focus_ >= 0) {
-            return handsfree_button_visible()
-                       ? "←→ Handsfree / Mute / Hang up · ACCEPT Confirm · ↓ Back to Vicord"
-                       : "←→ Mute / Hang up · ACCEPT Confirm · ↓ Back to Vicord";
-        }
+        if (callbar_focus_ >= 0) return "←→ Mute / Hang up · ACCEPT Confirm · ↓ Back to Vicord";
         if (screen_ == Screen::Chat) {
             if (osk_open_ || picker_open_) return "";
             if (chat_focus_ == CF_Back || chat_focus_ == CF_Call)
@@ -4944,7 +4898,6 @@ void Ui::open_conversation(const std::string& channel_id) { impl_->open_conversa
 
 void Ui::on_press(uint32_t press, bool again, int64_t now_ms) { impl_->on_press(press, again, now_ms); }
 
-void Ui::set_handsfree_available(bool available) { impl_->set_handsfree_available(available); }
 
 bool Ui::wants_text() const { return impl_->wants_text(); }
 

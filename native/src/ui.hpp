@@ -80,10 +80,6 @@ public:
     // animation cache (the mod worker uses this to redraw at ~12 fps). Cheap; no allocation.
     bool animating() const;
 
-    // AC26: true while a call answered on the title's native call screen can be switched to
-    // handsfree (the call bar shows a speaker Handsfree button and sends `call_handsfree`).
-    void set_handsfree_available(bool available);
-
     // Unread indicator for the Vicord tile dot (driven by "unread" events; cleared at 0).
     bool unread_dot() const;
 

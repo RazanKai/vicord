@@ -17,9 +17,8 @@
 //         row includes the @ key ("1234567890@").
 //   Picker: arrows move, ACCEPT inserts, BACK/SECOND closes.
 //   Incoming card: LEFT/RIGHT + ACCEPT, FIRST = Answer, SECOND = Decline.
-//   Call bar: UP from the top of a screen focuses it, LEFT/RIGHT picks handsfree (when a title
-//         game call is active) / mute / hang-up, ACCEPT activates / toggles / hangs up,
-//         DOWN/BACK leaves.
+//   Call bar: UP from the top of a screen focuses it, LEFT/RIGHT picks mute/hang-up, ACCEPT
+//         toggles / hangs up, DOWN/BACK leaves.
 //   Sign-in: UP/DOWN selects [open page | token field | sign in with token | cancel].
 //   Home: LEFT/RIGHT switches rail <-> list; the rail column's top component is the call bar
 //         (when active, UP from the top rail icon) and its bottom component is the You Bar
@@ -1552,72 +1551,6 @@ static void test_rail_components_navigation(const std::string& mod_dir) {
     CHECK(p.last("reconnect") == "{\"t\":\"reconnect\"}");
 }
 
-// AC26: the call bar shows a speaker Handsfree button only while a call answered on the title's
-// native call screen is active; it sends `call_handsfree` (handled locally by the mod) and never
-// ends the call. Without it the existing 2-button focus mapping stays unchanged.
-static void test_handsfree_call_bar(const std::string& mod_dir) {
-    Rig r;
-    CHECK(r.init(mod_dir));
-    status_online(r);
-    r.ev(kDmsHome2);
-    r.ev("{\"t\":\"call\",\"state\":\"connected\",\"kind\":\"dm\",\"id\":\"c1\",\"title\":\"Alex\","
-         "\"subtitle\":\"Voice call\",\"guild\":\"\",\"channel\":\"\",\"participants\":[],"
-         "\"started_at\":" + std::to_string(T0) + ",\"muted\":false,\"privacy_code\":\"\"}");
-    r.render();
-    // Enter the call bar without the button first: UP from Home's Friends pill -> call bar on mute.
-    r.press(PRESS_UP);
-    r.clear();
-    r.press(PRESS_ACCEPT);
-    CHECK(r.last("mute") == "{\"t\":\"mute\",\"muted\":true}");
-    r.press(PRESS_DOWN);  // leave call bar
-    r.ev("{\"t\":\"call\",\"state\":\"connected\",\"kind\":\"dm\",\"id\":\"c1\",\"title\":\"Alex\","
-         "\"subtitle\":\"Voice call\",\"guild\":\"\",\"channel\":\"\",\"participants\":[],"
-         "\"started_at\":" + std::to_string(T0) + ",\"muted\":false,\"privacy_code\":\"\"}");
-
-    // Title game call answered: Handsfree button becomes available.
-    r.ui.set_handsfree_available(true);
-    r.render();
-    r.press(PRESS_UP);  // Home pane top -> call bar, default focus on Mute (index 1)
-    r.clear();
-    r.press(PRESS_ACCEPT);
-    CHECK(r.last("mute") == "{\"t\":\"mute\",\"muted\":true}");  // default focus is Mute
-    r.press(PRESS_ACCEPT);  // unmute
-    CHECK(r.last("mute") == "{\"t\":\"mute\",\"muted\":false}");
-    // LEFT from Mute -> Handsfree; ACCEPT emits the local handsfree command (not hang-up).
-    r.press(PRESS_LEFT);
-    r.clear();
-    r.press(PRESS_ACCEPT);
-    CHECK(r.last("call_handsfree") == "{\"t\":\"call_handsfree\"}");
-    CHECK(r.count("call_hangup") == 0);
-    CHECK(r.count("mute") == 0);
-
-    // Availability still true: RIGHT from Mute -> Hang up; ACCEPT ends the call.
-    r.ui.set_handsfree_available(true);
-    r.render();
-    r.press(PRESS_UP);
-    r.press(PRESS_RIGHT);
-    r.clear();
-    r.press(PRESS_ACCEPT);
-    CHECK(r.last("call_hangup") == "{\"t\":\"call_hangup\"}");
-    CHECK(r.count("call_handsfree") == 0);
-
-    // Incoming ringing / idle clears the Handsfree availability.
-    Rig q;
-    CHECK(q.init(mod_dir));
-    status_online(q);
-    q.ev(kDmsHome2);
-    q.ui.set_handsfree_available(true);
-    q.ev(R"({"t":"call","state":"ringing_in","kind":"dm","id":"c1","title":"Alex","subtitle":"Voice call","guild":"","channel":"","participants":[],"started_at":0,"muted":false,"privacy_code":""})");
-    q.render();
-    q.ev(R"({"t":"call","state":"connected","kind":"dm","id":"c1","title":"Alex","subtitle":"Voice call","guild":"","channel":"","participants":[],"started_at":0,"muted":false,"privacy_code":""})");
-    q.render();
-    // Ringing cleared the flag; a connected call without the mod setting it again has no button.
-    q.press(PRESS_UP);
-    q.clear();
-    q.press(PRESS_ACCEPT);
-    CHECK(q.last("mute") == "{\"t\":\"mute\",\"muted\":true}");
-}
-
 int main(int argc, char** argv) {
     std::string mod_dir = argc > 1 ? argv[1] : ".";
     test_signin_flow(mod_dir);
@@ -1636,7 +1569,6 @@ int main(int argc, char** argv) {
     test_image_cache_and_image_need(mod_dir);
     test_media_messages_and_animations(mod_dir);
     test_rail_components_navigation(mod_dir);
-    test_handsfree_call_bar(mod_dir);
 
     if (g_failed) {
         std::fprintf(stderr, "ui_tests: %d/%d checks failed\n", g_failed, g_checks);

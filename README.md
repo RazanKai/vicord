@@ -140,9 +140,8 @@ a controller, or the real keyboard:
   joins a voice channel; BACK returns to Messages.
 - **Call bar** (while ringing out, connecting, connected, or in a server voice channel): focus it
   with **UP** from the top of a screen (top channel/row, or via the chat's top bar as above);
-  **LEFT/RIGHT** picks Handsfree (while a call answered on the game's call screen is active),
-  Mute or the red Hang up button, **ACCEPT** activates / toggles / hangs up, DOWN/BACK leaves
-  the call bar.
+  **LEFT/RIGHT** picks Mute or the red Hang up button, **ACCEPT** toggles mute / hangs up,
+  DOWN/BACK leaves the call bar.
 - **Incoming calls**: a DM or group call from Discord rings on the game's own incoming-call screen
   and ringtone — press **Up** to answer, or decline/hang up with the game's call controls. The
   same call also shows Vicord's in-app card: **LEFT/RIGHT** picks Decline/Answer, **ACCEPT**
@@ -150,10 +149,11 @@ a controller, or the real keyboard:
   controller / phone SECOND key)** declines immediately. Either side stays synced with Discord.
   If the game calls interface is unavailable, Vicord falls back to an incoming-call notification.
   **Handsfree:** if you answered on the game's own call screen, the character normally holds the
-  phone to their ear. Press **Y** on the controller (or **Tab** on the keyboard) while that call
-  is active, or use the **Handsfree** speaker button in Vicord's call bar, to lower the phone and
-  keep the Discord call running in the background exactly like an outgoing call (audio, mute and
-  hang-up keep working; the Discord call is not ended).
+  phone to their ear. Press **Y** on the controller (or **Tab** on the keyboard) while that game
+  call is active to lower the phone and keep the Discord call running in the background exactly
+  like an outgoing call (audio, mute and hang-up keep working; the Discord call is not ended).
+  Vicord's phone screen is usually closed by the game during that call screen, so no in-app
+  button is needed.
 - **Sign-in screen**: UP/DOWN picks Open sign-in page / token field / Sign in with token / Cancel;
   typing enters a token when the token field is focused; ACCEPT opens the on-screen keyboard;
   Enter submits a non-empty token.
@@ -175,10 +175,9 @@ a controller, or the real keyboard:
 - **Incoming 1-to-1 and group calls** start the title's own incoming call (its ringtone, caller
   picture/name and native answer/decline/hang-up). Answering or declining on the game's call
   screen sends the matching action to Discord, and ending the call in Vicord or on the other side
-  ends the game call too. Answering on the game call screen shows a call toast ("In call with
-  <name>" / "Press Y / Tab for handsfree"); pressing **Y** (controller) / **Tab** (keyboard) or
-  the call bar's Handsfree speaker button ends only the game's call screen (lowering the held
-  phone) while the Discord call keeps going in the background.
+  ends the game call too. Pressing **Y** (controller) / **Tab** (keyboard) while that answered
+  game call is active ends only the game's call screen (lowering the held phone) while the
+  Discord call keeps going in the background; no extra toast/UI is added.
 - **Outgoing calls and server voice channels** are started and controlled inside Vicord (Call
   button in the chat, channel list for server voice, call bar for Mute and red Hang up). Starting a
   DM/group call rings the other side's Discord as soon as the voice connection is set up; the call
@@ -212,11 +211,12 @@ chime:
 - **Incoming group call**: likewise rings on the game's own incoming-call screen; the fallback
   notification reads `Alex started a group call · Alex, Sam, Jo` (first three names, then ` +N` if
   more) in the incoming-call notification style
-- **Call-style toasts (no chime):** opening an outgoing DM/group call shows `Calling <name>…` (or
-  `In call with <name>` if already connected); joining a server voice channel shows `Voice
-  connected · #channel` with the server name; answering a game-UI call shows `In call with <name>`
-  with the handsfree hint; switching a game-UI call to handsfree shows `Handsfree`. These use the
-  game's green call-badge notification style and never open the title call screen.
+- **Call-style toasts for outgoing calls / voice channels (no chime):** opening an outgoing
+  DM/group call shows `Calling <name>…` (or `In call with <name>` if already connected); joining
+  a server voice channel shows `Voice connected · #channel` with the server name. These use the
+  game's own green call-badge notification feed (with PengVIn's built-in corner toast only as
+  fallback), never open the title call screen, and add no toast for incoming calls — those stay
+  the game's native incoming-call UI.
 
 A notification is suppressed for the conversation you currently have open on the phone (closing
 the phone or leaving that chat lets its notifications appear again). Only DM and @mention
@@ -249,8 +249,8 @@ In **Pause → Settings → PengVIn → Mods → Vicord**:
   settings and login live only in `<mods folder>/.pengvin/data/vicord/`.
 - **Incoming calls use PengVIn's calls interface** (`host->calls`, ABI 1.9) so the game shows its
   own incoming-call UI and ringtone, kept in sync with Discord (answer/decline/hang-up on either
-  side); the Handsfree option ends only that title call UI (`calls.end`) while the Discord call
-  stays in Vicord's background audio stream. **Outgoing calls and server voice channels never use
+  side); handsfree (controller Y / keyboard Tab while that game call is active) ends only that
+  title call UI (`calls.end`) while the Discord call stays in Vicord's background audio stream. **Outgoing calls and server voice channels never use
   the game call UI** — they stay in Vicord's call bar and background audio stream, with a
   call-style notification toast.
 - The phone's close/put-away key is never injected, the phone is never closed or lowered by

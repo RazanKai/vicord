@@ -338,6 +338,9 @@
                 if (c.id == dm_call_id) ended = c.ended;
             CHECK(!ended);
         }
+        // Incoming calls keep the title's own in-game call notification; no extra synthesized
+        // call toast is pushed when answering.
+        CHECK(toast_total() == toasts_before);
         // Title call hung up (on_news HUNG_UP) -> call_hangup; helper idle closes the stream.
         const int closes_before = [&] {
             std::lock_guard<std::mutex> lk(fake.mu);
@@ -384,9 +387,7 @@
             std::lock_guard<std::mutex> lk(fake.mu);
             return fake.stream_open_calls > opens_before && fake.stream_total_written > 0;
         }, 7000));
-        // Answering on the title call screen pops an in-call call toast with the handsfree hint
-        // (fallback host->toast shows the header "In call with Alex").
-        CHECK(wait_until([&] { return count_toasts(fake, "In call with Alex") >= 1; }, 2500));
+        const int toasts_before_hf = toast_total();
         const int ends_before = [&] {
             std::lock_guard<std::mutex> lk(fake.mu);
             return fake.calls_end_calls;
@@ -423,7 +424,8 @@
             CHECK(any_open);
             CHECK(fake.stream_open_calls > opens_before);
         }
-        CHECK(wait_until([&] { return count_toasts(fake, "Handsfree") >= 1; }, 1500));
+        // Handsfree is silent: no extra toast/UI of our own (the title call screen just closes).
+        CHECK(toast_total() == toasts_before_hf);
         // Hang up from Vicord's call bar: chat focus is still on Back from earlier, so UP
         // enters the call bar on Mute; RIGHT picks Hang up (the Handsfree button is gone).
         mh.press(PENGVIN_PHONE_UP);

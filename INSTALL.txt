@@ -1,9 +1,9 @@
-Vicord 0.2.12 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
+Vicord 0.2.13 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
 ====================================================================================
 
 WHAT IS IN THIS FOLDER
 - package/              the Vicord PengVIn mod: copy this folder into PengVIn's mods folder as "vicord"
-- Vicord-0.2.12.zip      the same package zipped
+- Vicord-0.2.13.zip      the same package zipped
 - INSTALL.txt           this file
 
 WHAT YOU NEED
@@ -57,15 +57,17 @@ USING VICORD IN GAME
   game's calls interface is unavailable, Vicord falls back to an incoming-call phone notification
   ("Alex is calling you" / "Alex started a group call · Alex, Sam, Jo").
 - If you answered a call on the game's own call screen and the character holds the phone to their
-  ear, press Y on the controller (or Tab on the keyboard) — or use the Handsfree speaker button
-  in Vicord's call bar — to lower the phone and keep the Discord call running hands-free in the
-  background, just like an outgoing call. The call is not ended; Mute and Hang up keep working.
+  ear, press Y on the controller (or Tab on the keyboard) while that game call is active to lower
+  the phone and keep the Discord call running hands-free in the background, just like an outgoing
+  call. The call is not ended; Mute and Hang up keep working. (Vicord's phone screen is usually
+  closed by the game during that call screen, so the shortcut is the handsfree option.)
 - Outgoing DM/group calls and server voice channels are started and controlled inside Vicord (the
   Call button in a chat, the voice channel in a server's channel list, and the Discord-style call
-  bar with Mute and red Hang up). Starting an outgoing call shows a call-style toast "Calling
-  <name>…"; joining a server voice channel shows "Voice connected · #channel" with the server
-  name (no chime, no held-phone animation). Closing Vicord or putting the phone away keeps the
-  call connected.
+  bar with Mute and red Hang up). Starting an outgoing call shows a game call-style toast
+  "Calling <name>…"; joining a server voice channel shows "Voice connected · #channel" with the
+  server name in the game's own notification feed (no chime, no held-phone animation, no custom
+  overlay). Incoming calls keep the game's own incoming-call notification/ringtone. Closing
+  Vicord or putting the phone away keeps the call connected.
 - Chat shows inline rounded photos and animated GIFs (image attachments and Discord GIF embeds).
   In an open chat, focus the chat bar and press ACCEPT on the "+" button to open a small page in
   your PC browser where you can pick PNG/JPG/WebP/GIF files (up to 10, optional caption) and send
@@ -79,8 +81,8 @@ USING VICORD IN GAME
   short chime; message notifications show the sender's circular avatar, and while one is live
   with the phone put away, pressing Up opens Vicord at that conversation. Other people's server
   voice-channel activity never shows a notification (it only shows the connected members and a
-  green voice badge in Vicord); your own outgoing call, voice-channel join and handsfree switch
-  show call-style toasts without a chime. If notifications ever appear as the small corner toast
+  green voice badge in Vicord); your own outgoing call and voice-channel join show call-style
+  toasts in the game's notification feed without a chime. Handsfree adds no extra toast. If notifications ever appear as the small corner toast
   instead, check
   .../PengVIn/mods/.pengvin/logs/vicord.log for "game notify" lines and tell me.
 - Settings buttons Reconnect, Sign out and Sign in again are in
