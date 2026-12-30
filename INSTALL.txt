@@ -1,9 +1,9 @@
-Vicord 0.3.1 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
+Vicord 0.3.2 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
 ====================================================================================
 
 WHAT IS IN THIS FOLDER
 - package/              the Vicord PengVIn mod: copy this folder into PengVIn's mods folder as "vicord"
-- Vicord-0.3.1.zip      the same package zipped
+- Vicord-0.3.2.zip      the same package zipped
 - INSTALL.txt           this file
 
 WHAT YOU NEED
@@ -74,8 +74,10 @@ USING VICORD IN GAME
   highlighted, live updates). In chat, UP enters the message list with the newest message
   highlighted; UP/DOWN (or LEFT/RIGHT) moves the highlight through messages and scrolls
   automatically; ACCEPT opens actions for the highlighted message (Add reaction / Reply /
-  Forward). The emoji picker in reaction mode has a Server tab for the current server's custom
-  emojis (X switches tabs); ACCEPT adds/removes it.
+  Forward). Pressing UP at the oldest message loads older history and stays in the message list;
+  once no older history remains, UP there moves to the top bar/call bar. The emoji picker in
+  reaction mode has a Server tab for the current server's custom emojis (X switches tabs);
+  ACCEPT adds/removes it.
 - Reply/Forward: choose Reply to get a reply banner above the composer (BACK cancels); sending
   posts a real Discord reply. Choose Forward to pick a DM/group DM or current server text channel;
   ACCEPT forwards the message and flashes "Forwarded". Received replies show author + snippet and

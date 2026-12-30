@@ -3384,10 +3384,15 @@ struct Ui::Impl {
                 if (chat_msg_sel_ > 0) {
                     --chat_msg_sel_;
                     ensure_message_visible(chat_msg_sel_);
-                } else {
-                    // At the oldest loaded message: fetch older history and move to the top bar
-                    // (same path as before to reach the call bar).
+                } else if (c && c->has_more) {
+                    // At the oldest loaded message with older history available: request it and
+                    // stay in the message list on this message; newly loaded older messages are
+                    // prepended and the selection index is shifted to keep this message selected
+                    // so pressing UP again continues into the older page.
                     request_history();
+                    ensure_message_visible(chat_msg_sel_);
+                } else {
+                    // No more older history: move to the top bar (same path to the call bar).
                     chat_msg_sel_ = -1;
                     chat_focus_ = has_call_btn ? CF_Call : CF_Back;
                 }

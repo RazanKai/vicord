@@ -138,8 +138,9 @@ a controller, or the real keyboard:
   top bar (Call/Back); UP from there enters the call bar. Entering the message list highlights
   the newest message immediately; **UP/DOWN** (or **LEFT/RIGHT**) moves the highlight through
   messages and scrolls automatically, **ACCEPT** opens the highlighted message's action sheet,
-  and **BACK** returns to the composer (pressing UP at the oldest message loads older history and
-  moves to the top bar/call bar):
+  and **BACK** returns to the composer. Pressing UP at the oldest message loads older history and
+  keeps you in the message list (selection shifts with the loaded page); once no older history
+  remains, UP at the oldest moves to the top bar/call bar:
   - **Add reaction** opens the emoji picker in reaction mode; pick any Unicode emoji or switch to
     the server's **Server** custom-emoji tab with **X** and press ACCEPT to add/remove your
     reaction. Existing reactions show under each message with counts and a blurple highlight

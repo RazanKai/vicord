@@ -687,17 +687,23 @@ static void test_mark_read_history_and_messages(const std::string& mod_dir) {
     for (int i = 0; i < 40; ++i) h.press(PRESS_UP);  // walk to oldest then request history
     CHECK(h.count("history") == 1);
     CHECK(h.last("history") == "{\"t\":\"history\",\"channel\":\"c1\",\"before\":\"m1\"}");
-    // Extra UP while pending does nothing; go back to messages from top bar then load more.
-    h.press(PRESS_DOWN);  // top bar -> messages
+    // AC31: loading older history at the oldest message keeps focus in the message list
+    // (extra UP while pending does not leave or resend); messages_more shifts the selection to
+    // keep the same message highlighted so another UP continues into the older page.
+    h.press(PRESS_UP);
+    CHECK(h.count("history") == 1);
     h.ev(R"({"t":"messages_more","channel":"c1","messages":[{"id":"m0","author":"Alex","author_id":"u1","avatar":0,"color":0,"time":"Today at 1:59 PM","text":"older one","own":false,"system":false,"mentions":[],"reply":"","attachment":"","edited":false}],"has_more":true})");
-    for (int i = 0; i < 6; ++i) h.press(PRESS_UP);
+    h.press(PRESS_UP);  // selection shifted to m1 -> move to newly loaded older m0
+    CHECK(h.count("history") == 1);
+    h.press(PRESS_UP);  // at m0 (oldest) with has_more -> request next older page, stay in list
     CHECK(h.count("history") == 2);
     CHECK(h.last("history") == "{\"t\":\"history\",\"channel\":\"c1\",\"before\":\"m0\"}");
     // messages_more with has_more=false and duplicate id is ignored.
     h.ev(R"({"t":"messages_more","channel":"c1","messages":[{"id":"m0","author":"Alex","author_id":"u1","avatar":0,"color":0,"time":"Today at 1:59 PM","text":"older one","own":false,"system":false,"mentions":[],"reply":"","attachment":"","edited":false}],"has_more":false})");
-    h.press(PRESS_DOWN);
-    for (int i = 0; i < 6; ++i) h.press(PRESS_UP);
+    // No more history: UP at the oldest leaves the message list for the top bar/call bar.
+    h.press(PRESS_UP);
     CHECK(h.count("history") == 2);
+    h.press(PRESS_DOWN);  // top bar -> messages (oldest selected)
     h.render();
 }
 
