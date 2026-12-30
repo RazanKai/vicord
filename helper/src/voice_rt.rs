@@ -10,7 +10,6 @@ use std::sync::{
 	Arc,
 	atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
 use tokio::{sync::{mpsc, watch}, task::JoinHandle};
 
 pub enum VoiceRtCmd {
@@ -44,7 +43,6 @@ struct Active {
 	mic_thread: Option<mic::Handles>,
 	mic_stop: Arc<AtomicBool>,
 	mic_failed: Arc<AtomicBool>,
-	playback_stop: Arc<AtomicBool>,
 	playback_thread: Option<std::thread::JoinHandle<()>>,
 	capture: std::sync::mpsc::SyncSender<mic::Frame>,
 }
@@ -68,24 +66,33 @@ impl Runtime {
 		));
 	}
 
-	fn stop(&mut self) {
+	async fn stop(&mut self) {
 		let Some(active) = self.active.take() else {
 			return;
 		};
-		// Stop the playback bridge first so no stale PCM frame can be forwarded after a hangup,
-		// then cancel the media task and stop microphone capture.
-		active.playback_stop.store(true, Ordering::Relaxed);
-		active.task.abort();
-		active.mic_stop.store(true, Ordering::Relaxed);
-		if let Some(threads) = active.mic_thread {
+		// Abort and await the media task so its playback sender is dropped and the blocking
+		// playback thread exits without polling wakeups; then stop microphone capture.
+		let Active {
+			task,
+			mic_thread,
+			mic_stop,
+			playback_thread,
+			capture,
+			..
+		} = active;
+		task.abort();
+		let _ = task.await;
+		mic_stop.store(true, Ordering::Relaxed);
+		drop(capture);
+		if let Some(threads) = mic_thread {
 			threads.join();
 		}
-		if let Some(thread) = active.playback_thread {
+		if let Some(thread) = playback_thread {
 			let _ = thread.join();
 		}
 	}
 
-	fn start(
+	async fn start(
 		&mut self,
 		connection: u64,
 		generation: u64,
@@ -95,28 +102,20 @@ impl Runtime {
 		output: &Output,
 		to_controller: &std::sync::mpsc::Sender<AppMsg>,
 	) {
-		self.stop();
+		self.stop().await;
 		let channel = credentials.channel;
 		let request = credentials.request;
 		let (capture_tx, capture_rx) = std::sync::mpsc::sync_channel::<mic::Frame>(8);
 		let (playback_tx, playback_rx) =
 			std::sync::mpsc::sync_channel::<discord_voice::PlaybackFrame>(8);
 		let playback_output = output.clone();
-		let playback_stop = Arc::new(AtomicBool::new(false));
-		let playback_stop_thread = playback_stop.clone();
+		// Blocking recv: no polling wakeups while a call is idle/waiting; the sender is dropped
+		// when the media task is aborted/awaited in stop(), so the thread exits promptly.
 		let playback_thread = std::thread::Builder::new()
 			.name("vicord-playback".into())
 			.spawn(move || {
-				while !playback_stop_thread.load(Ordering::Relaxed) {
-					match playback_rx.recv_timeout(Duration::from_millis(20)) {
-						Ok(frame) => {
-							if !playback_stop_thread.load(Ordering::Relaxed) {
-								playback_output.send_pcm(&frame.samples);
-							}
-						}
-						Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-						Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-					}
+				while let Ok(frame) = playback_rx.recv() {
+					playback_output.send_pcm(&frame.samples);
 				}
 			})
 			.ok();
@@ -218,7 +217,6 @@ impl Runtime {
 			mic_thread,
 			mic_stop,
 			mic_failed,
-			playback_stop,
 			playback_thread,
 			capture: capture_tx,
 		});
@@ -242,15 +240,18 @@ pub fn spawn(
 					credentials,
 					muted,
 					bitrate,
-				} => rt.start(
-					connection,
-					generation,
-					credentials,
-					muted,
-					bitrate,
-					&output,
-					&to_controller,
-				),
+				} => {
+					rt.start(
+						connection,
+						generation,
+						credentials,
+						muted,
+						bitrate,
+						&output,
+						&to_controller,
+					)
+					.await
+				}
 				VoiceRtCmd::Controls { muted, bitrate } => {
 					if let Some(active) = &rt.active {
 						active.controls.send_if_modified(|controls| {
@@ -274,14 +275,14 @@ pub fn spawn(
 						}
 					}
 				}
-				VoiceRtCmd::Stop => rt.stop(),
+				VoiceRtCmd::Stop => rt.stop().await,
 				VoiceRtCmd::Shutdown => {
-					rt.stop();
+					rt.stop().await;
 					break;
 				}
 			}
 		}
-		rt.stop();
+		rt.stop().await;
 	});
 	tx
 }

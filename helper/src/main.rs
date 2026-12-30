@@ -61,7 +61,21 @@ fn parse_args() -> Args {
 	args
 }
 
+/// Lower the helper's CPU scheduling priority (best effort) so background Discord/voice work
+/// can never steal CPU time from the game's frame thread when the CPU is busy. Audio/network
+/// work remains timely because the helper sleeps most of the time and buffers 20 ms frames.
+fn lower_priority() {
+	let pid = std::process::id().to_string();
+	let _ = std::process::Command::new("renice")
+		.args(["-n", "5", "-p", &pid])
+		.stdin(std::process::Stdio::null())
+		.stdout(std::process::Stdio::null())
+		.stderr(std::process::Stdio::null())
+		.status();
+}
+
 fn main() {
+	lower_priority();
 	let args = parse_args();
 	if args.selftest {
 		std::process::exit(run_selftest());
