@@ -45,10 +45,14 @@
 //   Sign-in:    UP/DOWN picks [ open page | token field | sign in with token | cancel ];
 //               typing enters the token when the field is focused, ACCEPT opens the keyboard,
 //               Enter submits a non-empty token (or opens the keyboard when empty).
-//   Home:       LEFT/RIGHT switches rail <-> list; DOWN past the last DM focuses the You Bar;
-//               UP from the top enters the call bar when a call is active. ACCEPT opens.
-//   Guild:      channels are focusable (categories skipped); ACCEPT opens a text channel or
-//               joins a voice channel; BACK returns to Messages.
+//   Home:       LEFT/RIGHT switches rail <-> list. The rail column includes the call bar (when a
+//               call is active) as its top item and the You Bar as its bottom item: UP from the
+//               top rail icon enters the call bar, DOWN past the last server focuses the You Bar,
+//               and UP/LEFT from the You Bar returns to the last server. DOWN past the last DM
+//               also focuses the You Bar. ACCEPT opens.
+//   Guild:      same rail column (call bar top, You Bar bottom); channels are focusable
+//               (categories skipped); ACCEPT opens a text channel or joins a voice channel; BACK
+//               returns to Messages.
 
 namespace vicord {
 
@@ -2542,8 +2546,13 @@ struct Ui::Impl {
                 rail_sel_ = std::max(0, rail_sel_ - 1);
                 ensure_rail_visible();
             } else if (press == PRESS_DOWN) {
-                rail_sel_ = std::min(max_sel, rail_sel_ + 1);
-                ensure_rail_visible();
+                if (rail_sel_ < max_sel) {
+                    rail_sel_ = std::min(max_sel, rail_sel_ + 1);
+                    ensure_rail_visible();
+                } else {
+                    // The You Bar is the bottom component of the server rail column.
+                    home_col_ = 2;
+                }
             } else if (press == PRESS_RIGHT) {
                 home_col_ = 1;
                 ensure_home_visible();
@@ -2587,10 +2596,14 @@ struct Ui::Impl {
             }
             return;
         }
-        // You Bar focused
+        // You Bar focused (bottom component of the rail column)
         if (press == PRESS_ACCEPT) {
             open_profile();
-        } else if (press == PRESS_UP || press == PRESS_BACK) {
+        } else if (press == PRESS_UP) {
+            home_col_ = 0;
+            rail_sel_ = static_cast<int>(servers_.size());
+            ensure_rail_visible();
+        } else if (press == PRESS_BACK) {
             home_col_ = 1;
             ensure_home_visible();
         } else if (press == PRESS_LEFT) {
@@ -2610,8 +2623,13 @@ struct Ui::Impl {
                 rail_sel_ = std::max(0, rail_sel_ - 1);
                 ensure_rail_visible();
             } else if (press == PRESS_DOWN) {
-                rail_sel_ = std::min(max_sel, rail_sel_ + 1);
-                ensure_rail_visible();
+                if (rail_sel_ < max_sel) {
+                    rail_sel_ = std::min(max_sel, rail_sel_ + 1);
+                    ensure_rail_visible();
+                } else {
+                    // The You Bar is the bottom component of the server rail column.
+                    home_col_ = 2;
+                }
             } else if (press == PRESS_RIGHT) {
                 home_col_ = 1;
                 ensure_guild_visible();
@@ -2654,7 +2672,11 @@ struct Ui::Impl {
         }
         if (press == PRESS_ACCEPT) {
             open_profile();
-        } else if (press == PRESS_UP || press == PRESS_BACK) {
+        } else if (press == PRESS_UP) {
+            home_col_ = 0;
+            rail_sel_ = static_cast<int>(servers_.size());
+            ensure_rail_visible();
+        } else if (press == PRESS_BACK) {
             home_col_ = 1;
             ensure_guild_visible();
         } else if (press == PRESS_LEFT) {
@@ -4758,12 +4780,12 @@ struct Ui::Impl {
         }
         switch (screen_) {
             case Screen::Home:
-                if (home_col_ == 0) return "↑↓ Server · → Messages · ACCEPT Open";
-                if (home_col_ == 2) return "ACCEPT Profile · ↑ Messages";
+                if (home_col_ == 0) return "↑ Call · ↓ Server / You · → Messages · ACCEPT Open";
+                if (home_col_ == 2) return "ACCEPT Profile · ↑ Servers";
                 return "↑↓ Select · ← Servers · ACCEPT Open";
             case Screen::Guild:
-                if (home_col_ == 0) return "↑↓ Server · → Channels · ACCEPT Open";
-                if (home_col_ == 2) return "ACCEPT Profile · ↑ Channels";
+                if (home_col_ == 0) return "↑ Call · ↓ Server / You · → Channels · ACCEPT Open";
+                if (home_col_ == 2) return "ACCEPT Profile · ↑ Servers";
                 return "↑↓ Channels · ACCEPT Open / Join · BACK Messages";
             case Screen::Friends: return "↑↓ Select · ACCEPT Call hint · BACK Messages";
             case Screen::Profile: return "↑↓ Select · ACCEPT Confirm · BACK Back";

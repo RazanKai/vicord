@@ -198,9 +198,25 @@
             return v.str("t") == "mute" && v.has("muted") && !v.flag("muted", true);
         }, 2000));
 
+        // AC24: the call bar timer ticks while connected. The helper reports started_at as Unix
+        // epoch ms and the mod converts it to its monotonic UI clock before rendering.
+        std::vector<uint8_t> timer_before;
+        {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            timer_before = fake.screen;
+        }
+        const int timer_green = screen_region_green(timer_before, 320, 10, 410, 55);
+        CHECK(timer_green > 0);  // connected state shows the green timer text
+
         // Keep the call active past the demo's +6 s mark so its timed incoming-call preview
         // (which only fires while idle) is skipped.
         sleep_until_elapsed(6600);
+        std::vector<uint8_t> timer_after;
+        {
+            std::lock_guard<std::mutex> lk(fake.mu);
+            timer_after = fake.screen;
+        }
+        CHECK(screen_region_diff(timer_before, timer_after, 320, 10, 410, 55) > 0);
 
         const int closes_before = [&] {
             std::lock_guard<std::mutex> lk(fake.mu);

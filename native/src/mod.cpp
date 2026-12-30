@@ -18,6 +18,7 @@
 
 #include "audio_out.hpp"
 #include "bridge.hpp"
+#include "clock_sync.hpp"
 #include "game_notify.hpp"
 #include "json.hpp"
 #include "prompt_guard.hpp"
@@ -58,6 +59,13 @@ constexpr size_t kMaxNotifyImageBytes = kMaxNotifyImageDim * kMaxNotifyImageDim 
 int64_t now_ms() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+// Wall-clock Unix epoch ms. Used only to convert the helper's call.started_at (Unix ms) into the
+// monotonic now_ms() domain the UI renders with.
+int64_t unix_now_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
 
 void sleep_ms(int ms) {
@@ -793,7 +801,15 @@ void Mod::handle_event(const vicord::JsonValue& ev) {
         {
             std::lock_guard<std::mutex> lk(mu);
             if (ui_ready) {
-                ui.apply_event(ev);
+                if (t == "call") {
+                    // Helper call.started_at is Unix epoch ms; the UI timer compares it with the
+                    // monotonic now_ms() clock, so translate it at this boundary (AC24).
+                    vicord::JsonValue ui_ev = ev;
+                    vicord::normalize_call_event_clock(ui_ev, now, unix_now_ms());
+                    ui.apply_event(ui_ev);
+                } else {
+                    ui.apply_event(ev);
+                }
                 ui.mark_dirty();
             }
             dirty = true;

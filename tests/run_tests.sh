@@ -52,6 +52,13 @@ test_game_notify() {
   "$WORK/game_notify_tests"
 }
 
+# --- C++ call-event clock bridge tests (AC24 call timer) ---------------------------------
+test_clock_sync() {
+  g++ "${CXXFLAGS[@]}" -I native/src \
+    native/tests/clock_sync_tests.cpp native/src/json.cpp -o "$WORK/clock_sync_tests" || return 1
+  "$WORK/clock_sync_tests"
+}
+
 # --- C++ UI logic tests (SA-3) ----------------------------------------------------------
 test_ui() {
   if [ ! -f native/tests/ui_tests.cpp ]; then
@@ -140,6 +147,7 @@ test_package() {
 
 run_step "C++ prompt guard tests" test_prompt_guard
 run_step "C++ audio output tests" test_audio_out
+run_step "C++ call clock bridge tests" test_clock_sync
 run_step "C++ native notification feed tests" test_game_notify
 run_step "C++ UI logic tests" test_ui
 run_step "C++ renderer tests" test_render

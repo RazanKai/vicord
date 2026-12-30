@@ -20,7 +20,10 @@
 //   Call bar: UP from the top of a screen focuses it, LEFT/RIGHT picks mute/hang-up, ACCEPT
 //         toggles / hangs up, DOWN/BACK leaves.
 //   Sign-in: UP/DOWN selects [open page | token field | sign in with token | cancel].
-//   Home: LEFT/RIGHT switches rail <-> list; DOWN past last DM = You Bar; ACCEPT opens.
+//   Home: LEFT/RIGHT switches rail <-> list; the rail column's top component is the call bar
+//         (when active, UP from the top rail icon) and its bottom component is the You Bar
+//         (DOWN past the last server focuses the You Bar; UP from the You Bar returns to the
+//         last server); DOWN past the last DM also focuses the You Bar; ACCEPT opens.
 
 #include <cstdio>
 #include <cstdlib>
@@ -1474,6 +1477,80 @@ static void test_media_messages_and_animations(const std::string& mod_dir) {
     }
 }
 
+// AC25: the call bar (when active) and the You Bar are the top and bottom components of the
+// server rail column — reachable from the rail without walking/scrolling the DM or channel list.
+static void test_rail_components_navigation(const std::string& mod_dir) {
+    Rig r;
+    CHECK(r.init(mod_dir));
+    status_online(r);
+    r.ev(kDmsHome2);
+    r.ev("{\"t\":\"call\",\"state\":\"connected\",\"kind\":\"dm\",\"id\":\"c1\",\"title\":\"Alex\","
+         "\"subtitle\":\"Voice call\",\"guild\":\"\",\"channel\":\"\",\"participants\":[],"
+         "\"started_at\":" + std::to_string(T0) + ",\"muted\":false,\"privacy_code\":\"\"}");
+    r.render();
+
+    // Rail top = call bar when a call is active: pane -> LEFT (rail, Messages icon) -> UP.
+    r.press(PRESS_LEFT);
+    r.press(PRESS_UP);
+    r.press(PRESS_RIGHT);   // mute -> hang up
+    r.clear();
+    r.press(PRESS_ACCEPT);
+    CHECK(r.last("call_hangup") == "{\"t\":\"call_hangup\"}");
+    // hangup leaves the call bar focus; ACCEPT now activates the rail item (Messages icon).
+    r.clear();
+    r.press(PRESS_ACCEPT);
+    CHECK(r.last("open") == "{\"t\":\"open\",\"view\":\"dms\"}");  // still on rail_sel_ 0, not pane
+
+    // Rail bottom = You Bar: LEFT to rail, DOWN through 2 servers, one more DOWN -> You Bar.
+    r.press(PRESS_LEFT);
+    r.press(PRESS_DOWN);  // g1
+    r.press(PRESS_DOWN);  // g2 (last server)
+    r.press(PRESS_DOWN);  // You Bar (no DM-list traversal)
+    r.clear();
+    r.press(PRESS_ACCEPT);  // Profile
+    r.render();
+    r.press(PRESS_ACCEPT);  // Profile row 0 = Reconnect
+    CHECK(r.last("reconnect") == "{\"t\":\"reconnect\"}");
+
+    // BACK returns to the You Bar; UP from there goes to the last rail server (g2), not the pane.
+    r.clear();
+    r.press(PRESS_BACK);
+    r.press(PRESS_UP);
+    r.clear();
+    r.press(PRESS_ACCEPT);
+    CHECK(r.last("open") == "{\"t\":\"open\",\"view\":\"guild\",\"id\":\"g2\"}");
+    r.ev(R"({"t":"guild","id":"g2","name":"Rockers","icon":0,"color":0,"channels":[]})");
+    r.render();
+
+    // Guild screen: rail UP at top enters the call bar; DOWN past the last server enters You Bar;
+    // UP from You Bar returns to the bottom rail item.
+    r.press(PRESS_LEFT);    // pane -> rail (g2 selected)
+    r.press(PRESS_UP);      // g1
+    r.press(PRESS_UP);      // Messages icon (rail_sel_ 0)
+    r.press(PRESS_UP);      // call bar
+    r.press(PRESS_DOWN);    // leave call bar back to rail
+    r.press(PRESS_DOWN);    // g1
+    r.press(PRESS_DOWN);    // g2 (last)
+    r.press(PRESS_DOWN);    // You Bar
+    r.press(PRESS_UP);      // back to g2
+    r.clear();
+    r.press(PRESS_ACCEPT);
+    CHECK(r.last("open") == "{\"t\":\"open\",\"view\":\"guild\",\"id\":\"g2\"}");
+
+    // Existing pane path still works: DOWN past the last DM reaches the You Bar.
+    Rig p;
+    CHECK(p.init(mod_dir));
+    status_online(p);
+    p.ev(kDmsHome2);
+    p.press(PRESS_DOWN);  // c1
+    p.press(PRESS_DOWN);  // c2
+    p.press(PRESS_DOWN);  // You Bar
+    p.clear();
+    p.press(PRESS_ACCEPT);  // Profile
+    p.press(PRESS_ACCEPT);  // Reconnect
+    CHECK(p.last("reconnect") == "{\"t\":\"reconnect\"}");
+}
+
 int main(int argc, char** argv) {
     std::string mod_dir = argc > 1 ? argv[1] : ".";
     test_signin_flow(mod_dir);
@@ -1491,6 +1568,7 @@ int main(int argc, char** argv) {
     test_open_conversation_public_api(mod_dir);
     test_image_cache_and_image_need(mod_dir);
     test_media_messages_and_animations(mod_dir);
+    test_rail_components_navigation(mod_dir);
 
     if (g_failed) {
         std::fprintf(stderr, "ui_tests: %d/%d checks failed\n", g_failed, g_checks);

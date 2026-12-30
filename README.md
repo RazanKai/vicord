@@ -112,10 +112,13 @@ a controller, or the real keyboard:
   call shortcut; to call with the keyboard, Tab to the Call button and press Enter, or press
   the phone/controller **SECOND (Y)** key. **Esc** closes the on-screen keyboard/emoji picker or
   leaves the chat.
-- **Home**: LEFT/RIGHT switches between the server rail and the Messages list; **UP from the top
-  item** (the Friends pill on Messages, or the Messages icon on the rail) enters the call bar
-  when a call is active; DOWN past the last DM reaches the You Bar; ACCEPT opens a DM, the
-  Friends pill, a server in the rail, your profile (You Bar), or switches back to Messages.
+- **Home**: LEFT/RIGHT switches between the server rail and the Messages list. The rail column
+  includes the **call bar** (while a call is active) as its top item and the **You Bar** as its
+  bottom item: UP from the top rail icon enters the call bar, DOWN past the last server focuses
+  the You Bar (with UP/LEFT returning to the last server), and DOWN past the last DM also
+  reaches the You Bar. ACCEPT opens a DM, the Friends pill, a server in the rail, your profile
+  (You Bar), or switches back to Messages. The connected call bar shows a running timer that
+  counts up every second.
 - **Chat**: typing is active immediately — use the **real keyboard** straight away, or press
   Enter/ACCEPT on the keyboard icon (or Enter on an empty draft) to open **Vicord's on-screen
   keyboard** (top row includes `@`; arrows move keys, ACCEPT types the highlighted key, FIRST

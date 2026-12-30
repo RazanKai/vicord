@@ -1190,6 +1190,34 @@ static bool screen_has_blurple(const std::vector<uint8_t>& screen, int* count_ou
     return blurple > 200;
 }
 
+// Pixel difference inside a 512x1024 RGBA screen region (AC24 call bar timer tick check).
+static int screen_region_diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b,
+                              int x0, int y0, int x1, int y1) {
+    if (a.size() != 512u * 1024u * 4u || b.size() != a.size()) return -1;
+    int diff = 0;
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const size_t i = (static_cast<size_t>(y) * 512u + static_cast<size_t>(x)) * 4u;
+            if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2]) ++diff;
+        }
+    }
+    return diff;
+}
+
+// Counts green-ish pixels in a screen region (the connected call timer text is green).
+static int screen_region_green(const std::vector<uint8_t>& screen, int x0, int y0, int x1, int y1) {
+    if (screen.size() != 512u * 1024u * 4u) return 0;
+    int n = 0;
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const size_t i = (static_cast<size_t>(y) * 512u + static_cast<size_t>(x)) * 4u;
+            const int r = screen[i], g = screen[i + 1], b = screen[i + 2];
+            if (g > 110 && r < 110 && b < 140 && g > r + 40) ++n;
+        }
+    }
+    return n;
+}
+
 static int screen_unique_colors(const std::vector<uint8_t>& screen) {
     if (screen.size() < 4) return 0;
     std::set<uint32_t> colors;
