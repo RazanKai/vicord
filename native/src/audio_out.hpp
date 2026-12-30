@@ -72,6 +72,7 @@ private:
     std::vector<float> ring_;
     size_t ring_head_ = 0;
     size_t ring_count_ = 0;
+    std::vector<float> stereo_scratch_;
 
     std::vector<float> chime_;
 

@@ -146,7 +146,7 @@
                 if (kv.second.open) {
                     any_open = true;
                     CHECK(kv.second.rate == 48000);
-                    CHECK(kv.second.channels == 1);
+                    CHECK(kv.second.channels == 2);
                 }
             }
             CHECK(any_open);

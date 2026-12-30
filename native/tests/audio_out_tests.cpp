@@ -28,8 +28,8 @@ namespace {
 
 struct FakeStream {
     bool open = false;
-    size_t queued = 0;
-    size_t written = 0;
+    size_t queued_frames = 0;
+    size_t written_frames = 0;
 };
 
 struct FakeAudio {
@@ -46,7 +46,7 @@ FakeAudio* fake_from(uintptr_t ctx) { return reinterpret_cast<FakeAudio*>(ctx); 
 
 uint32_t f_stream_open(uintptr_t ctx, uint32_t rate, uint16_t channels, float gain) {
     FakeAudio* f = fake_from(ctx);
-    if (rate != 48000 || channels != 1 || gain < 0.0f) return 0;
+    if (rate != 48000 || channels != 2 || gain < 0.0f) return 0;
     FakeStream s;
     s.open = true;
     const uint32_t handle = f->next_handle++;
@@ -60,13 +60,16 @@ size_t f_stream_write(uintptr_t ctx, uint32_t handle, const float* samples, size
     if (!samples || count == 0) return 0;
     auto it = f->streams.find(handle);
     if (it == f->streams.end() || !it->second.open) return 0;
-    const size_t capacity = 9600;  // 200 ms at 48 kHz mono
-    const size_t space = it->second.queued < capacity ? capacity - it->second.queued : 0;
-    const size_t take = count < space ? count : space;
-    it->second.queued += take;
-    it->second.written += take;
+    // Stereo interleaved samples; queue measured in frames like PengVIn's stream_queued.
+    const size_t capacity_frames = 9600;  // 200 ms at 48 kHz
+    const size_t frames = count / 2;
+    const size_t space = it->second.queued_frames < capacity_frames
+        ? capacity_frames - it->second.queued_frames : 0;
+    const size_t take = frames < space ? frames : space;
+    it->second.queued_frames += take;
+    it->second.written_frames += take;
     f->total_written += take;
-    return take;
+    return take * 2;
 }
 
 size_t f_stream_queued(uintptr_t ctx, uint32_t handle) {
@@ -75,14 +78,14 @@ size_t f_stream_queued(uintptr_t ctx, uint32_t handle) {
     if (it == f->streams.end() || !it->second.open) return 0;
     // Drain at 48 kHz mono: 48 samples per elapsed ms; the tests call service back-to-back so
     // keep the queue below target except when explicitly testing top-up.
-    return it->second.queued;
+    return it->second.queued_frames;
 }
 
 bool f_stream_flush(uintptr_t ctx, uint32_t handle) {
     FakeAudio* f = fake_from(ctx);
     auto it = f->streams.find(handle);
     if (it == f->streams.end()) return false;
-    it->second.queued = 0;
+    it->second.queued_frames = 0;
     return true;
 }
 

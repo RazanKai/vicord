@@ -8,20 +8,24 @@ namespace vicord {
 namespace {
 
 constexpr uint32_t kRate = 48000;
-constexpr uint16_t kChannels = 1;
+// Stereo matches the game's shared 48 kHz stereo PengVIn native audio stream so the voice sink
+// attaches to that existing stream (no extra PulseAudio/PipeWire stream or pump path). Mono voice
+// is duplicated to both channels.
+constexpr uint16_t kChannels = 2;
 constexpr float kStreamGain = 1.0f;
 
 // 2 seconds of 48 kHz mono f32 voice.
 constexpr size_t kRingCapacity = static_cast<size_t>(kRate) * 2;
-// PengVIn's per-stream ring holds ~200 ms; keep ~150 ms queued and leave headroom.
+// PengVIn's per-stream ring holds ~200 ms; keep ~150 ms queued (frames) and leave headroom.
 constexpr size_t kTargetQueuedFrames = 7200;
-// Write at most 100 ms per stream_write call (well below the 1M-sample host limit).
-constexpr size_t kMaxWriteSamples = 4800;
+// Write at most 50 ms of stereo frames per stream_write call (well below the 1M-sample limit).
+constexpr size_t kMaxWriteFrames = 2400;
 // stream_write returning 0 while stream_queued is below target for ~2 s means the stream is stuck.
 constexpr int kZeroWriteLimit = 120;
 constexpr int64_t kOpenRetryBackoffMs = 1000;
 
 constexpr uint32_t kNotifySlot = 7;
+constexpr uint16_t kNotifyChannels = 1;
 constexpr float kNotifyGain = 0.5f;
 
 // ---------------------------------------------------------------------------
@@ -71,6 +75,7 @@ void AudioOut::log_warn(const std::string& text) const {
 
 void AudioOut::init(const pengvin_host_api_t* host) {
     host_ = host;
+    stereo_scratch_.assign(kMaxWriteFrames * kChannels, 0.0f);
     stream_ = 0;
     call_active_ = false;
     chime_active_ = false;
@@ -176,22 +181,33 @@ void AudioOut::service(int64_t now_ms) {
         if (audio.stream_set_volume) audio.stream_set_volume(audio.ctx, stream_, 1.0f);
     }
 
-    // Top up PengVIn's ~200 ms ring while keeping ~150 ms queued.
+    // Top up PengVIn's ~200 ms ring while keeping ~150 ms queued (queued is frames).
     while (ring_count_ > 0) {
         const size_t queued = audio.stream_queued(audio.ctx, stream_);
         if (queued >= kTargetQueuedFrames) break;
-        const size_t span = std::min(ring_count_, kRingCapacity - ring_head_);
-        size_t want = std::min(span, kTargetQueuedFrames - queued);
-        if (want > kMaxWriteSamples) want = kMaxWriteSamples;
-        if (want == 0) break;
-        size_t wrote = audio.stream_write(audio.ctx, stream_, &ring_[ring_head_], want);
+        size_t frames = std::min(ring_count_, kTargetQueuedFrames - queued);
+        if (frames > kMaxWriteFrames) frames = kMaxWriteFrames;
+        if (frames == 0) break;
+        // Duplicate mono voice to interleaved stereo (L=R) for the shared game stream.
+        for (size_t i = 0; i < frames; ++i) {
+            const float v = ring_[(ring_head_ + i) % kRingCapacity];
+            stereo_scratch_[i * 2u] = v;
+            stereo_scratch_[i * 2u + 1u] = v;
+        }
+        size_t wrote = audio.stream_write(audio.ctx, stream_, stereo_scratch_.data(),
+                                          frames * kChannels);
         if (wrote == 0) {
             ++zero_writes_;
             break;
         }
-        if (wrote > want) wrote = want;
-        ring_head_ = (ring_head_ + wrote) % kRingCapacity;
-        ring_count_ -= wrote;
+        if (wrote > frames * kChannels) wrote = frames * kChannels;
+        const size_t wrote_frames = wrote / kChannels;
+        if (wrote_frames == 0) {
+            ++zero_writes_;
+            break;
+        }
+        ring_head_ = (ring_head_ + wrote_frames) % kRingCapacity;
+        ring_count_ -= wrote_frames;
         zero_writes_ = 0;
     }
 
@@ -230,8 +246,9 @@ void AudioOut::set_muted(bool muted) {
 
 void AudioOut::play_notify_chime() {
     if (!host_ || !host_->audio.clip_play_pcm || chime_.empty()) return;
-    chime_active_ = host_->audio.clip_play_pcm(host_->audio.ctx, kNotifySlot, kRate, kChannels,
-                                               chime_.data(), chime_.size(), kNotifyGain);
+    chime_active_ = host_->audio.clip_play_pcm(host_->audio.ctx, kNotifySlot, kRate,
+                                               kNotifyChannels, chime_.data(), chime_.size(),
+                                               kNotifyGain);
 }
 
 void AudioOut::stop_chime() {

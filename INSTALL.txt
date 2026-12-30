@@ -1,9 +1,9 @@
-Vicord 0.2.9 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
+Vicord 0.2.10 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
 ====================================================================================
 
 WHAT IS IN THIS FOLDER
 - package/              the Vicord PengVIn mod: copy this folder into PengVIn's mods folder as "vicord"
-- Vicord-0.2.9.zip      the same package zipped
+- Vicord-0.2.10.zip      the same package zipped
 - INSTALL.txt           this file
 
 WHAT YOU NEED
