@@ -34,6 +34,7 @@
 //    provider and call-fault fallback).
 
 #include "game_notify.hpp"
+#include "game_prompt.hpp"
 #include "pengvin_mod.h"
 
 #include <algorithm>
@@ -131,6 +132,7 @@ struct FakeHost {
     bool natives_on_script_thread = true;
     uint64_t fail_native_hash = 0;
     bool prompt_register_returns_zero = false;
+    bool prompt_valid = true;
     uint64_t next_prompt_handle = 0x77AA;
     struct NativeCall {
         uint64_t hash;
@@ -282,6 +284,8 @@ bool f_natives_invoke(uint64_t hash, const uint64_t* args, size_t argc, uint64_t
         for (size_t i = 0; i < n; ++i) results[i] = 0;
         if (hash == 0xA5AE6BE6FB06821Bull && !f->prompt_register_returns_zero) {
             results[0] = f->next_prompt_handle++;
+        } else if (hash == 0x22EA7656CB8B9604ull) {  // UI_PROMPT_IS_VALID
+            results[0] = f->prompt_valid ? 1u : 0u;
         }
     }
     return true;
@@ -438,6 +442,9 @@ struct Pat {
 const Pat kPats[] = {
     {0x4B40u, "41 57 41 56 56 57 55 53 48 83 EC 28 8B 69 1C"},
     {0x4D9DAB0u, "48 8B 01 FF 49 10 75 2A 49 B8 00 00 00 00 FF FF"},
+    // Prompt manager direct symbols (VISE prompt_symbols).
+    {0x29E8D30u, "56 48 83 EC 20 E8"},
+    {0x508D30u, "48 85 C9 74 12 4D 85 C0 75 05 E9"},
     {0x1517F10u, "56 57 53 48 83 EC 30 48 89 CE E8"},
     {0x44D1310u, "56 57 53 48 83 EC 60 48 8D 54 24 20 48 C7 02 00 00 00 00 E8"},
     {0x5E526E0u,
@@ -488,6 +495,8 @@ void write_pattern(uint8_t* image, uint32_t rva, const char* pattern) {
 constexpr uint32_t kRvaLock = 0x4B40u;
 constexpr uint32_t kRvaUnlock = 0x4D9DAB0u;
 constexpr uint32_t kRvaLockObject = 0xAAD44E0u;
+constexpr uint32_t kRvaPromptLookup = 0x29E8D30u;
+constexpr uint32_t kRvaPromptSetText = 0x508D30u;
 constexpr uint32_t kRvaBindingTable = 0x9E24948u;
 constexpr uint32_t kRvaResolveBinding = 0x1540FD0u;
 constexpr uint32_t kRvaYoungBase = 0xABCE178u;
@@ -639,6 +648,9 @@ struct FakeGame {
 
     int lock_calls = 0;
     int unlock_calls = 0;
+    int prompt_lookup_calls = 0;
+    int prompt_set_text_calls = 0;
+    std::string last_prompt_text;
     int new_calls = 0;
     int array_store_calls = 0;
     int new_array_calls = 0;
@@ -766,6 +778,7 @@ struct FakeGame {
         fh.natives_on_script_thread = true;
         fh.fail_native_hash = 0;
         fh.prompt_register_returns_zero = false;
+        fh.prompt_valid = true;
         fh.next_prompt_handle = 0x77AA;
         fh.native_calls.clear();
 
@@ -903,6 +916,17 @@ struct FakeGame {
                 return true;
             case kRvaUnlock:
                 ++unlock_calls;
+                return true;
+            case kRvaPromptLookup:
+                ++prompt_lookup_calls;
+                if (out_rax) *out_rax = 0x720000u + (args[0] & 0xFFFFu);
+                return true;
+            case kRvaPromptSetText:
+                ++prompt_set_text_calls;
+                if (args[2] != 0) {
+                    last_prompt_text =
+                        reinterpret_cast<const char*>(static_cast<uintptr_t>(args[2]));
+                }
                 return true;
             case kRvaNotifyField:
                 field_calls.push_back(args[0]);
@@ -3589,6 +3613,99 @@ void test_picture_override_hooks() {
 
 }  // namespace
 
+void test_game_prompt_module() {
+    using namespace game_notify;
+    reset_global();
+    game_prompt_reset_for_tests();
+    reset_text_pool_for_tests();
+    FakeHost fake;
+    FakeGame game;
+    CHECK(game.setup(fake));
+    if (!game.ok()) return;
+    pengvin_host_api_t host = make_host(fake);
+    host.title_base = reinterpret_cast<uintptr_t>(game.image);
+    host.title_image_size = static_cast<uint32_t>(game.image_size);
+    g_fake_host = &fake;
+    g_now = 900000;
+    CHECK(game_prompt_init(&host));
+    CHECK(!game_prompt_visible());
+    game_prompt_tick(true);
+    CHECK(game_prompt_visible());
+    const uint32_t handle = game_prompt_handle_for_tests();
+    CHECK(handle != 0);
+
+    constexpr uint64_t kBegin = 0xA5AE6BE6FB06821Bull;
+    constexpr uint64_t kSetType = 0x6406DC4E0B5A3BAFull;
+    constexpr uint64_t kSetControl = 0x6B5F7DA74ACAD48Bull;
+    constexpr uint64_t kSetMode = 0x66888BE43399A986ull;
+    constexpr uint64_t kEnd = 0x5DD527460855D969ull;
+    constexpr uint64_t kDelete = 0xB2EC30A6FF121772ull;
+    constexpr uint64_t kValid = 0x22EA7656CB8B9604ull;
+    bool saw_begin = false, saw_type7 = false, saw_type17 = false;
+    bool saw_control = false, saw_mode = false, saw_end = false;
+    for (const auto& rec : fake.native_calls) {
+        if (rec.hash == kBegin) {
+            saw_begin = true;
+            CHECK(rec.args.empty());
+        } else if (rec.hash == kSetType && rec.args.size() == 2) {
+            if (rec.args[0] == handle && rec.args[1] == 7u) saw_type7 = true;
+            if (rec.args[0] == handle && rec.args[1] == 17u) saw_type17 = true;
+        } else if (rec.hash == kSetControl && rec.args.size() == 2) {
+            if (rec.args[0] == handle && rec.args[1] == 0x7C0162C0ull) saw_control = true;
+        } else if (rec.hash == kSetMode && rec.args.size() == 2) {
+            if (rec.args[0] == handle && rec.args[1] == 0u) saw_mode = true;
+        } else if (rec.hash == kEnd && rec.args.size() == 1) {
+            if (rec.args[0] == handle) saw_end = true;
+        }
+    }
+    CHECK(saw_begin && saw_type7 && saw_type17 && saw_control && saw_mode && saw_end);
+    CHECK(game.lock_calls == 1 && game.unlock_calls == 1);
+    CHECK(game.prompt_lookup_calls == 1 && game.prompt_set_text_calls == 1);
+    CHECK(game.last_prompt_text == "Handsfree");
+
+    // Next wanted tick polls validity; no duplicate registration; label is set once.
+    const size_t calls_before = fake.native_calls.size();
+    game_prompt_tick(true);
+    CHECK(game_prompt_visible());
+    CHECK(game_prompt_handle_for_tests() == handle);
+    CHECK(fake.native_calls.size() == calls_before + 1);
+    CHECK(fake.native_calls.back().hash == kValid);
+    CHECK(fake.native_calls.back().args.size() == 1);
+    CHECK(fake.native_calls.back().args[0] == handle);
+    CHECK(game.prompt_lookup_calls == 1 && game.prompt_set_text_calls == 1);
+
+    // Title dropped the prompt (validity 0): recreate with a new handle and label.
+    fake.prompt_valid = false;
+    game_prompt_tick(true);
+    CHECK(game_prompt_visible());
+    const uint32_t recreated = game_prompt_handle_for_tests();
+    CHECK(recreated != 0 && recreated != handle);
+    CHECK(game.prompt_lookup_calls == 2 && game.prompt_set_text_calls == 2);
+    fake.prompt_valid = true;
+
+    // wanted=false deletes exactly that handle.
+    game_prompt_tick(false);
+    CHECK(!game_prompt_visible());
+    CHECK(game_prompt_handle_for_tests() == 0);
+    CHECK(!fake.native_calls.empty());
+    CHECK(fake.native_calls.back().hash == kDelete);
+    CHECK(fake.native_calls.back().args.size() == 1);
+    CHECK(fake.native_calls.back().args[0] == recreated);
+
+    // Shutdown also removes a live prompt.
+    game_prompt_tick(true);
+    CHECK(game_prompt_visible());
+    const uint32_t last = game_prompt_handle_for_tests();
+    game_prompt_shutdown();
+    CHECK(!game_prompt_visible());
+    CHECK(!fake.native_calls.empty());
+    CHECK(fake.native_calls.back().hash == kDelete);
+    CHECK(fake.native_calls.back().args[0] == last);
+    game_prompt_reset_for_tests();
+    g_fake_host = nullptr;
+    game.destroy();
+}
+
 void test_real_feed_suppresses_call_ended_row() {
     using namespace game_notify;
     reset_global();
@@ -3620,7 +3737,17 @@ void test_real_feed_suppresses_call_ended_row() {
     CHECK(msg != 0);
     const uint32_t ended_hash = 0x76540001u;
     fake.wr<uint32_t>(msg + 8u, 0x76543210u);
+    // Title call banner detection for the native prompt timing: header in PengVIn's call-label
+    // range 0x5065xxxx and uid outside Vicord's range.
+    fake.wr<uint32_t>(msg + 0x14u, 0x50650005u);
+    game_notify_watch_title_call_banner(true);
+    game_notify_tick(false);
+    CHECK(game_notify_title_call_banner_present());
     fake.wr<uint32_t>(msg + 0x14u, ended_hash);
+    game_notify_tick(false);
+    CHECK(!game_notify_title_call_banner_present());
+    game_notify_watch_title_call_banner(false);
+    CHECK(!game_notify_title_call_banner_present());
 
     game_notify_set_call_ended_suppression(true);
     CHECK(game_notify_call_ended_suppression_active());
@@ -3730,6 +3857,7 @@ int main() {
     test_avatar_picture_fallbacks_and_lru();
     test_avatar_publish_grace_and_diagnostics();
     test_picture_override_hooks();
+    test_game_prompt_module();
     test_real_feed_suppresses_call_ended_row();
     test_avatar_circular_mask();
 

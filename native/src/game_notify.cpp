@@ -121,6 +121,12 @@ constexpr std::size_t kMaxCallEndedHashes = 8u;
 std::atomic<bool> g_call_ended_suppress{false};
 std::atomic<uint64_t> g_call_ended_capture_until_ms{0};
 std::array<std::atomic<uint32_t>, kMaxCallEndedHashes> g_call_ended_hashes{};
+
+// AC26 prompt timing: watch for the title's call banner row in the HUD feed.
+constexpr uint32_t kPengvinLabelFirst = 0x50650000u;
+constexpr uint32_t kPengvinLabelLast = 0x5065FFFFu;
+std::atomic<bool> g_watch_title_banner{false};
+std::atomic<bool> g_title_banner_present{false};
 std::atomic<uint32_t> g_tick_needed{0};
 std::atomic<bool> g_detour_warned{false};
 std::atomic<bool> g_verify_warned{false};
@@ -1556,6 +1562,19 @@ public:
         }
     }
 
+    bool title_call_banner_present() override {
+        if (!verified_ || faulted_) return false;
+        for (uint32_t i = 0; i < rows_.count; ++i) {
+            const uint64_t row = message(i);
+            uint32_t uid = 0u, header = 0u;
+            if (!row || !r(row + 8u, uid) || !r(row + 0x14u, header)) continue;
+            // Never treat Vicord's own call notifications as the title's call banner.
+            if (uid >= kUidFirst && uid < kUidFirst + 0x100u) continue;
+            if (header >= kPengvinLabelFirst && header <= kPengvinLabelLast) return true;
+        }
+        return false;
+    }
+
     bool provider_bound_any_thread() override {
         if (!verified_ || faulted_) return true;
         uint64_t object = 0;
@@ -2273,6 +2292,11 @@ public:
                 backend_->suppress_call_ended_rows(hashes, count);
             }
         }
+        if (g_watch_title_banner.load(std::memory_order_acquire)) {
+            const bool present =
+                backend_->refresh() && backend_->title_call_banner_present();
+            g_title_banner_present.store(present, std::memory_order_release);
+        }
     }
 
     void shutdown() {
@@ -2760,6 +2784,10 @@ void Engine::tick() {
             backend_->suppress_call_ended_rows(hashes, count);
         }
     }
+    if (g_watch_title_banner.load(std::memory_order_acquire)) {
+        const bool present = backend_->refresh() && backend_->title_call_banner_present();
+        g_title_banner_present.store(present, std::memory_order_release);
+    }
 }
 
 void Engine::shutdown() {
@@ -2890,6 +2918,8 @@ bool game_notify_init(const pengvin_host_api_t* host) {
     g_call_ended_suppress.store(false, std::memory_order_release);
     g_call_ended_capture_until_ms.store(0u, std::memory_order_release);
     for (auto& slot : g_call_ended_hashes) slot.store(0u, std::memory_order_release);
+    g_watch_title_banner.store(false, std::memory_order_release);
+    g_title_banner_present.store(false, std::memory_order_release);
     g_host.store(nullptr, std::memory_order_release);
     g_backend.reset();
     g_pictures.reset();
@@ -2979,6 +3009,18 @@ bool game_notify_call_ended_suppression_active() {
     return game_notify::call_ended_suppression_active();
 }
 
+void game_notify_watch_title_call_banner(bool watch) {
+    using namespace game_notify;
+    if (g_watch_title_banner.exchange(watch, std::memory_order_acq_rel) != watch) {
+        if (!watch) g_title_banner_present.store(false, std::memory_order_release);
+        g_tick_needed.store(1u, std::memory_order_release);
+    }
+}
+
+bool game_notify_title_call_banner_present() {
+    return game_notify::g_title_banner_present.load(std::memory_order_acquire);
+}
+
 bool game_notify_take_message(std::string& channel_out) {
     if (!game_notify::g_runtime.take_message(channel_out)) return false;
     game_notify::g_tick_needed.store(1u, std::memory_order_release);
@@ -3031,7 +3073,10 @@ void game_notify_tick(bool phone_up) {
         const bool message_visible = g_runtime.has_visible_message();
         update_contextual_prompt(host, phone_up, message_visible);
         const uint32_t need =
-            (g_runtime.has_work() || call_ended_suppression_active()) ? 1u : 0u;
+            (g_runtime.has_work() || call_ended_suppression_active() ||
+             g_watch_title_banner.load(std::memory_order_acquire))
+                ? 1u
+                : 0u;
         g_tick_needed.store(need, std::memory_order_release);
         // Close the race with a concurrent push that set the flag while we were storing 0:
         // any push whose flag store could be overwritten here already enqueued its item.
@@ -3047,6 +3092,8 @@ void game_notify_shutdown() {
     using namespace game_notify;
     g_call_ended_suppress.store(false, std::memory_order_release);
     g_call_ended_capture_until_ms.store(0u, std::memory_order_release);
+    g_watch_title_banner.store(false, std::memory_order_release);
+    g_title_banner_present.store(false, std::memory_order_release);
     const pengvin_host_api_t* const host = g_host.load(std::memory_order_acquire);
     // Delete the contextual prompt first, then remove feed rows, then disable the detour.
     try {

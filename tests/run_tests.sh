@@ -47,7 +47,7 @@ test_game_notify() {
     return 0
   fi
   g++ "${CXXFLAGS[@]}" -I native/include -I native/src \
-    native/tests/game_notify_tests.cpp native/src/game_notify.cpp \
+    native/tests/game_notify_tests.cpp native/src/game_notify.cpp native/src/game_prompt.cpp \
     -o "$WORK/game_notify_tests" || return 1
   "$WORK/game_notify_tests"
 }

@@ -20,6 +20,7 @@
 #include "bridge.hpp"
 #include "clock_sync.hpp"
 #include "game_notify.hpp"
+#include "game_prompt.hpp"
 #include "json.hpp"
 #include "prompt_guard.hpp"
 #include "render.hpp"
@@ -28,7 +29,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <deque>
@@ -132,6 +132,10 @@ struct Mod {
     bool app_open = false;
     bool prompt_guard_diag_logged = false;  // script thread only
     vicord::PromptGuard prompt_guard;       // script thread only
+    // AC26 native prompt timing (script thread only): whether the title call banner/toast has
+    // actually appeared for the current call, and when the call first became answered+available.
+    bool title_banner_seen = false;
+    int64_t title_call_since_ms = 0;
 
     vicord::Bridge bridge;
     vicord::AudioOut audio;
@@ -186,7 +190,6 @@ struct Mod {
     std::mutex pending_mu;
     std::string pending_open_channel;
     std::atomic<bool> phone_up{true};
-    std::atomic<bool> handsfree_prompt_visible{false};  // script tick updates; overlay reads
     std::atomic<uint32_t> pad_prev{0};
     std::atomic<uint32_t> pad_y_prev{0};
 
@@ -530,7 +533,6 @@ bool activate_handsfree(Mod& m) {
         // restart the title call UI for the same call.
         if (!key.empty()) m.game_call_handsfree_key = key;
     }
-    m.handsfree_prompt_visible.store(false, std::memory_order_release);
     // The title call UI ends (freeing the phone) while the Discord call keeps running; suppress
     // the title's misleading ended-call "Call ended" banner until the helper call ends/changes.
     game_notify_set_call_ended_suppression(true);
@@ -1355,81 +1357,6 @@ void cb_config_button(uintptr_t user, uint32_t id) {
     }
 }
 
-// AC26: native-looking handsfree prompt above the game's bottom-right call banner. Drawn on
-// PengVIn's overlay worker; only reads the lock-free visibility flag.
-void cb_overlay(uintptr_t user, const pengvin_overlay_t* s) {
-    Mod* m = reinterpret_cast<Mod*>(user);
-    if (!m || !s) return;
-    if (!m->handsfree_prompt_visible.load(std::memory_order_acquire)) return;
-    if (m->stopping.load(std::memory_order_acquire)) return;
-    try {
-        if (s->size < offsetof(pengvin_overlay_t, measure) + sizeof(s->measure)) return;
-        if (!s->rect || !s->outline || !s->text || !s->measure) return;
-        const float W = s->width, H = s->height;
-        if (!std::isfinite(W) || !std::isfinite(H) || W < 64.0f || H < 64.0f) return;
-        auto view = [](const char* t) {
-            return pengvin_utf8_t{reinterpret_cast<const uint8_t*>(t), std::strlen(t)};
-        };
-        auto measure = [&](const char* text, float scale, float& w, float& h) {
-            w = 0.0f;
-            h = 0.0f;
-            s->measure(s->ctx, view(text), scale, &w, &h);
-        };
-
-        const float u = H / 1080.0f;
-        const float label_scale = 1.9f;
-        const float key_scale = 1.55f;
-        float label_w = 0.0f, label_h = 0.0f, y_w = 0.0f, y_h = 0.0f, tab_w = 0.0f, tab_h = 0.0f;
-        measure("Handsfree", label_scale, label_w, label_h);
-        measure("Y", key_scale, y_w, y_h);
-        measure("Tab", key_scale, tab_w, tab_h);
-        if (!(label_w > 0.0f && label_h > 0.0f && y_w > 0.0f && y_h > 0.0f && tab_w > 0.0f &&
-              tab_h > 0.0f))
-            return;
-
-        const float key_h = std::max(32.0f * u, std::max(y_h, tab_h) + 12.0f * u);
-        const float key_y_w = std::max(key_h, y_w + 14.0f * u);
-        const float key_tab_w = std::max(key_h * 1.15f, tab_w + 14.0f * u);
-        const float gap_keys = 5.0f * u;
-        const float gap_label = 10.0f * u;
-        const float pad_x = 14.0f * u;
-        const float pad_y = 7.0f * u;
-        const float row_h = std::max(key_h, label_h);
-        const float pill_h = row_h + pad_y * 2.0f;
-        const float pill_w =
-            pad_x * 2.0f + key_y_w + gap_keys + key_tab_w + gap_label + label_w;
-        // Same bottom-right anchor as the game's call banner (measured from a 1080p screenshot):
-        // right margin ~44 px, banner top ~152 px above the bottom edge; sit 10 px above it.
-        float x = W - 44.0f * u - pill_w;
-        float y = H - 152.0f * u - 10.0f * u - pill_h;
-        if (x < 8.0f) x = 8.0f;
-        if (y < 8.0f) y = 8.0f;
-        const float cy = y + pill_h * 0.5f;
-        const float radius = std::min(10.0f * u, pill_h * 0.5f);
-
-        s->rect(s->ctx, x, y, pill_w, pill_h, 0.02f, 0.02f, 0.025f, 0.72f, radius);
-        s->outline(s->ctx, x, y, pill_w, pill_h, 1.0f, 1.0f, 1.0f, 0.14f, radius,
-                   std::max(1.0f, 1.1f * u));
-        auto keycap = [&](float kx, float w, const char* text, float th, float scale) {
-            const float ky = cy - key_h * 0.5f;
-            s->rect(s->ctx, kx, ky, w, key_h, 0.0f, 0.0f, 0.0f, 0.42f, 5.0f * u);
-            s->outline(s->ctx, kx, ky, w, key_h, 0.93f, 0.93f, 0.93f, 0.88f, 5.0f * u,
-                       std::max(1.0f, 1.5f * u));
-            s->text(s->ctx, kx + w * 0.5f, cy - th * 0.5f, view(text), scale, 0.97f, 0.97f,
-                    0.97f, 0.98f, 1);
-        };
-        float kx = x + pad_x;
-        keycap(kx, key_y_w, "Y", y_h, key_scale);
-        kx += key_y_w + gap_keys;
-        keycap(kx, key_tab_w, "Tab", tab_h, key_scale);
-        kx += key_tab_w + gap_label;
-        s->text(s->ctx, kx, cy - label_h * 0.5f, view("Handsfree"), label_scale, 0.97f, 0.97f,
-                0.97f, 0.98f, 0);
-    } catch (...) {
-        // Never let an overlay draw problem affect the game.
-    }
-}
-
 void cb_tick(uintptr_t user, uint32_t /*frame*/, double /*dt*/, bool /*player_ready*/) {
     Mod* m = reinterpret_cast<Mod*>(user);
     if (!m || !m->host) return;
@@ -1448,15 +1375,39 @@ void cb_tick(uintptr_t user, uint32_t /*frame*/, double /*dt*/, bool /*player_re
                 m->phone_up.store(up, std::memory_order_release);
             }
         }
-        // AC26: show the Y/Tab Handsfree prompt only while a title call can go handsfree and the
-        // phone is away (same context as the game's own bottom-right call banner + Esc prompt).
-        bool prompt = false;
-        if (!m->stopping.load(std::memory_order_acquire) && !up) {
+        // AC26: the handsfree hint is a second native game prompt button in the title's own
+        // prompt manager (same UI as B/Esc Cut call). It is shown only while the title call can
+        // go handsfree and the title's call toast/banner row is actually on screen (phone away
+        // + banner row detected; short fallback only if detection is unavailable), so it never
+        // appears and vanishes before the actual call toast.
+        bool can_hf = false;
+        if (!m->stopping.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lk(m->call_mu);
-            prompt = m->game_call_id != 0 && (m->game_call_answered || !m->game_call_incoming);
+            can_hf = m->game_call_id != 0 && (m->game_call_answered || !m->game_call_incoming);
         }
-        m->handsfree_prompt_visible.store(prompt, std::memory_order_release);
+        if (!can_hf) {
+            m->title_banner_seen = false;
+            m->title_call_since_ms = 0;
+            game_notify_watch_title_call_banner(false);
+        } else if (!m->title_banner_seen) {
+            if (m->title_call_since_ms == 0) m->title_call_since_ms = now_ms();
+            game_notify_watch_title_call_banner(true);
+        }
         game_notify_tick(up);
+        bool prompt_wanted = false;
+        if (can_hf && !m->stopping.load(std::memory_order_acquire)) {
+            if (!m->title_banner_seen) {
+                const bool present = game_notify_title_call_banner_present();
+                const bool fallback = m->title_call_since_ms != 0 &&
+                                      now_ms() - m->title_call_since_ms >= 1200;
+                if (present || fallback) m->title_banner_seen = true;
+            }
+            if (m->title_banner_seen) {
+                game_notify_watch_title_call_banner(false);
+                prompt_wanted = !up;
+            }
+        }
+        game_prompt_tick(prompt_wanted);
     } catch (...) {
         safe_log(m, PENGVIN_LOG_ERROR, "tick failed");
     }
@@ -1665,7 +1616,11 @@ void cb_shutdown(uintptr_t user) {
     if (!m) return;
     try {
         m->stopping.store(true, std::memory_order_release);
-        m->handsfree_prompt_visible.store(false, std::memory_order_release);
+        try {
+            game_prompt_shutdown();
+        } catch (...) {
+            safe_log(m, PENGVIN_LOG_WARN, "native Handsfree prompt shutdown failed");
+        }
         if (m->worker.joinable()) m->worker.join();
         // End any active title game call (the other side also sees the Discord call end via the
         // helper pipe closing).
@@ -1780,6 +1735,12 @@ extern "C" PENGVIN_MOD_EXPORT bool pengvin_mod_entry(const pengvin_host_api_t* h
         } catch (...) {
             log_warn(m, "native game notifications: setup failed; using overlay toast fallback");
         }
+        // Native game prompt manager button (Handsfree) instead of any custom overlay/toast.
+        try {
+            (void)game_prompt_init(host);
+        } catch (...) {
+            log_warn(m, "native Handsfree prompt: setup failed");
+        }
 
         m->bridge.init(host, m->mod_dir, m->helper_data_dir);
         vicord::BridgeCallbacks cbs;
@@ -1838,7 +1799,6 @@ extern "C" PENGVIN_MOD_EXPORT bool pengvin_mod_entry(const pengvin_host_api_t* h
 
         callbacks->user = reinterpret_cast<uintptr_t>(m);
         callbacks->tick = &cb_tick;
-        callbacks->overlay = &cb_overlay;
         callbacks->on_key = &cb_on_key;
         callbacks->on_gamepad = &cb_gamepad;
         callbacks->shutdown = &cb_shutdown;

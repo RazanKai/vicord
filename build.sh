@@ -9,7 +9,7 @@ g++ -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -fPIC -shared -fvisibilit
   -I native/include -I native/src \
   native/src/mod.cpp native/src/bridge.cpp native/src/audio_out.cpp native/src/ui.cpp \
   native/src/render.cpp native/src/icons.cpp native/src/json.cpp native/src/prompt_guard.cpp \
-  native/src/game_notify.cpp \
+  native/src/game_notify.cpp native/src/game_prompt.cpp \
   -o libvicord.so -pthread
 chmod +x libvicord.so
 

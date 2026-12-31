@@ -133,6 +133,23 @@ struct FakeHost {
             uint32_t key = kFakePromptKeys[i];
             memory_put(e + kFakePromptKeyOffset, &key, sizeof(key));
         }
+        // Title symbols used by game_prompt.cpp (prompt lookup/plain setter + HUD lock/unlock).
+        auto put_pattern = [&](uintptr_t addr, std::initializer_list<uint8_t> bytes) {
+            for (size_t i = 0; i < bytes.size(); ++i) {
+                const uint8_t b = *(bytes.begin() + i);
+                memory[addr + i] = b;
+            }
+        };
+        put_pattern(kFakeTitleBase + 0x29E8D30u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8});
+        put_pattern(kFakeTitleBase + 0x508D30u,
+                    {0x48, 0x85, 0xC9, 0x74, 0x12, 0x4D, 0x85, 0xC0, 0x75, 0x05, 0xE9});
+        put_pattern(kFakeTitleBase + 0x4B40u,
+                    {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC,
+                     0x28, 0x8B, 0x69, 0x1C});
+        put_pattern(kFakeTitleBase + 0x4D9DAB0u,
+                    {0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A, 0x49, 0xB8, 0x00,
+                     0x00, 0x00, 0x00, 0xFF, 0xFF});
+        for (int i = 0; i < 16; ++i) memory[kFakeTitleBase + 0xAAD44E0u + i] = 0;
     }
 
     uint32_t prompt_count_locked() const {
@@ -231,6 +248,22 @@ struct FakeHost {
     int natives_invoke_calls = 0;
     int natives_script_thread_calls = 0;
     std::vector<uint64_t> native_hashes;
+    struct NativeCall {
+        uint64_t hash = 0;
+        std::vector<uint64_t> args;
+    };
+    std::vector<NativeCall> native_calls;
+    uint32_t next_prompt_handle = 0x7700;
+    uint32_t active_prompt_handle = 0;
+    int prompt_begin_calls = 0;
+    int prompt_delete_calls = 0;
+    int prompt_valid_calls = 0;
+    int prompt_lookup_calls = 0;
+    int prompt_set_text_calls = 0;
+    int prompt_lock_calls = 0;
+    int prompt_unlock_calls = 0;
+    uint32_t last_prompt_control_action = 0;
+    std::vector<std::string> prompt_texts;
 
     // Notification chime / clips.
     struct AudioPlay {
@@ -273,18 +306,7 @@ struct FakeHost {
     int focus_calls = 0;
     std::deque<uint32_t> typed;
 
-    // HUD overlay capture (AC26 handsfree prompt).
-    struct OverlayRect {
-        float x = 0, y = 0, w = 0, h = 0;
-    };
-    struct OverlayRec {
-        int rect_calls = 0;
-        int outline_calls = 0;
-        int text_calls = 0;
-        std::vector<OverlayRect> rects;
-        std::vector<std::string> texts;
-    };
-    OverlayRec overlay_rec;
+
 
     pid_t helper_pid_value() {
         std::lock_guard<std::mutex> lk(mu);
@@ -911,16 +933,46 @@ static bool f_calls_end(uintptr_t ctx, uint32_t id) {
 // Host stubs for the native notification feed (game_notify.cpp): with no real game image in
 // this fake host the first tick rejects the title layout and the mod falls back to host->toast.
 // The detailed fake-game feed/picture/prompt tests live in game_notify_tests.cpp.
-static bool f_memory_call_win64(uintptr_t /*func*/, const uint64_t* /*args*/,
+static bool f_memory_call_win64(uintptr_t func, const uint64_t* args,
                                 size_t /*arg_count*/, uint64_t* out_rax,
                                 uint32_t* out_signal) {
-    if (g_fake_memory) {
-        std::lock_guard<std::mutex> lk(g_fake_memory->mu);
-        g_fake_memory->memory_call_win64_calls++;
-    }
+    FakeHost* f = g_fake_memory;
+    if (!f) return false;
     if (out_rax) *out_rax = 0;
     if (out_signal) *out_signal = 0;
-    return false;
+    if (func < kFakeTitleBase || func - kFakeTitleBase > 0xB000000u) {
+        std::lock_guard<std::mutex> lk(f->mu);
+        f->memory_call_win64_calls++;
+        return false;
+    }
+    const uint32_t rva = static_cast<uint32_t>(func - kFakeTitleBase);
+    std::lock_guard<std::mutex> lk(f->mu);
+    f->memory_call_win64_calls++;
+    switch (rva) {
+        case 0x4B40u:
+            f->prompt_lock_calls++;
+            return true;
+        case 0x4D9DAB0u:
+            f->prompt_unlock_calls++;
+            return true;
+        case 0x29E8D30u:
+            f->prompt_lookup_calls++;
+            if (out_rax) *out_rax = 0x760000u + (args ? (args[0] & 0xFFFFu) : 0u);
+            return true;
+        case 0x508D30u: {
+            f->prompt_set_text_calls++;
+            if (args && args[2] != 0) {
+                try {
+                    f->prompt_texts.emplace_back(
+                        reinterpret_cast<const char*>(static_cast<uintptr_t>(args[2])));
+                } catch (...) {
+                }
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
 }
 
 static uint32_t f_detours_install(uintptr_t /*ctx*/, const pengvin_detour_desc_t* /*desc*/,
@@ -941,17 +993,50 @@ static uint32_t f_detours_set_enabled(uintptr_t /*ctx*/, uint64_t /*handle*/, bo
     return PENGVIN_HOOK_NOT_FOUND;
 }
 
-static bool f_natives_invoke(uint64_t hash, const uint64_t* /*args*/, size_t /*arg_count*/,
+static bool f_natives_invoke(uint64_t hash, const uint64_t* args, size_t arg_count,
                              uint64_t* results, size_t result_cap) {
     FakeHost* f = g_fake_memory;
     if (!f) return false;
+    constexpr uint64_t kPromptRegisterBegin = 0xA5AE6BE6FB06821Bull;
+    constexpr uint64_t kPromptSetControlAction = 0x6B5F7DA74ACAD48Bull;
+    constexpr uint64_t kPromptDelete = 0xB2EC30A6FF121772ull;
+    constexpr uint64_t kPromptIsValid = 0x22EA7656CB8B9604ull;
     std::lock_guard<std::mutex> lk(f->mu);
     f->natives_invoke_calls++;
     f->native_hashes.push_back(hash);
+    FakeHost::NativeCall rec;
+    rec.hash = hash;
+    if (args && arg_count != 0) rec.args.assign(args, args + arg_count);
+    f->native_calls.push_back(rec);
     if (results) {
         for (size_t i = 0; i < result_cap; ++i) results[i] = 0;
-        // Prompt register-begin returns a nonzero handle; other calls report success.
-        if (result_cap > 0) results[0] = 0x77AA;
+    }
+    if (hash == kPromptRegisterBegin) {
+        f->prompt_begin_calls++;
+        const uint32_t handle = f->next_prompt_handle++;
+        f->active_prompt_handle = handle;
+        if (results && result_cap > 0) results[0] = handle;
+        return true;
+    }
+    if (hash == kPromptSetControlAction && args && arg_count >= 2) {
+        f->last_prompt_control_action = static_cast<uint32_t>(args[1] & 0xFFFFFFFFull);
+    } else if (hash == kPromptDelete) {
+        f->prompt_delete_calls++;
+        if (args && arg_count >= 1 &&
+            static_cast<uint32_t>(args[0] & 0xFFFFFFFFull) == f->active_prompt_handle) {
+            f->active_prompt_handle = 0;
+        }
+    } else if (hash == kPromptIsValid) {
+        f->prompt_valid_calls++;
+        if (results && result_cap > 0) {
+            const bool valid = args && arg_count >= 1 &&
+                               static_cast<uint32_t>(args[0] & 0xFFFFFFFFull) ==
+                                   f->active_prompt_handle;
+            results[0] = valid ? 1u : 0u;
+        }
+    }
+    if (results && result_cap > 0) {
+        if (hash != kPromptRegisterBegin && hash != kPromptIsValid) results[0] = 0x77AA;
     }
     return true;
 }
@@ -962,62 +1047,6 @@ static bool f_natives_on_script_thread(void) {
     std::lock_guard<std::mutex> lk(f->mu);
     f->natives_script_thread_calls++;
     return true;
-}
-
-// Minimal pengvin_overlay_t surface for the AC26 handsfree prompt checks.
-static FakeHost* overlay_fake(uintptr_t ctx) {
-    return reinterpret_cast<FakeHost*>(ctx);
-}
-
-static void f_overlay_rect(uintptr_t ctx, float x, float y, float w, float h, float, float,
-                           float, float, float) {
-    FakeHost* f = overlay_fake(ctx);
-    if (!f) return;
-    std::lock_guard<std::mutex> lk(f->mu);
-    f->overlay_rec.rect_calls++;
-    FakeHost::OverlayRect r;
-    r.x = x;
-    r.y = y;
-    r.w = w;
-    r.h = h;
-    f->overlay_rec.rects.push_back(r);
-}
-
-static void f_overlay_outline(uintptr_t ctx, float, float, float, float, float, float, float,
-                              float, float, float) {
-    FakeHost* f = overlay_fake(ctx);
-    if (!f) return;
-    std::lock_guard<std::mutex> lk(f->mu);
-    f->overlay_rec.outline_calls++;
-}
-
-static void f_overlay_text(uintptr_t ctx, float, float, pengvin_utf8_t text, float, float,
-                           float, float, float, int32_t) {
-    FakeHost* f = overlay_fake(ctx);
-    if (!f) return;
-    std::lock_guard<std::mutex> lk(f->mu);
-    f->overlay_rec.text_calls++;
-    f->overlay_rec.texts.push_back(utf8(text));
-}
-
-static void f_overlay_measure(uintptr_t /*ctx*/, pengvin_utf8_t text, float scale, float* out_w,
-                              float* out_h) {
-    const size_t n = utf8(text).size();
-    if (out_w) *out_w = std::max(1.0f, static_cast<float>(n) * 9.5f * scale);
-    if (out_h) *out_h = std::max(1.0f, 11.5f * scale);
-}
-
-static pengvin_overlay_t make_overlay(FakeHost& fake) {
-    pengvin_overlay_t s{};
-    s.size = sizeof(s);
-    s.ctx = reinterpret_cast<uintptr_t>(&fake);
-    s.width = 1920.0f;
-    s.height = 1080.0f;
-    s.rect = &f_overlay_rect;
-    s.outline = &f_overlay_outline;
-    s.text = &f_overlay_text;
-    s.measure = &f_overlay_measure;
-    return s;
 }
 
 static uint32_t f_line_state(uintptr_t ctx) {
@@ -1197,10 +1226,6 @@ struct ModHandle {
 
     void tick(uint32_t frame = 0) {
         if (cb.tick) cb.tick(cb.user, frame, 0.016, true);
-    }
-
-    void draw_overlay(const pengvin_overlay_t* surface) {
-        if (cb.overlay) cb.overlay(cb.user, surface);
     }
 
     // Drives the mod's on_gamepad callback (title input thread). Returns the consumed button mask.
@@ -1386,7 +1411,7 @@ int main(int argc, char** argv) {
     CHECK(entry(&host, &cb));
     CHECK(cb.tick != nullptr && cb.on_key != nullptr && cb.shutdown != nullptr);
     CHECK(cb.on_gamepad != nullptr);
-    CHECK(cb.overlay != nullptr);
+    CHECK(cb.overlay == nullptr);  // no custom HUD overlay: handsfree uses the game's prompt manager
     {
         std::lock_guard<std::mutex> lk(fake.mu);
         CHECK(fake.phone_added);
@@ -1643,7 +1668,6 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(fake.mu);
             CHECK(fake.phone_state_calls >= 1);
             CHECK(fake.phone_open_calls == 0);
-            CHECK(fake.natives_invoke_calls == 0);  // game_notify never became available
             fake.phone_flags = PENGVIN_PHONE_STATE_HOME | PENGVIN_PHONE_STATE_FREE;
             fake.phone_open_app = fake.app_id;
         }

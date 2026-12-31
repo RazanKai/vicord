@@ -171,15 +171,17 @@ a controller, or the real keyboard:
   controller / phone SECOND key)** declines immediately. Either side stays synced with Discord.
   If the game calls interface is unavailable, Vicord falls back to an incoming-call notification.
   **Handsfree:** if you answered on the game's own call screen, the character normally holds the
-  phone to their ear. While the phone is put away, a compact prompt above the game's bottom-right
-  call banner shows the **Y** and **Tab** keycaps and **Handsfree** (like the game's Esc/B cut-call
-  prompt). Press **Y** on the controller (or **Tab** on the keyboard) while that game call is
-  active to lower the phone and keep the Discord call running in the background exactly like an
-  outgoing call (audio, mute and hang-up keep working; the Discord call is not ended). The
-  misleading game "Call ended" banner is suppressed while the Discord call continues (if the
-  game's own banner text is shown it reads "Handsfree - call continues"); real hang-ups still
-  show the normal game ended-call UI. Vicord's phone screen is usually closed by the game during
-  that call screen, so no in-app button is needed.
+  phone to their ear. Vicord adds no custom prompt or toast design: it reuses the game's own
+  prompt manager to show a second native game prompt button next to the game's B/Esc **Cut call**
+  button on the call toast — controller **Y** / keyboard **Tab** with the label **Handsfree**.
+  It only appears once the title call toast itself is on screen (answered call, phone put away)
+  and disappears with it. Press **Y** on the controller (or **Tab** on the keyboard) while that
+  game call is active to lower the phone and keep the Discord call running in the background
+  exactly like an outgoing call (audio, mute and hang-up keep working; the Discord call is not
+  ended). The misleading game "Call ended" banner is suppressed while the Discord call continues
+  (if the game's own banner text is shown it reads "Handsfree - call continues"); real hang-ups
+  still show the normal game ended-call UI. Vicord's phone screen is usually closed by the game
+  during that call screen, so no in-app button is needed.
 - **Sign-in screen**: UP/DOWN picks Open sign-in page / token field / Sign in with token / Cancel;
   typing enters a token when the token field is focused; ACCEPT opens the on-screen keyboard;
   Enter submits a non-empty token.
@@ -201,23 +203,24 @@ a controller, or the real keyboard:
 - **Incoming 1-to-1 and group calls** start the title's own incoming call (its ringtone, caller
   picture/name and native answer/decline/hang-up). Answering or declining on the game's call
   screen sends the matching action to Discord, and ending the call in Vicord or on the other side
-  ends the game call too. While the call can go handsfree and the phone is away, a small native
-  prompt above the game's bottom-right call banner shows **Y** / **Tab** + **Handsfree**; pressing
-  **Y** (controller) / **Tab** (keyboard) ends only the game's call screen (lowering the held
-  phone) while the Discord call keeps going in the background, and suppresses the misleading
-  game "Call ended" banner while the call continues.
+  ends the game call too. While the call toast is on screen and the phone is away, the game's own
+  prompt manager shows a native **Y** / **Tab** + **Handsfree** prompt button alongside its B/Esc
+  Cut call prompt; pressing **Y** (controller) / **Tab** (keyboard) ends only the game's call
+  screen (lowering the held phone) while the Discord call keeps going in the background, and
+  suppresses the misleading game "Call ended" banner while the call continues.
 - **Outgoing calls and server voice channels** are started and controlled inside Vicord (Call
   button in the chat, channel list for server voice, call bar for Mute and red Hang up). Starting a
   DM/group call rings the other side's Discord as soon as the voice connection is set up; the call
   bar shows `Ringing…` until someone answers, then the connected timer. They use the game's own
   call UI in dialling mode, so the actual in-game call toast/call screen with the running timer
   appears for the call (with the contact/group/channel name and picture); the Discord call audio
-  still plays through the game audio as usual. A **Y** / **Tab** + **Handsfree** prompt appears
-  above the game's call banner while the phone is away; pressing **Y** / **Tab** works at any
-  point of an outgoing/voice-channel call — including during the calling animation — and ends
-  only the game call screen while the Discord call keeps running in the background (without the
-  misleading game "Call ended" banner). If the game calls interface is unavailable, Vicord falls
-  back to a call-style notification toast (`Calling <name>…` / `Voice connected · #channel`).
+  still plays through the game audio as usual. A native **Y** / **Tab** + **Handsfree** prompt
+  button is added to the game's own prompt stack alongside the B/Esc Cut call prompt when the
+  call toast is actually showing; pressing **Y** / **Tab** works at any point of an
+  outgoing/voice-channel call — including during the calling animation — and ends only the game
+  call screen while the Discord call keeps running in the background (without the misleading
+  game "Call ended" banner). If the game calls interface is unavailable, Vicord falls back to a
+  call-style notification toast (`Calling <name>…` / `Voice connected · #channel`).
 - A call keeps running while you close Vicord, open another phone app or put the phone away;
   reopening Vicord shows the call bar with the running timer. The phone is never closed or lowered
   automatically on a call, the phone's put-away key is never injected and the game's phone-line

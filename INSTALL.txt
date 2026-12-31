@@ -1,18 +1,19 @@
-Vicord 0.3.4 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
+Vicord 0.3.5 — Discord in the GTA VI in-game phone (text, photos/GIFs, emoji and background voice calls)
 ====================================================================================
 
-WHAT'S NEW IN 0.3.4
-- Handsfree prompt: while a game call can switch to handsfree and the phone is put away, a small
-  Y / Tab + "Handsfree" prompt is shown right above the game's bottom-right call banner, like
-  the game's Esc/B cut-call prompt.
-- No misleading "Call ended" notification: pressing Y/Tab to go handsfree still lowers the phone
-  and keeps the Discord call running, but the game's ended-call banner no longer says "Call
-  ended" while the Discord call continues (at most it briefly reads "Handsfree - call
-  continues", and is normally removed).
+WHAT'S NEW IN 0.3.5
+- Native handsfree prompt button: removed the custom overlay prompt. Vicord now reuses the
+  game's own prompt manager to add a second native prompt button (controller Y / keyboard Tab +
+  "Handsfree") alongside the game's B/Esc Cut call button, using the game's own prompt style
+  and label setter. It appears only once the actual title call toast is on screen and vanishes
+  with it (never before the toast).
+- Keeps the 0.3.4 fix: pressing Y/Tab lowers the phone and keeps the Discord call running, and
+  the game's ended-call banner no longer says "Call ended" while the call continues (at most it
+  briefly reads "Handsfree - call continues", and is normally removed).
 
 WHAT IS IN THIS FOLDER
 - package/              the Vicord PengVIn mod: copy this folder into PengVIn's mods folder as "vicord"
-- Vicord-0.3.4.zip      the same package zipped
+- Vicord-0.3.5.zip      the same package zipped
 - INSTALL.txt           this file
 
 WHAT YOU NEED
@@ -66,22 +67,24 @@ USING VICORD IN GAME
   game's calls interface is unavailable, Vicord falls back to an incoming-call phone notification
   ("Alex is calling you" / "Alex started a group call · Alex, Sam, Jo").
 - If you answered a call on the game's own call screen and the character holds the phone to their
-  ear, a small prompt above the game's bottom-right call banner shows the Y and Tab keys with
-  "Handsfree" (like the game's Esc/B cut-call prompt) whenever the phone is put away. Press Y on
-  the controller (or Tab on the keyboard) while that game call is active to lower the phone and
-  keep the Discord call running hands-free in the background, just like an outgoing call. The
-  call is not ended; Mute and Hang up keep working. The game's misleading "Call ended" banner is
-  suppressed while the Discord call continues (at most it briefly reads "Handsfree - call
-  continues"). (Vicord's phone screen is usually closed by the game during that call screen, so
-  the shortcut is the handsfree option.)
+  ear, Vicord adds a second native game prompt button to the game's own prompt stack alongside
+  the B/Esc Cut call button: controller Y / keyboard Tab with the label "Handsfree". It only
+  appears once the actual game call toast is showing and the phone is put away, and disappears
+  with the toast. Press Y on the controller (or Tab on the keyboard) while that game call is
+  active to lower the phone and keep the Discord call running hands-free in the background, just
+  like an outgoing call. The call is not ended; Mute and Hang up keep working. The game's
+  misleading "Call ended" banner is suppressed while the Discord call continues (at most it
+  briefly reads "Handsfree - call continues"). (Vicord's phone screen is usually closed by the
+  game during that call screen, so the shortcut is the handsfree option.)
 - Outgoing DM/group calls and server voice channels are started and controlled inside Vicord (the
   Call button in a chat, the voice channel in a server's channel list, and the Discord-style call
   bar with Mute and red Hang up). They use the game's own call UI in dialling mode, so the
   actual in-game call toast/screen with the running timer appears (no message-style toast). A
-  Y / Tab + "Handsfree" prompt sits above the game's call banner while the phone is away. If you
-  do not want to hold the phone, press Y (controller) or Tab (keyboard) — this works immediately
-  even during the calling animation — to switch to handsfree; the Discord call keeps running and
-  the misleading game "Call ended" banner is suppressed. Incoming calls keep the game's own
+  native Y / Tab + "Handsfree" prompt button is added to the game's prompt stack alongside the
+  game's Cut call button when the call toast is showing. If you do not want to hold the phone,
+  press Y (controller) or Tab (keyboard) — this works immediately even during the calling
+  animation — to switch to handsfree; the Discord call keeps running and the misleading game
+  "Call ended" banner is suppressed. Incoming calls keep the game's own
   incoming-call notification/ringtone. If the game calls interface is unavailable, Vicord falls
   back to a call-style notification toast. Closing Vicord or putting the phone away keeps the
   call connected.

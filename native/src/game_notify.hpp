@@ -105,6 +105,13 @@ void game_notify_tick(bool phone_up);
 void game_notify_set_call_ended_suppression(bool active);
 bool game_notify_call_ended_suppression_active();
 
+// AC26 handsfree prompt timing: watch the HUD notification list for the title's own call banner
+// (a CondensedMessage row whose header is a PengVIn mod-call label in 0x5065xxxx) so the
+// native Handsfree prompt is shown only once the actual game call toast is on screen. Safe from
+// any thread; watch keeps the feed tick running until cleared.
+void game_notify_watch_title_call_banner(bool watch);
+bool game_notify_title_call_banner_present();
+
 // AC26 replacement text / matcher (exposed for tests and logs).
 constexpr const char* kHandsfreeContinueText = "Handsfree - call continues";
 bool call_ended_text_matches(const char* text) noexcept;
@@ -193,6 +200,9 @@ struct FeedBackend {
     // Removes title-owned feed rows whose header or body text hash is one of the suppressed
     // "Call ended" hashes (used while handsfree keeps the Discord call alive).
     virtual void suppress_call_ended_rows(const uint32_t* /*hashes*/, std::size_t /*count*/) {}
+    // True when a title call banner row (CondensedMessage with a PengVIn call-label header) is
+    // in the refreshed HUD notification list.
+    virtual bool title_call_banner_present() { return false; }
     // True when the provider binding is still bound (or cannot be checked safely).
     virtual bool provider_bound_any_thread() = 0;
     // True after a guarded game call faulted or the feed is structurally unusable.
